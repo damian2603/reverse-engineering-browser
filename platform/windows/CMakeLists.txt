@@ -13,6 +13,7 @@ enable_testing()
 
 add_library(reb_windows_local_ipc STATIC
   local_ipc.cpp
+  stop_signal.cpp
 )
 target_include_directories(reb_windows_local_ipc
   PUBLIC

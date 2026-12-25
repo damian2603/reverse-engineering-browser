@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include "local_ipc.hpp"
+#include "stop_signal.hpp"
 
 #include <windows.h>
 
@@ -26,6 +27,7 @@ using reb::windows::LoadLocalIpcToken;
 using reb::windows::LoadOrCreateLocalIpcToken;
 using reb::windows::NamedPipe;
 using reb::windows::NamedPipeListener;
+using reb::windows::StopSignal;
 
 enum class HelloCase { kWrongToken, kWrongSession, kWrongVersion, kReservedByte };
 
@@ -260,6 +262,36 @@ void TestListenerMultipleClients() {
   }
 }
 
+
+void TestStopSignal() {
+  StopSignal stop;
+  std::string error;
+  Check(stop.Install(error), error.c_str());
+  Check(!stop.Requested(), "fresh stop event is already signaled");
+
+  HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  Check(io_event != nullptr, "CreateEventW(I/O test) failed");
+
+  Check(stop.WaitForIoOrStop(io_event, 5, error) == StopSignal::WaitResult::kTimedOut,
+        "stop/I/O wait did not time out");
+  Check(SetEvent(io_event) != FALSE, "SetEvent(I/O test) failed");
+  Check(stop.WaitForIoOrStop(io_event, 1'000, error) == StopSignal::WaitResult::kIoReady,
+        "I/O event was not returned by the combined wait");
+  Check(ResetEvent(io_event) != FALSE, "ResetEvent(I/O test) failed");
+
+  std::thread requester([&] {
+    Sleep(10);
+    std::string request_error;
+    Check(stop.RequestStop(request_error), request_error.c_str());
+  });
+  const auto result = stop.WaitForIoOrStop(io_event, 5'000, error);
+  requester.join();
+  Check(result == StopSignal::WaitResult::kStopRequested,
+        "combined wait did not prioritize the stop event");
+  Check(stop.Requested(), "stop event state did not remain signaled");
+  CloseHandle(io_event);
+}
+
 void TestAcceptTimeout() {
   NamedPipe server;
   std::string error;
@@ -276,6 +308,7 @@ int main() {
   TestSecureTokenFile();
   AuthenticateCase();
   TestListenerMultipleClients();
+  TestStopSignal();
   TestInvalidHello(HelloCase::kWrongToken);
   TestInvalidHello(HelloCase::kWrongSession);
   TestInvalidHello(HelloCase::kWrongVersion);
