@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,10 +41,107 @@ static_assert(alignof(LocalIpcHello) == 8);
 
 [[nodiscard]] bool ConstantTimeTokenEquals(const LocalIpcToken& left,
                                            const LocalIpcToken& right) noexcept;
-// Creates a user-only listener without replacing an existing path. The path
-// appears only once the socket listens, so whoever waits for the file can
-// connect as soon as it is there. The caller owns closing the returned
-// descriptor and unlinking the path after success.
+
+// Result of one bounded local IPC operation. kComplete means bytes were read
+// or a connection was accepted; bytes_read reports the exact amount. Timeout,
+// EOF and stop are normal control-flow results, not generic I/O failures.
+enum class LocalIpcIoResult {
+  kComplete,
+  kEndOfStream,
+  kTimedOut,
+  kStopped,
+  kError,
+};
+
+// Opaque borrowed cancellation event. On Windows this is a HANDLE owned by
+// the caller (normally reb::windows::StopSignal); on POSIX it must be null.
+// The transport never closes or stores it.
+using LocalIpcCancelEvent = void*;
+
+// Cross-platform, move-only owner of one authenticated or accepted local IPC
+// connection. The implementation hides a POSIX descriptor or Win32 HANDLE;
+// callers must not cast or close a native handle themselves.
+class LocalIpcConnection final {
+ public:
+  LocalIpcConnection() noexcept;
+  ~LocalIpcConnection();
+
+  LocalIpcConnection(const LocalIpcConnection&) = delete;
+  LocalIpcConnection& operator=(const LocalIpcConnection&) = delete;
+  LocalIpcConnection(LocalIpcConnection&& other) noexcept;
+  LocalIpcConnection& operator=(LocalIpcConnection&& other) noexcept;
+
+  [[nodiscard]] static bool ConnectAuthenticated(
+      std::string_view endpoint,
+      std::string_view token_path,
+      std::uint64_t session_id,
+      std::uint32_t timeout_ms,
+      LocalIpcConnection& output,
+      std::string& error,
+      LocalIpcCancelEvent cancel_event = nullptr);
+
+  // The server validates current-user peer identity and the unchanged
+  // 64-byte session/token hello before application reads or writes are allowed.
+  [[nodiscard]] bool Authenticate(const LocalIpcToken& expected_token,
+                                  std::uint64_t expected_session_id,
+                                  std::uint32_t& client_process_id,
+                                  std::uint32_t timeout_ms,
+                                  std::string& error,
+                                  LocalIpcCancelEvent cancel_event = nullptr);
+
+  [[nodiscard]] LocalIpcIoResult ReadSome(std::span<std::byte> output,
+                                          std::size_t& bytes_read,
+                                          std::uint32_t timeout_ms,
+                                          std::string& error,
+                                          LocalIpcCancelEvent cancel_event = nullptr) const;
+  [[nodiscard]] bool ReadExact(std::span<std::byte> output,
+                               std::uint32_t timeout_ms,
+                               std::string& error,
+                               LocalIpcCancelEvent cancel_event = nullptr) const;
+  [[nodiscard]] bool WriteExact(std::span<const std::byte> input,
+                                std::uint32_t timeout_ms,
+                                std::string& error,
+                                LocalIpcCancelEvent cancel_event = nullptr) const;
+
+  void Close() noexcept;
+  [[nodiscard]] bool valid() const noexcept;
+
+ private:
+  struct Impl;
+  explicit LocalIpcConnection(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+  friend class LocalIpcListener;
+};
+
+class LocalIpcListener final {
+ public:
+  LocalIpcListener() noexcept;
+  ~LocalIpcListener();
+
+  LocalIpcListener(const LocalIpcListener&) = delete;
+  LocalIpcListener& operator=(const LocalIpcListener&) = delete;
+  LocalIpcListener(LocalIpcListener&& other) noexcept;
+  LocalIpcListener& operator=(LocalIpcListener&& other) noexcept;
+
+  [[nodiscard]] static bool Listen(std::string_view endpoint,
+                                   LocalIpcListener& output,
+                                   std::string& error);
+
+  [[nodiscard]] LocalIpcIoResult Accept(std::uint32_t timeout_ms,
+                                        LocalIpcConnection& connection,
+                                        std::string& error,
+                                        LocalIpcCancelEvent cancel_event = nullptr);
+  void Close() noexcept;
+  [[nodiscard]] bool valid() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+#if !defined(_WIN32)
+// Legacy descriptor API. New service code should use LocalIpcListener and
+// LocalIpcConnection so native handles remain platform-owned.
 [[nodiscard]] int ListenOnLocalSocket(const std::string& path, std::string& error);
 
 [[nodiscard]] int ConnectAuthenticatedLocalIpc(const std::string& socket_path,
@@ -52,6 +150,7 @@ static_assert(alignof(LocalIpcHello) == 8);
                                                std::string& error);
 [[nodiscard]] bool ReadExact(int descriptor, std::span<std::byte> output, std::string& error);
 [[nodiscard]] bool WriteExact(int descriptor, std::span<const std::byte> input, std::string& error);
+#endif
 
 }  // namespace reb
 

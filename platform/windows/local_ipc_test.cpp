@@ -22,6 +22,9 @@ namespace {
 
 using reb::LocalIpcHello;
 using reb::LocalIpcToken;
+using reb::LocalIpcConnection;
+using reb::LocalIpcListener;
+using reb::LocalIpcIoResult;
 using reb::windows::ConnectAuthenticatedLocalIpc;
 using reb::windows::LoadLocalIpcToken;
 using reb::windows::LoadOrCreateLocalIpcToken;
@@ -43,6 +46,20 @@ std::wstring TestPipeName() {
   return L"\\\\.\\pipe\\reb-windows-ipc-test-" +
          std::to_wstring(GetCurrentProcessId()) + L"-" +
          std::to_wstring(counter.fetch_add(1));
+}
+
+
+std::string WideToUtf8(const std::wstring_view input) {
+  const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                           input.data(), static_cast<int>(input.size()),
+                                           nullptr, 0, nullptr, nullptr);
+  Check(required > 0, "WideCharToMultiByte size query failed");
+  std::string output(static_cast<std::size_t>(required), '\0');
+  Check(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(),
+                            static_cast<int>(input.size()), output.data(), required,
+                            nullptr, nullptr) == required,
+        "WideCharToMultiByte conversion failed");
+  return output;
 }
 
 LocalIpcToken TestToken() {
@@ -263,6 +280,84 @@ void TestListenerMultipleClients() {
 }
 
 
+
+void TestSharedLocalIpcApi() {
+  constexpr std::uint64_t kSession = 0xD102030405060708ULL;
+  const std::wstring pipe_name = TestPipeName();
+  const std::string endpoint = WideToUtf8(pipe_name);
+
+  std::array<wchar_t, 32768> directory_buffer{};
+  const DWORD directory_size = GetTempPathW(
+      static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
+  Check(directory_size > 0 && directory_size < directory_buffer.size(),
+        "GetTempPathW failed for shared API test");
+  const std::wstring token_path_wide =
+      std::wstring(directory_buffer.data(), directory_size) + L"reb-shared-ipc-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-" +
+      std::to_wstring(GetTickCount64()) + L".txt";
+  const std::string token_path = WideToUtf8(token_path_wide);
+
+  LocalIpcToken expected_token{};
+  std::string error;
+  Check(reb::LoadOrCreateLocalIpcToken(token_path, expected_token, error), error.c_str());
+
+  LocalIpcListener listener;
+  Check(LocalIpcListener::Listen(endpoint, listener, error), error.c_str());
+
+  bool client_ok = false;
+  std::string client_error;
+  std::thread client([&] {
+    LocalIpcConnection connection;
+    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession,
+                                                   5'000, connection, client_error)) {
+      return;
+    }
+    const std::array<std::byte, 6> payload = {
+        std::byte{0x61}, std::byte{0x62}, std::byte{0x63},
+        std::byte{0x64}, std::byte{0x65}, std::byte{0x66}};
+    if (!connection.WriteExact(payload, 5'000, client_error)) {
+      return;
+    }
+    std::array<std::byte, 4> reply{};
+    if (!connection.ReadExact(reply, 5'000, client_error)) {
+      return;
+    }
+    client_ok = reply == std::array<std::byte, 4>{
+        std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+  });
+
+  LocalIpcConnection server;
+  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete,
+        error.c_str());
+  std::uint32_t client_pid = 0;
+  Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error),
+        error.c_str());
+  Check(client_pid == GetCurrentProcessId(),
+        "shared IPC API reported an unexpected authenticated peer PID");
+
+  std::array<std::byte, 6> payload{};
+  std::size_t offset = 0;
+  while (offset < payload.size()) {
+    std::size_t received = 0;
+    const auto result = server.ReadSome(std::span(payload).subspan(offset),
+                                        received, 5'000, error);
+    Check(result == LocalIpcIoResult::kComplete, error.c_str());
+    Check(received > 0, "shared IPC ReadSome returned an empty chunk");
+    offset += received;
+  }
+  Check(payload[0] == std::byte{0x61} && payload[5] == std::byte{0x66},
+        "shared IPC API returned an incorrect stream payload");
+  const std::array<std::byte, 4> reply = {
+      std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+  Check(server.WriteExact(reply, 5'000, error), error.c_str());
+
+  client.join();
+  Check(client_ok, client_error.empty() ? "shared IPC client exchange failed"
+                                        : client_error.c_str());
+  Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
+        "shared IPC token file cleanup failed");
+}
+
 void TestStopSignal() {
   StopSignal stop;
   std::string error;
@@ -386,6 +481,7 @@ void TestAcceptTimeout() {
 
 int main() {
   TestSecureTokenFile();
+  TestSharedLocalIpcApi();
   AuthenticateCase();
   TestListenerMultipleClients();
   TestStopSignal();
