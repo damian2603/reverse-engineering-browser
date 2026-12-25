@@ -99,3 +99,8 @@ The port must retain the current `SAFETY.md` policy and repository architecture:
 ## Acceptance criteria
 
 The project is done only when `WINDOWS_PARITY.md` contains verified evidence for all required features, a clean native installation works on the stated Windows floor, real instrumented Brave capture reaches Origin Trace, security checks pass, and `WINDOWS_PORT_REPORT.md` documents the final state and limitations.
+
+
+## WIN-100 validation update — 2026-12-26
+
+The isolated Windows IPC foundation is now tested through MSVC CMake/CTest for: authenticated Named Pipe stream transport, partial reads, a multi-instance listener with three sequential clients, current-user protected token-file creation/loading, BCrypt RNG, fail-closed malformed token handling. Native Windows CI passed on commit `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff` (https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307). WIN-100 remains `TESTED`, not `VERIFIED`: it is not integrated into services or the instrumented Brave. Parent directory ACL verification, adversarial foreign/remote client tests, stop/cancel races, and service integration remain open.

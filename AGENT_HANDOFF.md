@@ -100,3 +100,11 @@ Do not run `git clean`, reset, checkout-overwrite or broad formatting over user 
 - Latest successful CI: [run #7](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932), CMake configure PASS, MSVC Release build PASS, CTest 1/1 PASS.
 - Parent session directory validation is not yet implemented; current token helper requires its caller to provide a private session directory.
 - Earlier failed CI attempts and fixes are described above; do not report the intermediate commits as passing.
+
+
+## Latest milestone — listener support
+
+- Added `NamedPipeListener` and `ReadSome`; listener provisions a next instance before returning a client connection.
+- Set `nMaxInstances=PIPE_UNLIMITED_INSTANCES`; the caller/service must still impose practical active-connection limits.
+- Latest Windows run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307 passed configure, Release build and CTest 1/1. It covers three sequential clients, per-client hello authentication, round-trip data and fragmented stream reads.
+- Latest branch HEAD: `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff`; next step is WIN-110: add a typed POSIX/Windows connection/listener API and port service accept/read/write/stop/drain loops. Do not cast Win32 `HANDLE` to an `int`.

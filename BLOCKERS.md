@@ -37,3 +37,9 @@ A blocker is not closed because a platform guard compiles, an executable starts,
 - **WIN-B-013 — P0:** secure token helper assumes its parent session directory is already private. The helper validates the token file itself but does not validate every parent path component/reparse point or create the session directory. Unblock by implementing a secure per-session directory creator/validator and passing a validated directory handle/path into token creation.
 - **WIN-B-014 — P0:** no negative test currently proves a foreign-user or remote Named Pipe client is rejected by Windows policy. `PIPE_REJECT_REMOTE_CLIENTS` and SID checks are present in code; add a Windows integration test and record native evidence.
 - **WIN-B-015 — P0:** token helpers accept wide paths, while production service options and shared POSIX APIs currently use narrow `std::string` paths. Add an explicit Unicode Windows path boundary before service integration.
+
+
+## Listener integration follow-up
+
+- **WIN-B-016 — P0:** multi-instance listener is tested but not integrated. Current broker, artifact receiver and recorder still own POSIX descriptors and direct `poll/read/write/accept` loops. Unblock with a typed connection/listener abstraction and service-specific stop/drain integration. Preserve the broker's single-session semantics and receiver/recorder sequential/multi-connection behavior rather than making every service accept unbounded work.
+- **WIN-B-017 — P0:** no combined stop-event + overlapped pipe wait API. Implement wait/cancel that can be interrupted by service shutdown while preserving current deadlines and final stream accounting; add cancellation race tests.

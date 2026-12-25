@@ -101,3 +101,14 @@ Read `AGENTS.md`, this file, `WINDOWS_PARITY.md`, `BLOCKERS.md`, `WINDOWS_ARCHIT
 - The isolated IPC/token component is tested, but it is not wired into the production broker, artifact receiver, recorder or instrumented Brave.
 - The Windows peer SID and hello checks are tested for same-user success and malformed hello; a distinct remote-client/foreign-user denial test is still required.
 - The parent token directory ACL, cancellation races, multi-instance Named Pipe listener, service drain/stop behavior and process supervision are not yet tested on Windows.
+
+
+## Latest milestone — multi-instance listener (2026-12-26)
+
+- Added `NamedPipeListener` for a persistent pipe name with a pending server instance. After each successful accept it provisions the next instance, so sequential clients can connect while previously returned connection objects remain independently owned.
+- Added `NamedPipe::ReadSome` to expose available chunks without assuming a `ReadFile` call aligns with protocol frames. The byte-stream contract remains unchanged.
+- Configured `PIPE_UNLIMITED_INSTANCES` consistently for the instances of a pipe name; actual accepted concurrency remains a caller/service policy.
+- Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307, commit `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff`, passed CMake configure, MSVC Release build and CTest 1/1 on Windows Server 2022. Tests include three sequential authenticated clients through one listener and chunked stream reads.
+- This remains an isolated foundation; no production service calls `NamedPipeListener` yet.
+
+**Current next task:** WIN-110 — introduce a typed cross-platform transport/listener API and integrate it with the event broker and artifact receiver. Product parity remains 0%; the isolated primitives are tested but do not constitute an integrated feature.

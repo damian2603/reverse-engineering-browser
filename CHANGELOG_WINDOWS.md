@@ -22,3 +22,12 @@
 - Added Windows equivalents for `LoadLocalIpcToken` / `LoadOrCreateLocalIpcToken` using `BCryptGenRandom` and strict hex decoding.
 - Token files are created with a protected owner-only DACL and checked for expected owner SID, a single non-inheriting allow ACE, regular-file attributes, no reparse point and exactly one hard link. Existing malformed files fail closed and are never silently overwritten. Caller must supply a private parent session directory.
 - Windows CI run [#7](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932) passed MSVC Release build and CTest 1/1, including token create/load/reuse and corrupt-file tests.
+
+
+## 2026-12-26 — Multi-instance listener and partial reads
+
+- Added `NamedPipeListener`, which retains the pipe name and provisions a new server instance after each accept.
+- Added `ReadSome` for byte-stream consumers that need partial reads.
+- Added a test covering three authenticated client connections through one listener and fragmented data reads.
+- Corrected the pipe instance limit to `PIPE_UNLIMITED_INSTANCES`; Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307 passed MSVC Release build and CTest 1/1.
+- Production services still use POSIX transport APIs; this is not yet service-level parity.

@@ -94,3 +94,12 @@ Added test cases:
 - Corrupt the existing token file and assert that both load and create-or-load reject it rather than silently replacing it.
 
 The token file security contract checked in code requires the current SID as owner, a protected DACL with exactly one non-inheriting allow ACE for that SID, no directory/reparse-point attribute, and exactly one hard link. The parent session directory is not validated by this helper and remains an explicit precondition for its caller. The test does not yet cover a deliberately hostile parent directory or ACL tampering.
+
+
+## Extended validation — multi-instance listener and partial reads
+
+Latest run: https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307 for commit `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff`.
+
+The build succeeded under MSVC 19.44.35230.0 and Windows SDK 10.0.26100.0; CTest passed 1/1. The test binary additionally opens one `NamedPipeListener` and accepts three sequential clients using the same pipe name, authenticates each client with the existing 64-byte session/token hello, performs a byte-stream round trip, and exercises chunked `ReadSome` collection when the client emits fragmented writes.
+
+The listener currently has one pending instance at a time; it is not yet a production service accept loop and has no stop-event integration. The broker/receiver must still enforce their own concurrency and queue bounds.

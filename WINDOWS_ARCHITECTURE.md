@@ -125,3 +125,10 @@ Any resolution must be recorded in `DECISIONS.md` before broad integration.
 The isolated Windows implementation uses `BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG)` for the 32-byte token and preserves the existing 64-hex-character (+ optional newline) file representation. The new file is created exclusively with a protected DACL whose only allow ACE is the current user SID. On load, the code checks the file handle rather than trusting path metadata: owner SID, protected DACL and exact ACE count/type/flags/SID, disk-file type, no directory/reparse-point attributes and one hard link. A malformed existing token fails closed.
 
 The parent session directory is intentionally not created by this helper. The session supervisor must create and validate that directory with a user-only ACL before calling the token API; this is still an open integration requirement. The token file API uses wide Windows paths, so the existing service `std::string` option parsing must be adapted without lossy ANSI conversions.
+
+
+## Multi-instance Named Pipe listener
+
+`NamedPipeListener` owns a persistent pipe name and a pending server instance. When it accepts a client, it provisions the next instance before returning the connected `NamedPipe` object. The returned connections have independent RAII ownership, use the same protected DACL and remote-client rejection setting, and retain the same 64-byte handshake. `ReadSome` returns the bytes currently available; callers must preserve their own framing and accumulate partial reads rather than infer record boundaries.
+
+The current listener is a low-level primitive only. It does not yet combine pipe operations with a service stop event, nor does it implement the broker/receiver policy for maximum active connections, quiet drain, acknowledgement deadlines or dropped-record accounting. Those semantics must be ported at the shared transport boundary before production integration.
