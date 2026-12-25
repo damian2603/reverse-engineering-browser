@@ -50,11 +50,13 @@ class NamedPipe final {
   [[nodiscard]] static bool ConnectClient(std::wstring_view pipe_name,
                                           DWORD timeout_ms,
                                           NamedPipe& output,
-                                          std::string& error);
+                                          std::string& error,
+                                          HANDLE cancel_event = nullptr);
 
   // Waits for one local client. A timeout cancels the pending ConnectNamedPipe
   // operation and leaves the instance safe to close or accept again.
-  [[nodiscard]] bool AcceptClient(DWORD timeout_ms, std::string& error);
+  [[nodiscard]] bool AcceptClient(DWORD timeout_ms, std::string& error,
+                                  HANDLE cancel_event = nullptr);
 
   // Checks the impersonated client's user SID, records its process ID, then
   // validates the unchanged 64-byte LocalIpcHello (magic/version/size/session,
@@ -63,18 +65,22 @@ class NamedPipe final {
                                         std::uint64_t expected_session_id,
                                         std::uint32_t& client_process_id,
                                         DWORD timeout_ms,
-                                        std::string& error);
+                                        std::string& error,
+                                        HANDLE cancel_event = nullptr);
 
   [[nodiscard]] bool ReadSome(std::span<std::byte> output,
                                std::size_t& bytes_read,
                                DWORD timeout_ms,
-                               std::string& error) const;
+                               std::string& error,
+                               HANDLE cancel_event = nullptr) const;
   [[nodiscard]] bool ReadExact(std::span<std::byte> output,
                                DWORD timeout_ms,
-                               std::string& error) const;
+                               std::string& error,
+                               HANDLE cancel_event = nullptr) const;
   [[nodiscard]] bool WriteExact(std::span<const std::byte> input,
                                 DWORD timeout_ms,
-                                std::string& error) const;
+                                std::string& error,
+                                HANDLE cancel_event = nullptr) const;
 
   void Close() noexcept;
   [[nodiscard]] bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
@@ -86,13 +92,16 @@ class NamedPipe final {
   [[nodiscard]] static bool CreateServerInstance(std::wstring_view pipe_name,
                                                  bool first_instance,
                                                  NamedPipe& output,
-                                                 std::string& error);
+                                                 std::string& error,
+                                                 HANDLE cancel_event = nullptr);
   [[nodiscard]] bool ReadExactImpl(std::span<std::byte> output,
                                    DWORD timeout_ms,
-                                   std::string& error) const;
+                                   std::string& error,
+                                   HANDLE cancel_event) const;
   [[nodiscard]] bool WriteExactImpl(std::span<const std::byte> input,
                                     DWORD timeout_ms,
-                                    std::string& error) const;
+                                    std::string& error,
+                                    HANDLE cancel_event) const;
 
   HANDLE handle_ = INVALID_HANDLE_VALUE;
   bool server_ = false;
@@ -119,7 +128,8 @@ class NamedPipeListener final {
   // instance. Multiple returned NamedPipe connections may remain active.
   [[nodiscard]] bool Accept(DWORD timeout_ms,
                             NamedPipe& connection,
-                            std::string& error);
+                            std::string& error,
+                            HANDLE cancel_event = nullptr);
   void Close() noexcept;
   [[nodiscard]] bool valid() const noexcept { return pending_.valid(); }
 

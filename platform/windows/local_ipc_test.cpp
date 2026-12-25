@@ -292,6 +292,86 @@ void TestStopSignal() {
   CloseHandle(io_event);
 }
 
+void TestStopCancelsPendingAccept() {
+  StopSignal stop;
+  std::string error;
+  Check(stop.Install(error), error.c_str());
+  NamedPipeListener listener;
+  Check(NamedPipeListener::Open(TestPipeName(), listener, error), error.c_str());
+
+  bool accepted = true;
+  std::string accept_error;
+  std::thread accept_thread([&] {
+    NamedPipe connection;
+    accepted = listener.Accept(INFINITE, connection, accept_error, stop.native_handle());
+  });
+
+  Sleep(30);
+  Check(stop.RequestStop(error), error.c_str());
+  accept_thread.join();
+  Check(!accepted, "pending Named Pipe accept was not cancelled by stop");
+  Check(accept_error.find("cancelled by stop event") != std::string::npos,
+        "pending accept did not report stop cancellation");
+}
+
+void TestStopCancelsActiveRead() {
+  constexpr std::uint64_t kSession = 0xA1B2C3D4E5F60718ULL;
+  const LocalIpcToken token = TestToken();
+  const std::wstring name = TestPipeName();
+
+  StopSignal stop;
+  std::string error;
+  Check(stop.Install(error), error.c_str());
+
+  HANDLE client_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE release_client = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  Check(client_ready != nullptr && release_client != nullptr,
+        "CreateEventW(client synchronization) failed");
+
+  std::string client_error;
+  bool client_connected = false;
+  std::thread client([&] {
+    NamedPipe connection;
+    if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000,
+                                      connection, client_error)) {
+      return;
+    }
+    client_connected = true;
+    (void)SetEvent(client_ready);
+    (void)WaitForSingleObject(release_client, 5'000);
+  });
+
+  NamedPipeListener listener;
+  Check(NamedPipeListener::Open(name, listener, error), error.c_str());
+  NamedPipe server;
+  Check(listener.Accept(5'000, server, error), error.c_str());
+  std::uint32_t client_pid = 0;
+  Check(server.AuthenticateClient(token, kSession, client_pid, 5'000, error),
+        error.c_str());
+  Check(WaitForSingleObject(client_ready, 5'000) == WAIT_OBJECT_0,
+        client_error.empty() ? "client did not become ready" : client_error.c_str());
+
+  bool read_ok = true;
+  std::string read_error;
+  std::thread reader([&] {
+    std::array<std::byte, 8> payload{};
+    read_ok = server.ReadExact(payload, INFINITE, read_error, stop.native_handle());
+  });
+
+  Sleep(30);
+  Check(stop.RequestStop(error), error.c_str());
+  reader.join();
+  Check(!read_ok, "active Named Pipe read was not cancelled by stop");
+  Check(read_error.find("cancelled by stop event") != std::string::npos,
+        "active read did not report stop cancellation");
+  Check(client_connected, "client did not connect successfully");
+
+  (void)SetEvent(release_client);
+  client.join();
+  CloseHandle(client_ready);
+  CloseHandle(release_client);
+}
+
 void TestAcceptTimeout() {
   NamedPipe server;
   std::string error;
@@ -309,6 +389,8 @@ int main() {
   AuthenticateCase();
   TestListenerMultipleClients();
   TestStopSignal();
+  TestStopCancelsPendingAccept();
+  TestStopCancelsActiveRead();
   TestInvalidHello(HelloCase::kWrongToken);
   TestInvalidHello(HelloCase::kWrongSession);
   TestInvalidHello(HelloCase::kWrongVersion);

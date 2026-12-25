@@ -381,23 +381,44 @@ bool CompleteOverlapped(const HANDLE pipe,
                         OVERLAPPED& operation,
                         const DWORD timeout_ms,
                         DWORD& transferred,
-                        std::string& error) {
-  const DWORD wait = WaitForSingleObject(operation.hEvent, timeout_ms);
-  if (wait == WAIT_TIMEOUT) {
-    (void)CancelIoEx(pipe, &operation);
-    (void)WaitForSingleObject(operation.hEvent, INFINITE);
-    DWORD ignored = 0;
-    (void)GetOverlappedResult(pipe, &operation, &ignored, FALSE);
-    error = "Named Pipe I/O timed out";
+                        std::string& error,
+                        const HANDLE cancel_event = nullptr) {
+  if (cancel_event != nullptr && cancel_event == operation.hEvent) {
+    error = "Cancellation event must be distinct from the I/O event";
     return false;
   }
-  if (wait != WAIT_OBJECT_0) {
-    const DWORD code = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+
+  HANDLE wait_handles[2] = {operation.hEvent, operation.hEvent};
+  DWORD wait_count = 1;
+  if (cancel_event != nullptr) {
+    // Put cancellation first so stop takes priority if both are signaled.
+    wait_handles[0] = cancel_event;
+    wait_handles[1] = operation.hEvent;
+    wait_count = 2;
+  }
+  const DWORD wait = WaitForMultipleObjects(wait_count, wait_handles, FALSE, timeout_ms);
+  const bool cancelled = cancel_event != nullptr && wait == WAIT_OBJECT_0;
+  const bool completed = wait == (cancel_event != nullptr ? WAIT_OBJECT_0 + 1U : WAIT_OBJECT_0);
+  const bool timed_out = wait == WAIT_TIMEOUT;
+
+  if (cancelled || timed_out || wait == WAIT_FAILED) {
+    const DWORD code = wait == WAIT_FAILED ? GetLastError()
+                       : (cancelled ? ERROR_CANCELLED : ERROR_TIMEOUT);
     (void)CancelIoEx(pipe, &operation);
     (void)WaitForSingleObject(operation.hEvent, INFINITE);
     DWORD ignored = 0;
     (void)GetOverlappedResult(pipe, &operation, &ignored, FALSE);
-    error = ErrorText("WaitForSingleObject(Named Pipe I/O)", code);
+    error = cancelled ? "Named Pipe I/O cancelled by stop event"
+                      : (timed_out ? "Named Pipe I/O timed out"
+                                   : ErrorText("WaitForMultipleObjects(Named Pipe I/O)", code));
+    return false;
+  }
+  if (!completed) {
+    (void)CancelIoEx(pipe, &operation);
+    (void)WaitForSingleObject(operation.hEvent, INFINITE);
+    DWORD ignored = 0;
+    (void)GetOverlappedResult(pipe, &operation, &ignored, FALSE);
+    error = ErrorText("WaitForMultipleObjects(unexpected result)", wait);
     return false;
   }
   if (!GetOverlappedResult(pipe, &operation, &transferred, FALSE)) {
@@ -593,7 +614,8 @@ bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
 bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
                               const DWORD timeout_ms,
                               NamedPipe& output,
-                              std::string& error) {
+                              std::string& error,
+                              const HANDLE cancel_event) {
   if (output.valid()) {
     error = "Output Named Pipe already owns a handle";
     return false;
@@ -605,12 +627,17 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
   const Deadline deadline = MakeDeadline(timeout_ms);
   const std::wstring name(pipe_name);
   for (;;) {
+    if (cancel_event != nullptr && WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+      error = "Named Pipe connect cancelled by stop event";
+      return false;
+    }
     const DWORD remaining = RemainingMs(deadline);
     if (remaining == 0) {
       error = "Timed out waiting for the local Named Pipe";
       return false;
     }
-    if (!WaitNamedPipeW(name.c_str(), remaining)) {
+    const DWORD wait_slice = remaining == INFINITE ? 50U : std::min<DWORD>(remaining, 50U);
+    if (!WaitNamedPipeW(name.c_str(), wait_slice)) {
       const DWORD code = GetLastError();
       if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PIPE_BUSY &&
           code != ERROR_SEM_TIMEOUT) {
@@ -621,7 +648,11 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
         error = "Timed out waiting for the local Named Pipe";
         return false;
       }
-      Sleep(10);
+      if (cancel_event != nullptr && WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+        error = "Named Pipe connect cancelled by stop event";
+        return false;
+      }
+      Sleep(1);
       continue;
     }
 
@@ -649,6 +680,12 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
       return false;
     }
 
+    if (cancel_event != nullptr && WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+      CloseHandle(pipe);
+      error = "Named Pipe connect cancelled by stop event";
+      return false;
+    }
+
     output.handle_ = pipe;
     output.server_ = false;
     output.connected_ = true;
@@ -659,7 +696,8 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
   }
 }
 
-bool NamedPipe::AcceptClient(const DWORD timeout_ms, std::string& error) {
+bool NamedPipe::AcceptClient(const DWORD timeout_ms, std::string& error,
+                             const HANDLE cancel_event) {
   if (!valid() || !server_ || connected_) {
     error = "AcceptClient requires an unconnected server Named Pipe";
     return false;
@@ -691,7 +729,7 @@ bool NamedPipe::AcceptClient(const DWORD timeout_ms, std::string& error) {
   }
 
   DWORD transferred = 0;
-  if (!CompleteOverlapped(handle_, operation, timeout_ms, transferred, error)) {
+  if (!CompleteOverlapped(handle_, operation, timeout_ms, transferred, error, cancel_event)) {
     return false;
   }
   connected_ = true;
@@ -703,7 +741,8 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
                                    const std::uint64_t expected_session_id,
                                    std::uint32_t& client_process_id,
                                    const DWORD timeout_ms,
-                                   std::string& error) {
+                                   std::string& error,
+                                   const HANDLE cancel_event) {
   if (!valid() || !server_ || !connected_ || authenticated_ || expected_session_id == 0) {
     error = "AuthenticateClient requires a connected server pipe and nonzero session ID";
     return false;
@@ -721,7 +760,7 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
   LocalIpcHello hello{};
   auto hello_bytes = std::span<std::byte>(
       reinterpret_cast<std::byte*>(&hello), sizeof(hello));
-  if (!ReadExactImpl(hello_bytes, timeout_ms, error)) {
+  if (!ReadExactImpl(hello_bytes, timeout_ms, error, cancel_event)) {
     return false;
   }
 
@@ -750,7 +789,8 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
 bool NamedPipe::ReadSome(const std::span<std::byte> output,
                          std::size_t& bytes_read,
                          const DWORD timeout_ms,
-                         std::string& error) const {
+                         std::string& error,
+                         const HANDLE cancel_event) const {
   bytes_read = 0;
   if (!valid() || !connected_) {
     error = "ReadSome requires a connected Named Pipe";
@@ -786,7 +826,7 @@ bool NamedPipe::ReadSome(const std::span<std::byte> output,
       error = ErrorText("ReadFile(Named Pipe)", code);
       return false;
     }
-    if (!CompleteOverlapped(handle_, operation, timeout_ms, transferred, error)) {
+    if (!CompleteOverlapped(handle_, operation, timeout_ms, transferred, error, cancel_event)) {
       return false;
     }
   }
@@ -801,17 +841,19 @@ bool NamedPipe::ReadSome(const std::span<std::byte> output,
 
 bool NamedPipe::ReadExact(const std::span<std::byte> output,
                           const DWORD timeout_ms,
-                          std::string& error) const {
+                          std::string& error,
+                          const HANDLE cancel_event) const {
   if (server_ && !authenticated_) {
     error = "Server Named Pipe reads require a successfully authenticated client";
     return false;
   }
-  return ReadExactImpl(output, timeout_ms, error);
+  return ReadExactImpl(output, timeout_ms, error, cancel_event);
 }
 
 bool NamedPipe::ReadExactImpl(const std::span<std::byte> output,
                               const DWORD timeout_ms,
-                              std::string& error) const {
+                              std::string& error,
+                              const HANDLE cancel_event) const {
   if (!valid() || !connected_) {
     error = "ReadExact requires a connected Named Pipe";
     return false;
@@ -847,7 +889,7 @@ bool NamedPipe::ReadExactImpl(const std::span<std::byte> output,
         error = ErrorText("ReadFile(Named Pipe)", code);
         return false;
       }
-      if (!CompleteOverlapped(handle_, operation, remaining, transferred, error)) {
+      if (!CompleteOverlapped(handle_, operation, remaining, transferred, error, cancel_event)) {
         return false;
       }
     }
@@ -863,17 +905,19 @@ bool NamedPipe::ReadExactImpl(const std::span<std::byte> output,
 
 bool NamedPipe::WriteExact(const std::span<const std::byte> input,
                            const DWORD timeout_ms,
-                           std::string& error) const {
+                           std::string& error,
+                           const HANDLE cancel_event) const {
   if (server_ && !authenticated_) {
     error = "Server Named Pipe writes require a successfully authenticated client";
     return false;
   }
-  return WriteExactImpl(input, timeout_ms, error);
+  return WriteExactImpl(input, timeout_ms, error, cancel_event);
 }
 
 bool NamedPipe::WriteExactImpl(const std::span<const std::byte> input,
                                const DWORD timeout_ms,
-                               std::string& error) const {
+                               std::string& error,
+                               const HANDLE cancel_event) const {
   if (!valid() || !connected_) {
     error = "WriteExact requires a connected Named Pipe";
     return false;
@@ -909,7 +953,7 @@ bool NamedPipe::WriteExactImpl(const std::span<const std::byte> input,
         error = ErrorText("WriteFile(Named Pipe)", code);
         return false;
       }
-      if (!CompleteOverlapped(handle_, operation, remaining, transferred, error)) {
+      if (!CompleteOverlapped(handle_, operation, remaining, transferred, error, cancel_event)) {
         return false;
       }
     }
@@ -975,14 +1019,15 @@ bool NamedPipeListener::Open(const std::wstring_view pipe_name,
 
 bool NamedPipeListener::Accept(const DWORD timeout_ms,
                                NamedPipe& connection,
-                               std::string& error) {
+                               std::string& error,
+                               const HANDLE cancel_event) {
   if (!valid() || pipe_name_.empty() || connection.valid()) {
     error = "Accept requires an open listener and an empty connection output";
     return false;
   }
 
   NamedPipe accepted(std::move(pending_));
-  if (!accepted.AcceptClient(timeout_ms, error)) {
+  if (!accepted.AcceptClient(timeout_ms, error, cancel_event)) {
     pending_ = std::move(accepted);
     return false;
   }
@@ -1012,12 +1057,13 @@ bool ConnectAuthenticatedLocalIpc(const std::wstring_view pipe_name,
                                   const std::uint64_t session_id,
                                   const DWORD timeout_ms,
                                   NamedPipe& output,
-                                  std::string& error) {
+                                  std::string& error,
+                                  const HANDLE cancel_event) {
   if (session_id == 0) {
     error = "Local IPC session ID must be nonzero";
     return false;
   }
-  if (!NamedPipe::ConnectClient(pipe_name, timeout_ms, output, error)) {
+  if (!NamedPipe::ConnectClient(pipe_name, timeout_ms, output, error, cancel_event)) {
     return false;
   }
 
@@ -1026,7 +1072,7 @@ bool ConnectAuthenticatedLocalIpc(const std::wstring_view pipe_name,
   hello.token = token;
   const auto bytes = std::span<const std::byte>(
       reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
-  if (!output.WriteExact(bytes, timeout_ms, error)) {
+  if (!output.WriteExact(bytes, timeout_ms, error, cancel_event)) {
     output.Close();
     return false;
   }
