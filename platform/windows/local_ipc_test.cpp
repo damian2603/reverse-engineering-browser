@@ -25,6 +25,7 @@ using reb::windows::ConnectAuthenticatedLocalIpc;
 using reb::windows::LoadLocalIpcToken;
 using reb::windows::LoadOrCreateLocalIpcToken;
 using reb::windows::NamedPipe;
+using reb::windows::NamedPipeListener;
 
 enum class HelloCase { kWrongToken, kWrongSession, kWrongVersion, kReservedByte };
 
