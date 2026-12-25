@@ -183,7 +183,7 @@ bool ValidateTokenFileSecurity(const HANDLE file,
   }
   ScopedLocalMemory descriptor(raw_descriptor);
 
-  LPWSTR raw_expected_sid = nullptr;
+  PSID raw_expected_sid = nullptr;
   if (!ConvertStringSidToSidW(expected_sid.c_str(), &raw_expected_sid)) {
     error = ErrorText("ConvertStringSidToSidW(token owner)", GetLastError());
     return false;
@@ -220,7 +220,9 @@ bool ValidateTokenFileSecurity(const HANDLE file,
     return false;
   }
   const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
-  if (!EqualSid(const_cast<DWORD*>(&allowed->SidStart), raw_expected_sid)) {
+  if (!EqualSid(reinterpret_cast<PSID>(
+                    const_cast<DWORD*>(&allowed->SidStart)),
+                raw_expected_sid)) {
     error = "Token file DACL grants access to an unexpected SID";
     return false;
   }
