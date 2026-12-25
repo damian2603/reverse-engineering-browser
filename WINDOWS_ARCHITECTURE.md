@@ -1,0 +1,114 @@
+# Windows Architecture
+
+**Status:** proposed design for the native Windows port; not yet integrated into production services.  
+**Baseline:** `3928d9947b1ed11752d992c77c86f64e537eb5ea`.
+
+## Goals
+
+Preserve the current producer → transport → broker/receiver → evidence → backend → UI ownership model while replacing only platform-dependent boundaries. The event/artifact wire contracts, evidence formats, session identifiers, sequence semantics and capture categories remain shared.
+
+## Proposed process topology
+
+```mermaid
+flowchart LR
+  subgraph UserSession["Interactive Windows user session"]
+    UI["Origin Trace host"]
+    Supervisor["Session supervisor"]
+    Brave["Instrumented Brave"]
+    Renderer["Renderer / V8 probes"]
+    Browser["Browser-process bridge"]
+    Broker["Event broker"]
+    Receiver["Artifact receiver"]
+    Backend["Rust backend"]
+    Store[("Per-session evidence store")]
+    UI --> Supervisor
+    Supervisor --> Brave
+    Supervisor --> Broker
+    Supervisor --> Receiver
+    Supervisor --> Backend
+    Renderer -->|Mojo/shared-memory bounded queue| Browser
+    Browser -->|Authenticated Named Pipe| Broker
+    Browser -->|Authenticated Named Pipe| Receiver
+    Broker --> Store
+    Receiver --> Store
+    Backend --> Store
+    UI --> Backend
+  end
+```
+
+No service binds a TCP port or accepts LAN clients. Named Pipes are local IPC endpoints; create them with remote-client rejection and a restrictive DACL.
+
+## Named Pipe endpoint model
+
+Use separate session-scoped endpoints for the event broker and artifact receiver, preserving their independent failure/retry behavior. The exact name format must be deterministic within a session but unguessable outside the user/session boundary. A candidate is:
+
+`\\.\pipe\REB\<user-sid-hash>\<session-id>\<channel>\<random-instance>`
+
+The final form must be tested against Windows named-pipe naming rules and path length constraints. Do not expose a raw access token in a pipe name.
+
+### Security descriptor and client identity
+
+- Obtain the current logon token's `TokenUser` SID; do not use a username string or assume profile-directory permissions.
+- Create an explicit protected DACL granting only the intended SID. Any SYSTEM/service account ACE must be justified by the actual service identity model and recorded in an ADR. Never grant `Everyone`, `Users` or `Authenticated Users`.
+- Set `PIPE_REJECT_REMOTE_CLIENTS`. Do not create a TCP fallback.
+- Verify the connected peer's SID (impersonation + thread token, or an equivalently strong documented method) and process ownership where required.
+- Keep the per-session 32-byte token and 64-byte hello contract. Validate magic, protocol version, structure size, session ID, all reserved bytes and token in constant time.
+- Store token material in a file/handle with a protected ACL, no reparse-point traversal and atomic creation. Keep it out of process command lines and diagnostics where the current launch design can be changed safely.
+- Fail closed on ACL construction/verification errors, peer mismatch, malformed hello, duplicate session, timeout and unexpected disconnect.
+
+## Stream and framing semantics
+
+The existing local socket interfaces are byte streams. Named Pipes must use byte mode for the compatibility path, not assume a single read equals one record. All reads/writes must be exact, bounded by explicit maximums and deadlines. Preserve current protocol-level frame boundaries, acknowledgements, sequence counters, retry behavior, artifact checksums and stop/drain accounting. Keep event and artifact channels separate.
+
+Use overlapped I/O for interruptible deadlines and cancellation. A server instance must support the required concurrency model without blocking renderer/probe hot paths. The browser continues to enqueue into bounded queues; only dedicated writer threads perform I/O. Disconnects must be observable and counted, never silently treated as success.
+
+## Process supervision
+
+Use Windows Job Objects for process-tree ownership and cleanup. The implementation must account for Chromium's process model, descendants, browser restarts, breakaway flags, nested jobs and already-exited processes. The launcher owns the job and must kill/reap only processes created for that session. Define graceful shutdown, bounded drain, then forced termination. Do not map POSIX process-group IDs to Windows process IDs.
+
+## Filesystem and persistence
+
+- Resolve home/profile paths using Windows known-folder APIs and Unicode paths.
+- Create private per-session directories and token files with explicit user-only ACLs.
+- Reject unexpected reparse points, non-regular files, unsafe hard-link state and unexpected ownership.
+- Preserve atomic persistence by creating a same-volume temporary file, flushing contents, applying final ACLs, then using an appropriate atomic replacement primitive. Define crash recovery and cleanup.
+- Implement cooperative workspace locking with a stable sidecar and a Windows-native locking primitive; test multiple handles/processes and stale locks.
+- Preserve existing evidence and export formats byte-for-byte where compatible.
+
+## Rust backend boundary
+
+Create a platform module for process ownership, random generation, path discovery, ACL-checked file access, locking and atomic saves. Keep analysis and protocol code platform-independent. Gate Unix imports and implementations with `cfg(unix)`; provide concrete `cfg(windows)` implementations. No required path may silently fall through to a no-op or unsupported success.
+
+## Native application host
+
+Keep `apps/research-ui/` shared wherever possible. Select WebView2, Tauri or a native C++ host only after tracing every AppKit/WKWebView bridge and lifecycle behavior. The host must provide session startup, paired browser selection, dedicated profiles, settings, native dialogs, unsaved-work protection, log access and reliable shutdown. The host may not implement capture by injecting page JavaScript or by using an ordinary uninstrumented browser.
+
+## Failure and shutdown sequence
+
+1. Stop admitting new session operations and new capture work.
+2. Send the protocol-defined stop request to browser and services.
+3. Let renderer/browser writers flush bounded queues and final stream-end/accounting records.
+4. Drain broker/artifact receiver within existing bounded deadlines.
+5. Close pipe instances and backend connections; persist terminal session state.
+6. Gracefully stop browser/helpers; after the deadline, terminate only the session-owned Job Object.
+7. Verify no owned process or open session resource remains; report any failure.
+
+## Required invariants
+
+- Local-only IPC and authenticated peer/session identity.
+- Same versioned event, artifact and recording contracts.
+- Bounded queues, buffers, frame sizes, I/O and retries.
+- Explicit gap/drop accounting.
+- No credential values in logs or UI by default.
+- Atomic persistence and user-only ACLs.
+- Deterministic cleanup and failure-closed behavior.
+
+## Open design questions
+
+- Exact pipe instance/name strategy and whether one or multiple instances are required per service.
+- Whether the browser and services share the same user token or need a narrowly scoped service SID.
+- Whether the existing hello can remain byte-for-byte identical for all channels.
+- The precise MSVC/Chromium API constraints for overlapped pipe I/O and shutdown.
+- The application host choice after a complete inventory of Swift bridge usage.
+
+Any resolution must be recorded in `DECISIONS.md` before broad integration.
