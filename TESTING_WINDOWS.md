@@ -110,3 +110,17 @@ The listener currently has one pending instance at a time; it is not yet a produ
 Latest run: https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 for commit `2391ac1d999a927ac65e7240e7bb45791b789b94`.
 
 CMake configuration and MSVC Release build passed; CTest 1/1 passed. The test verifies an unsignaled stop event times out, an I/O event returns `kIoReady`, a stop request from a separate thread returns `kStopRequested` even while waiting for I/O, and the manual-reset stop state remains signaled. This does not yet test actual console keystrokes or service-manager callbacks.
+
+
+## Extended validation — stop-aware pipe cancellation
+
+Latest run: [#18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727), commit 21b89736fa597066a648fef6befabd695719c1b8.
+
+CMake configure, MSVC Release build and CTest 1/1 passed on Windows Server 2022.
+
+Added runtime checks:
+- Start a listener accept with an infinite deadline and no client; request stop from the test thread; assert that ConnectNamedPipe is cancelled and accept returns the stop-cancellation error.
+- Connect and authenticate a client, start a server ReadExact with an infinite deadline and no payload, request stop; assert that the pending ReadFile is cancelled and reaped, and that the client connection remains safe until released.
+- Existing token, listener, handshake and stop-event tests continue to execute in the same CTest binary.
+
+Not yet tested: active WriteFile cancellation, simultaneous completion/stop at high iteration counts, actual console Ctrl+C injection, SCM callbacks, and integration into service shutdown/drain paths.

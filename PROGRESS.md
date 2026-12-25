@@ -121,3 +121,17 @@ Read `AGENTS.md`, this file, `WINDOWS_PARITY.md`, `BLOCKERS.md`, `WINDOWS_ARCHIT
 - Added CTest coverage for no-stop timeout, I/O-ready, cross-thread stop request and persistent signaled state.
 - Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827, commit `2391ac1d999a927ac65e7240e7bb45791b789b94`, passed CMake configure, MSVC Release build and CTest 1/1 on Windows Server 2022.
 - The primitive is not yet wired into broker/receiver/recorder loops, `CancelIoEx`, or Windows service-control callbacks. P0 service stop/drain integration remains open.
+
+
+## Latest milestone — stop-aware overlapped I/O (2026-12-26)
+
+- Added optional cancellation-event parameters to ConnectClient, AcceptClient, AuthenticateClient, ReadSome, ReadExact, WriteExact, NamedPipeListener::Accept and ConnectAuthenticatedLocalIpc.
+- CompleteOverlapped waits for stop and completion together, gives stop priority, invokes CancelIoEx on cancellation/timeout, waits until the I/O event is signaled and calls GetOverlappedResult before returning. ConnectClient uses short WaitNamedPipeW slices and checks the stop event between waits.
+- Added tests for cancelling a pending ConnectNamedPipe listener accept and cancelling a blocked ReadFile on an already authenticated connection.
+- Initial CI attempts caught a private factory declaration mismatch and then a missing ConnectAuthenticatedLocalIpc header parameter; both were fixed.
+- Windows CI run [#18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727), commit 21b89736fa597066a648fef6befabd695719c1b8, passed CMake configure, MSVC Release build and CTest 1/1 on Windows Server 2022.
+- This remains a transport primitive. Broker/receiver/recorder still do not use StopSignal or pass its event to pipe operations. Active-write cancellation, cancellation races under load, and service drain/final-record accounting are still not verified.
+
+**Status correction:** Windows CI now exists for the isolated IPC/stop foundation. The earlier baseline note saying that no Windows CI existed is superseded. There is still no full-product Windows CI or Windows release packaging.
+
+**Next task:** WIN-110 — define typed cross-platform connection/listener ownership and integrate the transport into event broker and artifact receiver.

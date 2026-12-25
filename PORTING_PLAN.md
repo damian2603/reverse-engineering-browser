@@ -109,3 +109,10 @@ The isolated Windows IPC foundation is now tested through MSVC CMake/CTest for: 
 ## WIN-100 stop-event validation update — 2026-12-26
 
 Added `reb::windows::StopSignal`, a manual-reset Win32 event that maps console control notifications to stop, and provides `WaitForIoOrStop` / `WaitForStop`. MSVC Release build and CTest 1/1 passed on Windows Server 2022 in run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 (commit `2391ac1d999a927ac65e7240e7bb45791b789b94`). This is a tested primitive only: no service consumes it yet, and Named Pipe overlapped operations do not yet accept its handle as a cancellation source.
+
+
+## WIN-100 cancellation validation update — 2026-12-26 (supersedes earlier stop-I/O note)
+
+The Windows pipe API now accepts an optional stop-event handle in client connect, server accept, handshake read, partial/exact reads, writes and the authenticated client helper. Overlapped operations wait on both stop and completion handles (stop has priority); cancellation calls CancelIoEx, waits for completion and reaps the OVERLAPPED result before local storage is released. WaitNamedPipeW is polled in bounded slices so client connect can observe stop.
+
+MSVC Release build and CTest 1/1 passed in [run #18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727), commit 21b89736fa597066a648fef6befabd695719c1b8. Tests exercise stopping a pending server accept and cancelling an active authenticated pipe read. This is still a primitive: services do not yet wire their stop source into these APIs, and active-write cancellation and shutdown/drain accounting need further tests.

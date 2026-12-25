@@ -48,3 +48,8 @@ A blocker is not closed because a platform guard compiles, an executable starts,
 ## Stop-event implementation status correction
 
 - **WIN-B-017 remains P0 / OPEN:** `reb::windows::StopSignal` now exists and is tested, including `WaitForIoOrStop`, but the named-pipe operations and services do not yet use it. Integrate the stop handle into overlapped connect/read/write cancellation, cancel and reap operations safely, and preserve each service's drain semantics. Add cancellation races and stop-during-active-I/O tests.
+
+
+## Stop-event / overlapped cancellation status (supersedes earlier WIN-B-017 wording)
+
+- **WIN-B-017 — P0 — PARTIAL, OPEN:** Added optional stop handles to pipe connect/accept/handshake/read/write operations. CancelIoEx plus completion wait/reap is tested for a pending listener accept and blocked authenticated read. Production broker/receiver/recorder still do not pass a stop handle; active-write cancellation, repeated race testing and stream drain/final-record accounting remain unverified. Close only after service integration and stop-during-active-read/write/drain/crash tests pass.

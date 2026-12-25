@@ -39,3 +39,12 @@
 - Stop has priority when both stop and I/O events are signaled. Added unit coverage for timeout, I/O-ready and cross-thread stop request.
 - Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 passed MSVC Release build and CTest 1/1.
 - Stop-event integration with services and overlapped Named Pipe cancellation remains open.
+
+
+## 2026-12-26 — Stop-aware overlapped pipe I/O
+
+- Added optional stop-event parameters to pipe client connect, server accept, handshake authentication, partial/exact read, exact write, listener accept and authenticated connect helper.
+- Overlapped I/O now calls CancelIoEx on stop/timeout, waits for completion and reaps the operation result before releasing storage; client pipe discovery checks stop between bounded waits.
+- Added Windows tests for stopping a pending server accept and cancelling an active read on an authenticated pipe.
+- Windows CI [run #18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727) passed MSVC Release build and CTest 1/1.
+- Production services still do not consume the stop event; service drain and final event/artifact accounting remain open.

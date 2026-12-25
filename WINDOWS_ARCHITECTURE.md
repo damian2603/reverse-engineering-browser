@@ -139,3 +139,12 @@ The current listener is a low-level primitive only. It does not yet combine pipe
 `reb::windows::StopSignal` owns a manual-reset event and registers one process-wide console-control handler. Ctrl+C, Ctrl+Break, close, logoff and shutdown notifications set the event; service/supervisor code can call `RequestStop()` from its control callback. `WaitForIoOrStop` waits for an overlapped I/O event and the stop event together, with stop taking precedence when both are already signaled.
 
 This is not yet a complete port of `services/stop_signal.hpp`: the service handlers do not use this object yet, the event is not passed into `NamedPipe::ReadSome`/`ReadExact`/`WriteExact`/`AcceptClient`, and no `CancelIoEx` drain/reap integration is in place. The service port must preserve stop priority, quiet drain, final stream accounting and bounded shutdown deadlines.
+
+
+## Cancellation-aware overlapped I/O
+
+The pipe APIs accept an optional borrowed stop-event handle. CompleteOverlapped waits on the operation event and the supplied stop event, with stop ordered first. On stop or timeout it calls CancelIoEx(pipe, &overlapped), waits for the overlapped event, and calls GetOverlappedResult before the OVERLAPPED and event storage leave scope. The caller must keep both the pipe and stop-event handles alive until the operation returns. ConnectClient checks cancellation between short WaitNamedPipeW waits; accept, handshake, reads and writes pass the handle to overlapped completion.
+
+CI has verified stop cancellation of a pending server accept and of a blocked read after the connection hello was authenticated. It has not yet verified write cancellation, repeated stop/cancel races, stop while an ACK or artifact record is being drained, or cancellation from actual SCM service-control callbacks.
+
+This is not yet service integration. The existing broker, receiver and recorder still run their POSIX signal/wakeup and descriptor loops. Their Windows wrappers must connect the process stop event to these optional arguments while preserving bounded drain deadlines, final sequence/stream-end accounting and explicit lost-record reporting.

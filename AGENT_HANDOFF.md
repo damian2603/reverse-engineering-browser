@@ -116,3 +116,13 @@ Do not run `git clean`, reset, checkout-overwrite or broad formatting over user 
 - Latest Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 passed CMake configure, MSVC Release build and CTest 1/1.
 - The stop event is not yet connected to `NamedPipe` operations or production services; the next work must add cancellation-aware overlapped I/O and then port broker/receiver/recorder stop/drain loops.
 - Current branch HEAD: `2391ac1d999a927ac65e7240e7bb45791b789b94`.
+
+
+## Latest milestone — stop-aware pipe cancellation
+
+- Current HEAD: 21b89736fa597066a648fef6befabd695719c1b8.
+- Pipe APIs accept an optional cancellation event for connect, accept, handshake read, partial/exact reads and writes; CompleteOverlapped uses CancelIoEx, waits for event completion and reaps the result before returning.
+- ConnectClient checks stop between bounded WaitNamedPipeW calls.
+- New Windows CI [run #18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727) passed configure, MSVC Release and CTest 1/1. Tests cover stop-cancelled accept and active authenticated read.
+- Production services still use POSIX transport/control APIs. The next required task is WIN-110: add a typed POSIX/Windows connection/listener abstraction and port broker, artifact receiver and recorder, including stop/drain behavior. Do not cast Win32 HANDLE to int.
+- Remaining local IPC hardening: add active-write cancellation and stress/race tests; add explicit remote/foreign-user denial tests; validate/create the private parent session directory for token files; integrate the stop event into real service control callbacks.
