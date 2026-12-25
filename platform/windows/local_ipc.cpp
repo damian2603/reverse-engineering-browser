@@ -408,19 +408,22 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
     return false;
   }
 
+  // Impersonation is only reliable after the client has sent data. Read
+  // exactly the fixed-size hello first; no application record is consumed
+  // before the peer identity and token are authenticated.
+  LocalIpcHello hello{};
+  auto hello_bytes = std::span<std::byte>(
+      reinterpret_cast<std::byte*>(&hello), sizeof(hello));
+  if (!ReadExactImpl(hello_bytes, timeout_ms, error)) {
+    return false;
+  }
+
   std::wstring peer_sid;
   if (!PeerSid(handle_, peer_sid, error)) {
     return false;
   }
   if (peer_sid != owner_sid_) {
     error = "Named Pipe client SID does not match the session owner";
-    return false;
-  }
-
-  LocalIpcHello hello{};
-  auto hello_bytes = std::span<std::byte>(
-      reinterpret_cast<std::byte*>(&hello), sizeof(hello));
-  if (!ReadExactImpl(hello_bytes, timeout_ms, error)) {
     return false;
   }
 

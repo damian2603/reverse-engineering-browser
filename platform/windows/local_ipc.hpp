@@ -76,7 +76,6 @@ class NamedPipe final {
   [[nodiscard]] bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
   [[nodiscard]] bool connected() const noexcept { return connected_; }
   [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
-  [[nodiscard]] HANDLE native_handle() const noexcept { return handle_; }
 
  private:
   [[nodiscard]] bool ReadExactImpl(std::span<std::byte> output,
