@@ -92,8 +92,7 @@ class NamedPipe final {
   [[nodiscard]] static bool CreateServerInstance(std::wstring_view pipe_name,
                                                  bool first_instance,
                                                  NamedPipe& output,
-                                                 std::string& error,
-                                                 HANDLE cancel_event = nullptr);
+                                                 std::string& error);
   [[nodiscard]] bool ReadExactImpl(std::span<std::byte> output,
                                    DWORD timeout_ms,
                                    std::string& error,
