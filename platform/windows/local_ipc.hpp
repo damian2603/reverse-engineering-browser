@@ -95,6 +95,17 @@ class NamedPipe final {
 // Converts the current process token's TokenUser SID to its canonical string.
 [[nodiscard]] bool CurrentUserSid(std::wstring& sid, std::string& error);
 
+// Secure token-file equivalents for the existing POSIX helpers. Files are
+// opened without following reparse points and must have a protected DACL and
+// a single current-user allow ACE. The parent session directory must itself
+// be private to the current user.
+[[nodiscard]] bool LoadLocalIpcToken(std::wstring_view path,
+                                     LocalIpcToken& token,
+                                     std::string& error);
+[[nodiscard]] bool LoadOrCreateLocalIpcToken(std::wstring_view path,
+                                             LocalIpcToken& token,
+                                             std::string& error);
+
 // Connects and sends the existing protocol hello. This does not change the
 // wire structure or token format shared with macOS.
 [[nodiscard]] bool ConnectAuthenticatedLocalIpc(std::wstring_view pipe_name,

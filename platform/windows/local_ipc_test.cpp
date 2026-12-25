@@ -22,6 +22,8 @@ namespace {
 using reb::LocalIpcHello;
 using reb::LocalIpcToken;
 using reb::windows::ConnectAuthenticatedLocalIpc;
+using reb::windows::LoadLocalIpcToken;
+using reb::windows::LoadOrCreateLocalIpcToken;
 using reb::windows::NamedPipe;
 
 enum class HelloCase { kWrongToken, kWrongSession, kWrongVersion, kReservedByte };
@@ -165,6 +167,46 @@ void TestInvalidPipeName() {
   Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
 }
 
+
+void TestSecureTokenFile() {
+  std::array<wchar_t, 32768> directory_buffer{};
+  const DWORD written = GetTempPathW(
+      static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
+  Check(written > 0 && written < directory_buffer.size(), "GetTempPathW failed");
+  const std::wstring directory(directory_buffer.data(), written);
+
+  const std::wstring path = directory + L"reb-ipc-token-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-" +
+      std::to_wstring(GetTickCount64()) + L".txt";
+  LocalIpcToken created{};
+  LocalIpcToken loaded{};
+  LocalIpcToken loaded_again{};
+  std::string error;
+  Check(LoadOrCreateLocalIpcToken(path, created, error), error.c_str());
+  Check(LoadLocalIpcToken(path, loaded, error), error.c_str());
+  Check(created == loaded, "loaded token differs from the generated token");
+  Check(LoadOrCreateLocalIpcToken(path, loaded_again, error), error.c_str());
+  Check(created == loaded_again, "LoadOrCreate unexpectedly replaced an existing token");
+
+  HANDLE raw_file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                                nullptr);
+  Check(raw_file != INVALID_HANDLE_VALUE, "could not open test token for corruption check");
+  const char corrupt_byte = 'z';
+  DWORD bytes_written = 0;
+  Check(WriteFile(raw_file, &corrupt_byte, 1, &bytes_written, nullptr) != FALSE &&
+            bytes_written == 1,
+        "could not corrupt test token file");
+  Check(FlushFileBuffers(raw_file) != FALSE, "could not flush corrupted token");
+  CloseHandle(raw_file);
+  LocalIpcToken corrupt{};
+  Check(!LoadLocalIpcToken(path, corrupt, error),
+        "corrupted token file was accepted");
+  Check(!LoadOrCreateLocalIpcToken(path, corrupt, error),
+        "LoadOrCreate silently replaced a corrupt existing token");
+  Check(DeleteFileW(path.c_str()) != FALSE, "test token file cleanup failed");
+}
+
 void TestAcceptTimeout() {
   NamedPipe server;
   std::string error;
@@ -178,6 +220,7 @@ void TestAcceptTimeout() {
 }  // namespace
 
 int main() {
+  TestSecureTokenFile();
   AuthenticateCase();
   TestInvalidHello(HelloCase::kWrongToken);
   TestInvalidHello(HelloCase::kWrongSession);

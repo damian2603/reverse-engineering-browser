@@ -7,6 +7,8 @@
 #include "local_ipc.hpp"
 
 #include <sddl.h>
+#include <aclapi.h>
+#include <bcrypt.h>
 
 #include <algorithm>
 #include <array>
@@ -134,6 +136,209 @@ bool PeerSid(const HANDLE pipe, std::wstring& sid, std::string& error) {
   return SidFromToken(token.get(), sid, error);
 }
 
+
+int HexValue(const char value) noexcept {
+  if (value >= '0' && value <= '9') return value - '0';
+  if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+  if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+  return -1;
+}
+
+std::string EncodeToken(const LocalIpcToken& token) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string encoded(token.size() * 2, '\0');
+  for (std::size_t index = 0; index < token.size(); ++index) {
+    const unsigned value = std::to_integer<unsigned>(token[index]);
+    encoded[index * 2] = kHex[value >> 4];
+    encoded[index * 2 + 1] = kHex[value & 0x0fU];
+  }
+  return encoded;
+}
+
+bool DecodeToken(const std::string_view encoded, LocalIpcToken& token) noexcept {
+  if (encoded.size() != token.size() * 2) return false;
+  for (std::size_t index = 0; index < token.size(); ++index) {
+    const int high = HexValue(encoded[index * 2]);
+    const int low = HexValue(encoded[index * 2 + 1]);
+    if (high < 0 || low < 0) return false;
+    token[index] = static_cast<std::byte>((high << 4) | low);
+  }
+  return true;
+}
+
+bool ValidateTokenFileSecurity(const HANDLE file,
+                               const std::wstring& expected_sid,
+                               std::string& error) {
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
+  const DWORD status = GetSecurityInfo(file, SE_FILE_OBJECT,
+                                       OWNER_SECURITY_INFORMATION |
+                                           DACL_SECURITY_INFORMATION,
+                                       &owner, nullptr, &dacl, nullptr,
+                                       &raw_descriptor);
+  if (status != ERROR_SUCCESS) {
+    error = ErrorText("GetSecurityInfo(token file)", status);
+    return false;
+  }
+  ScopedLocalMemory descriptor(raw_descriptor);
+
+  LPWSTR raw_expected_sid = nullptr;
+  if (!ConvertStringSidToSidW(expected_sid.c_str(), &raw_expected_sid)) {
+    error = ErrorText("ConvertStringSidToSidW(token owner)", GetLastError());
+    return false;
+  }
+  ScopedLocalMemory expected_sid_storage(raw_expected_sid);
+  if (owner == nullptr || !EqualSid(owner, raw_expected_sid)) {
+    error = "Token file owner is not the current user";
+    return false;
+  }
+
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  if (!GetSecurityDescriptorControl(raw_descriptor, &control, &revision) ||
+      (control & SE_DACL_PROTECTED) == 0 || dacl == nullptr) {
+    error = "Token file must have a protected, non-null DACL";
+    return false;
+  }
+
+  ACL_SIZE_INFORMATION acl_info{};
+  if (!GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) ||
+      acl_info.AceCount != 1) {
+    error = "Token file DACL must contain exactly one access entry";
+    return false;
+  }
+
+  void* raw_ace = nullptr;
+  if (!GetAce(dacl, 0, &raw_ace) || raw_ace == nullptr) {
+    error = ErrorText("GetAce(token file DACL)", GetLastError());
+    return false;
+  }
+  const auto* const ace = static_cast<const ACE_HEADER*>(raw_ace);
+  if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE || ace->AceFlags != 0) {
+    error = "Token file DACL contains an unexpected ACE type or inheritance flag";
+    return false;
+  }
+  const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+  if (!EqualSid(const_cast<DWORD*>(&allowed->SidStart), raw_expected_sid)) {
+    error = "Token file DACL grants access to an unexpected SID";
+    return false;
+  }
+  return true;
+}
+
+bool ValidateTokenFileHandle(const HANDLE file,
+                             const std::wstring& expected_sid,
+                             std::uint64_t& file_size,
+                             std::string& error,
+                             const bool allow_empty = false) {
+  if (GetFileType(file) != FILE_TYPE_DISK) {
+    error = "Token handle is not a regular disk file";
+    return false;
+  }
+  FILE_ATTRIBUTE_TAG_INFO attributes{};
+  if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo,
+                                    &attributes, sizeof(attributes))) {
+    error = ErrorText("GetFileInformationByHandleEx(FileAttributeTagInfo)", GetLastError());
+    return false;
+  }
+  if ((attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    error = "Token path must refer to a regular file, not a directory or reparse point";
+    return false;
+  }
+
+  FILE_STANDARD_INFO standard{};
+  if (!GetFileInformationByHandleEx(file, FileStandardInfo, &standard, sizeof(standard))) {
+    error = ErrorText("GetFileInformationByHandleEx(FileStandardInfo)", GetLastError());
+    return false;
+  }
+  if (standard.Directory || standard.NumberOfLinks != 1 || standard.EndOfFile.QuadPart < 0) {
+    error = "Token file must be a non-directory file with exactly one hard link";
+    return false;
+  }
+  file_size = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
+  if ((allow_empty && file_size != 0) ||
+      (!allow_empty && file_size != 64 && file_size != 65)) {
+    error = allow_empty
+        ? "New token file unexpectedly contains data before the token write"
+        : "Token file must contain 64 hexadecimal characters and an optional newline";
+    return false;
+  }
+  return ValidateTokenFileSecurity(file, expected_sid, error);
+}
+
+bool ReadTokenFile(const HANDLE file,
+                   const std::wstring& path,
+                   LocalIpcToken& token,
+                   std::string& error) {
+  std::wstring sid;
+  if (!CurrentUserSid(sid, error)) return false;
+  std::uint64_t size = 0;
+  if (!ValidateTokenFileHandle(file, sid, size, error)) return false;
+
+  std::array<char, 65> buffer{};
+  std::size_t offset = 0;
+  while (offset < size) {
+    DWORD received = 0;
+    const DWORD requested = static_cast<DWORD>(size - offset);
+    if (!ReadFile(file, buffer.data() + offset, requested, &received, nullptr)) {
+      error = ErrorText("ReadFile(token file)", GetLastError());
+      return false;
+    }
+    if (received == 0) {
+      error = "Token file ended before its declared length";
+      return false;
+    }
+    offset += received;
+  }
+
+  std::string_view encoded(buffer.data(), static_cast<std::size_t>(size));
+  if (!encoded.empty() && encoded.back() == '\n') encoded.remove_suffix(1);
+  if (!DecodeToken(encoded, token)) {
+    error = "Token file must contain exactly 64 hexadecimal characters";
+    return false;
+  }
+  return true;
+}
+
+bool WriteTokenFile(const HANDLE file,
+                    const LocalIpcToken& token,
+                    std::string& error) {
+  const std::string encoded = EncodeToken(token) + '\n';
+  std::size_t offset = 0;
+  while (offset < encoded.size()) {
+    DWORD written = 0;
+    const DWORD requested = static_cast<DWORD>(encoded.size() - offset);
+    if (!WriteFile(file, encoded.data() + offset, requested, &written, nullptr)) {
+      error = ErrorText("WriteFile(token file)", GetLastError());
+      return false;
+    }
+    if (written == 0) {
+      error = "Token file write made no progress";
+      return false;
+    }
+    offset += written;
+  }
+  if (!FlushFileBuffers(file)) {
+    error = ErrorText("FlushFileBuffers(token file)", GetLastError());
+    return false;
+  }
+  return true;
+}
+
+bool FillRandomToken(LocalIpcToken& token, std::string& error) {
+  const NTSTATUS status = BCryptGenRandom(nullptr,
+      reinterpret_cast<PUCHAR>(token.data()),
+      static_cast<ULONG>(token.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  if (status < 0) {
+    error = "BCryptGenRandom failed with NTSTATUS " +
+            std::to_string(static_cast<std::uint32_t>(status));
+    return false;
+  }
+  return true;
+}
+
 bool ConstantTimeTokenEquals(const LocalIpcToken& left,
                              const LocalIpcToken& right) noexcept {
   unsigned difference = 0;
@@ -211,6 +416,100 @@ bool CurrentUserSid(std::wstring& sid, std::string& error) {
   }
   ScopedHandle token(raw_token);
   return SidFromToken(token.get(), sid, error);
+}
+
+
+bool LoadLocalIpcToken(const std::wstring_view path,
+                       LocalIpcToken& token,
+                       std::string& error) {
+  if (path.empty() || path.find(L'\0') != std::wstring_view::npos) {
+    error = "Token file path is empty or contains an embedded null";
+    return false;
+  }
+  const std::wstring file_path(path);
+  HANDLE raw_file = CreateFileW(file_path.c_str(), GENERIC_READ | READ_CONTROL,
+                                FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                                nullptr);
+  if (raw_file == INVALID_HANDLE_VALUE) {
+    const DWORD open_error = GetLastError();
+    error = ErrorText("CreateFileW(open token file)", open_error);
+    SetLastError(open_error);
+    return false;
+  }
+  ScopedHandle file(raw_file);
+  return ReadTokenFile(file.get(), file_path, token, error);
+}
+
+bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
+                               LocalIpcToken& token,
+                               std::string& error) {
+  if (path.empty() || path.find(L'\0') != std::wstring_view::npos) {
+    error = "Token file path is empty or contains an embedded null";
+    return false;
+  }
+  const std::wstring file_path(path);
+
+  std::wstring owner_sid;
+  if (!CurrentUserSid(owner_sid, error)) return false;
+  const std::wstring sddl = L"O:" + owner_sid + L"D:P(A;;GA;;;" + owner_sid + L")";
+  PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl.c_str(), SDDL_REVISION_1, &raw_descriptor, nullptr)) {
+    error = ErrorText("ConvertStringSecurityDescriptorToSecurityDescriptorW(token file)", GetLastError());
+    return false;
+  }
+  ScopedLocalMemory descriptor(raw_descriptor);
+  SECURITY_ATTRIBUTES security{};
+  security.nLength = static_cast<DWORD>(sizeof(security));
+  security.lpSecurityDescriptor = descriptor.get();
+  security.bInheritHandle = FALSE;
+
+  HANDLE raw_file = CreateFileW(file_path.c_str(),
+                                GENERIC_READ | GENERIC_WRITE | READ_CONTROL | DELETE,
+                                0, &security, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                                nullptr);
+  if (raw_file == INVALID_HANDLE_VALUE) {
+    const DWORD open_error = GetLastError();
+    if (open_error != ERROR_FILE_EXISTS && open_error != ERROR_ALREADY_EXISTS) {
+      error = ErrorText("CreateFileW(create token file)", open_error);
+      return false;
+    }
+
+    // Another session launcher may have won CREATE_NEW and still be flushing
+    // the file. Retry only the sharing violation; malformed or insecure files
+    // fail closed immediately.
+    for (unsigned attempt = 0; attempt < 80; ++attempt) {
+      if (LoadLocalIpcToken(path, token, error)) return true;
+      if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
+      Sleep(25);
+    }
+    error = "Timed out waiting for another process to finish creating the token file";
+    return false;
+  }
+
+  ScopedHandle file(raw_file);
+  std::uint64_t size = 0;
+  if (!ValidateTokenFileHandle(file.get(), owner_sid, size, error, true)) {
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo,
+                                     &disposition, sizeof(disposition));
+    return false;
+  }
+
+  if (!FillRandomToken(token, error) || !WriteTokenFile(file.get(), token, error)) {
+    // Deletion is requested by handle, not by path, so cleanup cannot unlink a
+    // replacement file supplied at the same path.
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo,
+                                     &disposition, sizeof(disposition));
+    return false;
+  }
+  error.clear();
+  return true;
 }
 
 NamedPipe::~NamedPipe() { Close(); }

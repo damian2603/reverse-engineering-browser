@@ -22,7 +22,7 @@ target_include_directories(reb_windows_local_ipc
 target_compile_features(reb_windows_local_ipc PUBLIC cxx_std_20)
 target_compile_definitions(reb_windows_local_ipc PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(reb_windows_local_ipc PRIVATE /W4 /WX /permissive- /sdl)
-target_link_libraries(reb_windows_local_ipc PUBLIC Advapi32)
+target_link_libraries(reb_windows_local_ipc PUBLIC Advapi32 Bcrypt)
 
 add_executable(reb_windows_local_ipc_test
   local_ipc_test.cpp
@@ -30,6 +30,6 @@ add_executable(reb_windows_local_ipc_test
 target_compile_features(reb_windows_local_ipc_test PRIVATE cxx_std_20)
 target_compile_definitions(reb_windows_local_ipc_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(reb_windows_local_ipc_test PRIVATE /W4 /WX /permissive- /sdl)
-target_link_libraries(reb_windows_local_ipc_test PRIVATE reb_windows_local_ipc Advapi32)
+target_link_libraries(reb_windows_local_ipc_test PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)
 
 add_test(NAME reb_windows_local_ipc COMMAND reb_windows_local_ipc_test)
