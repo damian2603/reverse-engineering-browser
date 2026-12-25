@@ -43,3 +43,8 @@ A blocker is not closed because a platform guard compiles, an executable starts,
 
 - **WIN-B-016 — P0:** multi-instance listener is tested but not integrated. Current broker, artifact receiver and recorder still own POSIX descriptors and direct `poll/read/write/accept` loops. Unblock with a typed connection/listener abstraction and service-specific stop/drain integration. Preserve the broker's single-session semantics and receiver/recorder sequential/multi-connection behavior rather than making every service accept unbounded work.
 - **WIN-B-017 — P0:** no combined stop-event + overlapped pipe wait API. Implement wait/cancel that can be interrupted by service shutdown while preserving current deadlines and final stream accounting; add cancellation race tests.
+
+
+## Stop-event implementation status correction
+
+- **WIN-B-017 remains P0 / OPEN:** `reb::windows::StopSignal` now exists and is tested, including `WaitForIoOrStop`, but the named-pipe operations and services do not yet use it. Integrate the stop handle into overlapped connect/read/write cancellation, cancel and reap operations safely, and preserve each service's drain semantics. Add cancellation races and stop-during-active-I/O tests.

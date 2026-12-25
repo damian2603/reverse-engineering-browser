@@ -112,3 +112,12 @@ Read `AGENTS.md`, this file, `WINDOWS_PARITY.md`, `BLOCKERS.md`, `WINDOWS_ARCHIT
 - This remains an isolated foundation; no production service calls `NamedPipeListener` yet.
 
 **Current next task:** WIN-110 — introduce a typed cross-platform transport/listener API and integrate it with the event broker and artifact receiver. Product parity remains 0%; the isolated primitives are tested but do not constitute an integrated feature.
+
+
+## Additional milestone — native Windows stop event (2026-12-26)
+
+- Added `platform/windows/stop_signal.hpp/.cpp` with a manual-reset stop event, process-wide console handler registration for Ctrl+C/Ctrl+Break/console close/logoff/shutdown, explicit `RequestStop()` for SCM or supervisor callbacks, and combined waiting for an I/O event or stop event.
+- When both handles are signaled, the combined wait prioritizes stop. Callers must still cancel and reap any overlapped I/O before releasing its buffers.
+- Added CTest coverage for no-stop timeout, I/O-ready, cross-thread stop request and persistent signaled state.
+- Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827, commit `2391ac1d999a927ac65e7240e7bb45791b789b94`, passed CMake configure, MSVC Release build and CTest 1/1 on Windows Server 2022.
+- The primitive is not yet wired into broker/receiver/recorder loops, `CancelIoEx`, or Windows service-control callbacks. P0 service stop/drain integration remains open.

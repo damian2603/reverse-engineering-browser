@@ -31,3 +31,11 @@
 - Added a test covering three authenticated client connections through one listener and fragmented data reads.
 - Corrected the pipe instance limit to `PIPE_UNLIMITED_INSTANCES`; Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307 passed MSVC Release build and CTest 1/1.
 - Production services still use POSIX transport APIs; this is not yet service-level parity.
+
+
+## 2026-12-26 — Native Windows stop event
+
+- Added `reb::windows::StopSignal`: manual-reset event, console-control handler, explicit programmatic stop request and combined wait for I/O or stop.
+- Stop has priority when both stop and I/O events are signaled. Added unit coverage for timeout, I/O-ready and cross-thread stop request.
+- Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 passed MSVC Release build and CTest 1/1.
+- Stop-event integration with services and overlapped Named Pipe cancellation remains open.

@@ -103,3 +103,10 @@ Latest run: https://github.com/damian2603/reverse-engineering-browser/actions/ru
 The build succeeded under MSVC 19.44.35230.0 and Windows SDK 10.0.26100.0; CTest passed 1/1. The test binary additionally opens one `NamedPipeListener` and accepts three sequential clients using the same pipe name, authenticates each client with the existing 64-byte session/token hello, performs a byte-stream round trip, and exercises chunked `ReadSome` collection when the client emits fragmented writes.
 
 The listener currently has one pending instance at a time; it is not yet a production service accept loop and has no stop-event integration. The broker/receiver must still enforce their own concurrency and queue bounds.
+
+
+## Extended validation — Windows stop event
+
+Latest run: https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 for commit `2391ac1d999a927ac65e7240e7bb45791b789b94`.
+
+CMake configuration and MSVC Release build passed; CTest 1/1 passed. The test verifies an unsignaled stop event times out, an I/O event returns `kIoReady`, a stop request from a separate thread returns `kStopRequested` even while waiting for I/O, and the manual-reset stop state remains signaled. This does not yet test actual console keystrokes or service-manager callbacks.

@@ -104,3 +104,8 @@ The project is done only when `WINDOWS_PARITY.md` contains verified evidence for
 ## WIN-100 validation update — 2026-12-26
 
 The isolated Windows IPC foundation is now tested through MSVC CMake/CTest for: authenticated Named Pipe stream transport, partial reads, a multi-instance listener with three sequential clients, current-user protected token-file creation/loading, BCrypt RNG, fail-closed malformed token handling. Native Windows CI passed on commit `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff` (https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307). WIN-100 remains `TESTED`, not `VERIFIED`: it is not integrated into services or the instrumented Brave. Parent directory ACL verification, adversarial foreign/remote client tests, stop/cancel races, and service integration remain open.
+
+
+## WIN-100 stop-event validation update — 2026-12-26
+
+Added `reb::windows::StopSignal`, a manual-reset Win32 event that maps console control notifications to stop, and provides `WaitForIoOrStop` / `WaitForStop`. MSVC Release build and CTest 1/1 passed on Windows Server 2022 in run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 (commit `2391ac1d999a927ac65e7240e7bb45791b789b94`). This is a tested primitive only: no service consumes it yet, and Named Pipe overlapped operations do not yet accept its handle as a cancellation source.

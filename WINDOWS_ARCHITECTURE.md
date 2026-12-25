@@ -132,3 +132,10 @@ The parent session directory is intentionally not created by this helper. The se
 `NamedPipeListener` owns a persistent pipe name and a pending server instance. When it accepts a client, it provisions the next instance before returning the connected `NamedPipe` object. The returned connections have independent RAII ownership, use the same protected DACL and remote-client rejection setting, and retain the same 64-byte handshake. `ReadSome` returns the bytes currently available; callers must preserve their own framing and accumulate partial reads rather than infer record boundaries.
 
 The current listener is a low-level primitive only. It does not yet combine pipe operations with a service stop event, nor does it implement the broker/receiver policy for maximum active connections, quiet drain, acknowledgement deadlines or dropped-record accounting. Those semantics must be ported at the shared transport boundary before production integration.
+
+
+## Windows stop-event primitive
+
+`reb::windows::StopSignal` owns a manual-reset event and registers one process-wide console-control handler. Ctrl+C, Ctrl+Break, close, logoff and shutdown notifications set the event; service/supervisor code can call `RequestStop()` from its control callback. `WaitForIoOrStop` waits for an overlapped I/O event and the stop event together, with stop taking precedence when both are already signaled.
+
+This is not yet a complete port of `services/stop_signal.hpp`: the service handlers do not use this object yet, the event is not passed into `NamedPipe::ReadSome`/`ReadExact`/`WriteExact`/`AcceptClient`, and no `CancelIoEx` drain/reap integration is in place. The service port must preserve stop priority, quiet drain, final stream accounting and bounded shutdown deadlines.

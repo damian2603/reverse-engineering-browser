@@ -108,3 +108,11 @@ Do not run `git clean`, reset, checkout-overwrite or broad formatting over user 
 - Set `nMaxInstances=PIPE_UNLIMITED_INSTANCES`; the caller/service must still impose practical active-connection limits.
 - Latest Windows run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864045307 passed configure, Release build and CTest 1/1. It covers three sequential clients, per-client hello authentication, round-trip data and fragmented stream reads.
 - Latest branch HEAD: `f7cb75a29292dd8c7702f18fa79cee9ffe3536ff`; next step is WIN-110: add a typed POSIX/Windows connection/listener API and port service accept/read/write/stop/drain loops. Do not cast Win32 `HANDLE` to an `int`.
+
+
+## Latest milestone — native Windows stop event
+
+- Added `platform/windows/stop_signal.hpp/.cpp` with console control handler, manual-reset event, `RequestStop`, and combined I/O/stop wait.
+- Latest Windows CI run https://github.com/damian2603/reverse-engineering-browser/actions/runs/51864595827 passed CMake configure, MSVC Release build and CTest 1/1.
+- The stop event is not yet connected to `NamedPipe` operations or production services; the next work must add cancellation-aware overlapped I/O and then port broker/receiver/recorder stop/drain loops.
+- Current branch HEAD: `2391ac1d999a927ac65e7240e7bb45791b789b94`.
