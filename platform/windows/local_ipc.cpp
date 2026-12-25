@@ -574,7 +574,7 @@ bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
                           (first_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0U);
   const DWORD pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
                           PIPE_REJECT_REMOTE_CLIENTS;
-  HANDLE pipe = CreateNamedPipeW(name.c_str(), open_mode, pipe_mode, 1,
+  HANDLE pipe = CreateNamedPipeW(name.c_str(), open_mode, pipe_mode, PIPE_UNLIMITED_INSTANCES,
                                  kPipeBufferBytes, kPipeBufferBytes, 0, &security);
   if (pipe == INVALID_HANDLE_VALUE) {
     error = ErrorText("CreateNamedPipeW", GetLastError());
