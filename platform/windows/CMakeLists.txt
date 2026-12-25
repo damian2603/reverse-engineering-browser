@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(reb_windows_local_ipc LANGUAGES CXX)
+
+if(NOT WIN32)
+  message(FATAL_ERROR "REB Windows local IPC must be configured with a native Windows toolchain.")
+endif()
+if(NOT MSVC)
+  message(FATAL_ERROR "REB Windows local IPC currently requires the Visual Studio MSVC toolchain.")
+endif()
+
+enable_testing()
+
+add_library(reb_windows_local_ipc STATIC
+  local_ipc.cpp
+)
+target_include_directories(reb_windows_local_ipc
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+)
+target_compile_features(reb_windows_local_ipc PUBLIC cxx_std_20)
+target_compile_definitions(reb_windows_local_ipc PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(reb_windows_local_ipc PRIVATE /W4 /WX /permissive- /sdl)
+target_link_libraries(reb_windows_local_ipc PUBLIC Advapi32)
+
+add_executable(reb_windows_local_ipc_test
+  local_ipc_test.cpp
+)
+target_compile_features(reb_windows_local_ipc_test PRIVATE cxx_std_20)
+target_compile_definitions(reb_windows_local_ipc_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(reb_windows_local_ipc_test PRIVATE /W4 /WX /permissive- /sdl)
+target_link_libraries(reb_windows_local_ipc_test PRIVATE reb_windows_local_ipc Advapi32)
+
+add_test(NAME reb_windows_local_ipc COMMAND reb_windows_local_ipc_test)

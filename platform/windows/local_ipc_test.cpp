@@ -1,0 +1,190 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include "local_ipc.hpp"
+
+#include <windows.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <thread>
+
+namespace {
+
+using reb::LocalIpcHello;
+using reb::LocalIpcToken;
+using reb::windows::ConnectAuthenticatedLocalIpc;
+using reb::windows::NamedPipe;
+
+enum class HelloCase { kWrongToken, kWrongSession, kWrongVersion, kReservedByte };
+
+void Check(const bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << '\n';
+    std::exit(1);
+  }
+}
+
+std::wstring TestPipeName() {
+  static std::atomic<unsigned long> counter{0};
+  return L"\\\\.\\pipe\\reb-windows-ipc-test-" +
+         std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(counter.fetch_add(1));
+}
+
+LocalIpcToken TestToken() {
+  LocalIpcToken token{};
+  for (std::size_t index = 0; index < token.size(); ++index) {
+    token[index] = static_cast<std::byte>((index * 17U + 3U) & 0xffU);
+  }
+  return token;
+}
+
+void AuthenticateCase() {
+  constexpr std::uint64_t kSession = 0x1020304050607080ULL;
+  const LocalIpcToken token = TestToken();
+  const std::wstring name = TestPipeName();
+  NamedPipe server;
+  std::string error;
+  Check(NamedPipe::CreateServer(name, server, error), error.c_str());
+
+  bool client_ok = false;
+  std::string client_error;
+  std::thread client([&] {
+    NamedPipe connection;
+    if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000, connection, client_error)) {
+      return;
+    }
+    std::array<std::byte, 4> acknowledgement{};
+    if (!connection.ReadExact(acknowledgement, 5'000, client_error)) {
+      return;
+    }
+    const std::array<std::byte, 7> payload = {
+        std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40},
+        std::byte{0x50}, std::byte{0x60}, std::byte{0x70}};
+    // Deliberately split writes: byte-mode pipes preserve a stream, not records.
+    for (const std::byte value : payload) {
+      const std::array<std::byte, 1> one{value};
+      if (!connection.WriteExact(one, 5'000, client_error)) {
+        return;
+      }
+    }
+    std::array<std::byte, 7> echoed{};
+    if (!connection.ReadExact(echoed, 5'000, client_error) || echoed != payload) {
+      client_error = "Client received an incorrect echoed byte stream";
+      return;
+    }
+    client_ok = true;
+  });
+
+  Check(server.AcceptClient(5'000, error), error.c_str());
+  std::uint32_t client_pid = 0;
+  const bool authenticated =
+      server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
+  Check(authenticated, error.c_str());
+    Check(client_pid == GetCurrentProcessId(), "authenticated peer PID did not match test process");
+    const std::array<std::byte, 4> acknowledgement = {
+        std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+    Check(server.WriteExact(acknowledgement, 5'000, error), error.c_str());
+    std::array<std::byte, 7> payload{};
+    Check(server.ReadExact(payload, 5'000, error), error.c_str());
+    Check(payload[0] == std::byte{0x10} && payload[6] == std::byte{0x70},
+          "fragmented client writes were not reassembled");
+  Check(server.WriteExact(payload, 5'000, error), error.c_str());
+
+  client.join();
+  Check(client_ok, client_error.empty() ? "client exchange failed" : client_error.c_str());
+}
+
+void TestInvalidHello(const HelloCase test_case) {
+  constexpr std::uint64_t kSession = 0x8877665544332211ULL;
+  const LocalIpcToken token = TestToken();
+  const std::wstring name = TestPipeName();
+  NamedPipe server;
+  std::string error;
+  Check(NamedPipe::CreateServer(name, server, error), error.c_str());
+
+  bool sent = false;
+  std::string client_error;
+  std::thread client([&] {
+    NamedPipe connection;
+    if (!NamedPipe::ConnectClient(name, 5'000, connection, client_error)) {
+      return;
+    }
+    LocalIpcHello hello{};
+    hello.session_id = kSession;
+    hello.token = token;
+    if (test_case == HelloCase::kWrongToken) {
+      hello.token[0] ^= std::byte{0x01};
+    } else if (test_case == HelloCase::kWrongSession) {
+      ++hello.session_id;
+    } else if (test_case == HelloCase::kWrongVersion) {
+      ++hello.version;
+    } else if (test_case == HelloCase::kReservedByte) {
+      hello.reserved[0] = std::byte{0x01};
+    }
+    const auto bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
+    sent = connection.WriteExact(bytes, 5'000, client_error);
+  });
+
+  Check(server.AcceptClient(5'000, error), error.c_str());
+
+  // A connected but not yet authenticated peer must not exchange application
+  // records; only AuthenticateClient may consume the 64-byte hello.
+  std::array<std::byte, 1> guarded_read{};
+  const std::array<std::byte, 1> guarded_write{std::byte{0x7f}};
+  std::string guard_error;
+  Check(!server.ReadExact(guarded_read, 25, guard_error),
+        "server allowed an application read before authentication");
+  guard_error.clear();
+  Check(!server.WriteExact(guarded_write, 25, guard_error),
+        "server allowed an application write before authentication");
+
+  std::uint32_t client_pid = 0;
+  const bool authenticated =
+      server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
+  client.join();
+  Check(sent, client_error.empty() ? "invalid hello was not sent" : client_error.c_str());
+  Check(!authenticated, "invalid hello was accepted");
+}
+
+void TestInvalidPipeName() {
+  NamedPipe server;
+  std::string error;
+  Check(!NamedPipe::CreateServer(L"\\\\.\\pipe\\bad name", server, error),
+        "invalid Named Pipe name was accepted");
+  Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
+}
+
+void TestAcceptTimeout() {
+  NamedPipe server;
+  std::string error;
+  Check(NamedPipe::CreateServer(TestPipeName(), server, error), error.c_str());
+  const ULONGLONG started = GetTickCount64();
+  Check(!server.AcceptClient(25, error), "AcceptClient succeeded without a client");
+  const ULONGLONG elapsed = GetTickCount64() - started;
+  Check(elapsed < 2'000, "AcceptClient did not respect its bounded timeout");
+}
+
+}  // namespace
+
+int main() {
+  AuthenticateCase();
+  TestInvalidHello(HelloCase::kWrongToken);
+  TestInvalidHello(HelloCase::kWrongSession);
+  TestInvalidHello(HelloCase::kWrongVersion);
+  TestInvalidHello(HelloCase::kReservedByte);
+  TestInvalidPipeName();
+  TestAcceptTimeout();
+  std::cout << "PASS: Windows Named Pipe authentication, byte-stream I/O and timeout tests\n";
+  return 0;
+}

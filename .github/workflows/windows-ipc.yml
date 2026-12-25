@@ -1,0 +1,37 @@
+name: Windows native IPC foundation
+
+on:
+  push:
+    branches:
+      - windows-port
+  pull_request:
+    paths:
+      - "platform/windows/**"
+      - ".github/workflows/windows-ipc.yml"
+      - "include/reb/local_ipc.hpp"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ipc-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msvc-x64:
+    name: MSVC x64 — Named Pipe transport
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Configure with Visual Studio
+        run: cmake -S platform/windows -B build/windows-ipc -A x64
+
+      - name: Build Release
+        run: cmake --build build/windows-ipc --config Release --parallel
+
+      - name: Run native Windows tests
+        run: ctest --test-dir build/windows-ipc -C Release --output-on-failure
