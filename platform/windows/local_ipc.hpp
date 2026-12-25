@@ -158,7 +158,8 @@ class NamedPipeListener final {
                                                  std::uint64_t session_id,
                                                  DWORD timeout_ms,
                                                  NamedPipe& output,
-                                                 std::string& error);
+                                                 std::string& error,
+                                                 HANDLE cancel_event = nullptr);
 
 }  // namespace reb::windows
 
