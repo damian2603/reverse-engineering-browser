@@ -30,3 +30,10 @@ For every update, record:
 6. Why the change preserves protocol, evidence and safety semantics.
 
 A blocker is not closed because a platform guard compiles, an executable starts, or a WSL workflow passes.
+
+
+## Follow-up security gaps discovered during isolated IPC validation
+
+- **WIN-B-013 — P0:** secure token helper assumes its parent session directory is already private. The helper validates the token file itself but does not validate every parent path component/reparse point or create the session directory. Unblock by implementing a secure per-session directory creator/validator and passing a validated directory handle/path into token creation.
+- **WIN-B-014 — P0:** no negative test currently proves a foreign-user or remote Named Pipe client is rejected by Windows policy. `PIPE_REJECT_REMOTE_CLIENTS` and SID checks are present in code; add a Windows integration test and record native evidence.
+- **WIN-B-015 — P0:** token helpers accept wide paths, while production service options and shared POSIX APIs currently use narrow `std::string` paths. Add an explicit Unicode Windows path boundary before service integration.

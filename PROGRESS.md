@@ -8,9 +8,9 @@
 ## Current status
 
 - **Current phase:** Phase 2 — Windows IPC and capture infrastructure (the isolated Named Pipe foundation is tested; service integration is next).
-- **Current task:** WIN-010 — continue the full platform audit; WIN-110 — integrate the tested transport with broker and artifact receiver.
+- **Current task:** WIN-010 — continue the full platform audit; WIN-110 — introduce typed transport handles and integrate the tested Windows transport with broker and artifact receiver.
 - **Overall verified Windows parity:** 0% (no Windows runtime feature has been ported and verified yet).
-- **Last completed milestone:** Windows Named Pipe foundation builds under MSVC and its CTest suite passes on Windows Server 2022; it is still an isolated component, not yet connected to the broker or Brave.
+- **Last completed milestone:** Windows Named Pipe plus secure session-token primitives build under MSVC and pass CTest on Windows Server 2022; they remain isolated from the broker, artifact receiver and Brave.
 - **Current blockers:** POSIX-only service transport, browser client stubs/unguarded POSIX sources, Unix-only backend process and storage code, macOS-only application host, no Windows CI or packaging.
 
 ## Completed
@@ -85,3 +85,19 @@ These are verified Windows-port percentages, not estimates of reusable upstream 
 ## Next agent handoff
 
 Read `AGENTS.md`, this file, `WINDOWS_PARITY.md`, `BLOCKERS.md`, `WINDOWS_ARCHITECTURE.md` and `AGENT_HANDOFF.md` first. The exact starting point and commands are in `AGENT_HANDOFF.md`. Do not repeat the baseline SHA/tree comparison unless the branch moved.
+
+
+## Additional milestone — secure token storage (2026-12-26)
+
+- Added `LoadLocalIpcToken` / `LoadOrCreateLocalIpcToken` in the Windows IPC module.
+- Token generation uses `BCryptGenRandom` with the system-preferred RNG. Files are created with a protected DACL for the current SID; loaders verify owner SID, the exact one-ACE non-inheriting DACL, regular-file attributes, reparse-point exclusion and a single hard link. Existing token content must be exactly 64 hexadecimal characters with an optional newline. Malformed files fail closed and are not overwritten.
+- The containing session directory remains a caller precondition; this helper does not yet create/validate its ACL.
+- Windows CI run [#7](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932), commit `bf8cd1a5f04eac9011e26a44b106b1aae98af688`, passed CMake configure, MSVC Release build and CTest 1/1 on Windows Server 2022.
+- CTest covers token creation, reload, stable reuse and rejection of a corrupted existing token, in addition to the Named Pipe protocol tests.
+
+
+## Current validation caveats
+
+- The isolated IPC/token component is tested, but it is not wired into the production broker, artifact receiver, recorder or instrumented Brave.
+- The Windows peer SID and hello checks are tested for same-user success and malformed hello; a distinct remote-client/foreign-user denial test is still required.
+- The parent token directory ACL, cancellation races, multi-instance Named Pipe listener, service drain/stop behavior and process supervision are not yet tested on Windows.

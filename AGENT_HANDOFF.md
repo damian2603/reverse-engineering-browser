@@ -7,7 +7,7 @@
 ## Exact state
 
 - Branch: `windows-port`
-- Current HEAD: `9ef73786196a4b2f48bc5f84f226a1b4ae36652f`
+- Current HEAD: `bf8cd1a5f04eac9011e26a44b106b1aae98af688`
 - Branch point: `3928d9947b1ed11752d992c77c86f64e537eb5ea`
 - Upstream and fork baseline: identical; compare result was 0 ahead / 0 behind.
 - Brave pin: `v1.99.57`
@@ -49,7 +49,7 @@ The initial migration docs are in the repository root:
 
 - Baseline ref and tree comparison: PASS.
 - Source-level findings: confirmed for the files inspected.
-- Native Windows IPC component: PASS — Windows Server 2022 / Visual Studio 2022 / MSVC 19.44.35230.0 / Windows SDK 10.0.26100.0; CMake Release build and CTest 1/1 passed in [run #2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246).
+- Native Windows IPC + token-store component: PASS — Windows Server 2022 / Visual Studio 2022 / MSVC 19.44.35230.0 / Windows SDK 10.0.26100.0; CMake Release build and CTest 1/1 passed in [run #7](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932).
 - Rust Windows target build/tests: NOT RUN.
 - Instrumented Brave build: NOT RUN.
 - Capture-to-evidence E2E: NOT RUN.
@@ -91,3 +91,12 @@ Do not run `git clean`, reset, checkout-overwrite or broad formatting over user 
 - Use small, coherent commits.
 - Do not commit `browser/worktree/`, generated Brave/Chromium sources, build output, recordings, token files or credentials.
 - Before a task is called TESTED, run its exact native Windows tests. Before VERIFIED, prove the complete relevant runtime boundary.
+
+
+## Latest milestone — token storage
+
+- Added `LoadLocalIpcToken` / `LoadOrCreateLocalIpcToken` with CSPRNG, user-owned protected DACL, no reparse-point/hardlink token files, strict token-format validation and fail-closed handling.
+- Latest branch commit at handoff: `bf8cd1a5f04eac9011e26a44b106b1aae98af688`.
+- Latest successful CI: [run #7](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932), CMake configure PASS, MSVC Release build PASS, CTest 1/1 PASS.
+- Parent session directory validation is not yet implemented; current token helper requires its caller to provide a private session directory.
+- Earlier failed CI attempts and fixes are described above; do not report the intermediate commits as passing.

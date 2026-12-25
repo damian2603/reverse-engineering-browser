@@ -79,3 +79,18 @@ Do not run these commands under Git Bash or WSL and treat them as Windows verifi
 ## Reporting template
 
 For every command record the exact invocation, runner/OS, compiler and SDK versions, exit code, test totals, failures and explicit skips. A missing tool or test is `NOT RUN`, never `PASS`. A compile-only check does not verify capture or product parity.
+
+
+## Extended validation — secure token file support
+
+The latest successful run is [#7, commit `bf8cd1a5f04eac9011e26a44b106b1aae98af688`](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51863539932).
+
+It passed the same Windows Server 2022 / Visual Studio 2022 / MSVC 19.44.35230.0 / Windows SDK 10.0.26100.0 configure, Release build and CTest 1/1 sequence.
+
+Added test cases:
+- Generate and persist a 32-byte token using `BCryptGenRandom`.
+- Reload the token and compare its bytes.
+- Call create-or-load again and confirm that the token is not replaced.
+- Corrupt the existing token file and assert that both load and create-or-load reject it rather than silently replacing it.
+
+The token file security contract checked in code requires the current SID as owner, a protected DACL with exactly one non-inheriting allow ACE for that SID, no directory/reparse-point attribute, and exactly one hard link. The parent session directory is not validated by this helper and remains an explicit precondition for its caller. The test does not yet cover a deliberately hostile parent directory or ACL tampering.

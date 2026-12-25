@@ -118,3 +118,10 @@ Keep `apps/research-ui/` shared wherever possible. Select WebView2, Tauri or a n
 - The application host choice after a complete inventory of Swift bridge usage.
 
 Any resolution must be recorded in `DECISIONS.md` before broad integration.
+
+
+## Session-token persistence
+
+The isolated Windows implementation uses `BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG)` for the 32-byte token and preserves the existing 64-hex-character (+ optional newline) file representation. The new file is created exclusively with a protected DACL whose only allow ACE is the current user SID. On load, the code checks the file handle rather than trusting path metadata: owner SID, protected DACL and exact ACE count/type/flags/SID, disk-file type, no directory/reparse-point attributes and one hard link. A malformed existing token fails closed.
+
+The parent session directory is intentionally not created by this helper. The session supervisor must create and validate that directory with a user-only ACL before calling the token API; this is still an open integration requirement. The token file API uses wide Windows paths, so the existing service `std::string` option parsing must be adapted without lossy ANSI conversions.
