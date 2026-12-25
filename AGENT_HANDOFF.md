@@ -7,12 +7,13 @@
 ## Exact state
 
 - Branch: `windows-port`
+- Current HEAD: `9ef73786196a4b2f48bc5f84f226a1b4ae36652f`
 - Branch point: `3928d9947b1ed11752d992c77c86f64e537eb5ea`
 - Upstream and fork baseline: identical; compare result was 0 ahead / 0 behind.
 - Brave pin: `v1.99.57`
 - Chromium pin: `157.0.8103.79`
 - V8 pin: `307108153d1e35e6e74528ee55f97b0cd59bf182`
-- Current verified native Windows feature parity: 0%.
+- Current verified native Windows product parity: 0% (the isolated IPC foundation is tested but no full product feature is integrated or end-to-end verified).
 - No browser checkout, build output or captured evidence has been committed.
 
 ## Last completed work
@@ -22,6 +23,8 @@
 3. Inspected representative native IPC, event broker, artifact receiver, Brave IPC clients, Rust Native Console process supervision and workspace-lease code.
 4. Confirmed the real critical path: native authenticated IPC → broker/receiver → Brave clients → Rust/session lifecycle → real capture E2E.
 5. Created `windows-port` from the exact main baseline.
+6. Implemented the isolated Win32 Named Pipe foundation with protected user DACL, remote-client rejection, byte-stream exact I/O, timeout/cancellation and handshake authentication.
+7. Added Windows MSVC CMake/CTest workflow. Run #1 first compiled successfully but test exposed error 1368; reordered peer impersonation after the fixed hello read. Run #2 on commit `9ef7378` passed configure, build and CTest 1/1.
 
 ## Changed files
 
@@ -36,12 +39,17 @@ The initial migration docs are in the repository root:
 - `BLOCKERS.md`
 - `CHANGELOG_WINDOWS.md`
 - `AGENT_HANDOFF.md`
+- `platform/windows/local_ipc.hpp`
+- `platform/windows/local_ipc.cpp`
+- `platform/windows/local_ipc_test.cpp`
+- `platform/windows/CMakeLists.txt`
+- `.github/workflows/windows-ipc.yml`
 
 ## Build/test status
 
 - Baseline ref and tree comparison: PASS.
 - Source-level findings: confirmed for the files inspected.
-- Native Windows compilation/tests: NOT RUN.
+- Native Windows IPC component: PASS — Windows Server 2022 / Visual Studio 2022 / MSVC 19.44.35230.0 / Windows SDK 10.0.26100.0; CMake Release build and CTest 1/1 passed in [run #2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246).
 - Rust Windows target build/tests: NOT RUN.
 - Instrumented Brave build: NOT RUN.
 - Capture-to-evidence E2E: NOT RUN.
@@ -50,17 +58,17 @@ This work was performed against the remote GitHub repository through repository 
 
 ## Failed experiments
 
-None in this session. No Windows runtime experiments were attempted.
+- Initial Windows IPC CTest run #1 built cleanly but failed with Win32 error 1368 (`ERROR_CANNOT_IMPERSONATE`): the server attempted `ImpersonateNamedPipeClient` before reading any client data. Reordered the handshake path to read the fixed-size hello first, then impersonate and validate SID; run #2 passed. See [run #1](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862450220) and [run #2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246).
 
 ## Exact next actions
 
-1. Finish WIN-010. Search all tracked source files for Windows blockers, not just Unix imports:
+1. Continue WIN-010. Search all tracked source files for Windows blockers, not just Unix imports:
    - `std::os::unix`, `libc::`, `/dev/urandom`, `geteuid`, `openat`, `flock`, `kill`, `process_group`, `poll`, `sigaction`, `unistd.h`, `sys/un.h`, `fcntl.h`, `uid_t`, `mode_t`, `renameat2`, `renamex_np`, `HOME`, `/tmp`, `xcrun`, `codesign`, `open`.
 2. Read all transport/service READMEs and versioned IPC/artifact contracts. Trace the full broker and receiver read/write loops, acknowledgements, drains and queue invariants.
-3. Implement WIN-100 in an isolated `platform/windows/` module: explicit user SID DACL, remote-client rejection, client SID validation, existing hello authentication, byte-stream exact I/O, overlapped timeout/cancellation and RAII handle ownership.
-4. Add MSVC CMake/CTest coverage and a Windows GitHub Actions job for that module. Keep the existing POSIX path unchanged.
-5. Integrate typed transport handles into the shared API; never cast `HANDLE` to `int`.
-6. Port broker and receiver, then browser clients. Only after those pass should the Rust lifecycle and end-to-end capture proceed.
+3. Introduce a typed cross-platform connection/listener interface preserving existing POSIX behavior and wrapping Windows `HANDLE` safely.
+4. Port broker and artifact receiver accept/read/write loops, bounded queues and shutdown drain to the new interface; add Windows service integration tests.
+5. Port Brave local IPC, probe and artifact clients to the same Windows Named Pipe transport; remove required non-POSIX failure stubs.
+6. Port Rust Console/process lifecycle and Windows ACL-safe persistence, then prove a real instrumented-browser capture.
 
 ## Local CMD inspection commands
 

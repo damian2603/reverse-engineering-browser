@@ -1,6 +1,6 @@
 # Windows Build and Test Guide
 
-**Status:** planning baseline only. No native Windows build or runtime test has been executed as of 2026-12-26.
+**Status:** the isolated Named Pipe foundation has been built and tested on Windows Server 2022; the full REB backend, services, instrumented Brave and application have not been built or run natively on Windows.
 
 ## Intended baseline
 
@@ -25,6 +25,19 @@ Do not infer exact VS, SDK, GN, Ninja or depot_tools versions from an unpinned m
 | Rust edition | `apps/origin-trace-backend/Cargo.toml` | `2024` |
 
 The repository guide currently notes Brave bootstrap's Node requirement as `>=24.16.0 <25`; verify the live pinned bootstrap script before installing. The existing Brave guide reports at least 150 GiB free and recommends 200–250 GiB for an initialized checkout/build. Confirm both against the pinned source before provisioning.
+
+## Verified CI result — isolated Named Pipe foundation
+
+Workflow: [Windows native IPC foundation](https://github.com/damian2603/reverse-engineering-browser/actions/workflows/windows-ipc.yml). Successful run: [#2, commit `9ef73786196a4b2f48bc5f84f226a1b4ae36652f`](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246).
+
+- Runner: Windows Server 2022 (`windows-2022`), OS build 10.0.20348.
+- Compiler: Visual Studio 2022, MSVC 19.44.35230.0; Windows SDK 10.0.26100.0.
+- Commands: `cmake -S platform/windows -B build/windows-ipc -A x64`; `cmake --build build/windows-ipc --config Release --parallel`; `ctest --test-dir build/windows-ipc -C Release --output-on-failure`.
+- Result: configure PASS, Release build PASS, CTest 1/1 PASS.
+- Test coverage: authenticated same-user handshake and round trip, fragmented byte-stream writes, wrong token/session/version/reserved bytes, pre-auth I/O rejection, invalid endpoint name and bounded accept timeout.
+- An earlier attempt failed with Win32 1368 because the server tried to impersonate before receiving client data; the implementation now reads the 64-byte hello first, then impersonates and validates SID. The corrected commit passed.
+
+This is evidence for the isolated transport component only. It is not a Windows build of the services, full Rust backend, instrumented Brave or native Origin Trace app.
 
 ## Native Windows command conventions
 

@@ -11,7 +11,7 @@
 - **TESTED:** relevant tests pass on a native Windows runner.
 - **VERIFIED:** the feature works in a packaged or supported native Windows runtime, and its security/failure behavior is covered.
 
-Shared Rust analysis algorithms, the web UI, JSON/evidence schemas and Chromium's upstream Windows support do not by themselves establish product-level Windows parity. All rows below describe the *integrated native Windows product*, not whether a shared code file can theoretically compile.
+Shared Rust analysis algorithms, the web UI, JSON/evidence schemas and Chromium's upstream Windows support do not by themselves establish product-level Windows parity. The isolated Windows Named Pipe primitive now builds and passes a focused CI test, but it is not connected to the services or Brave and does not change any product-feature status below. All rows describe the *integrated native Windows product*, not whether a shared code file can theoretically compile.
 
 | Feature | Upstream behavior | Windows implementation at baseline | Parity | Evidence required to advance |
 |---|---|---|---|---|

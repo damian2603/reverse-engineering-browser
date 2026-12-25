@@ -1,7 +1,13 @@
 # Windows Architecture
 
-**Status:** proposed design for the native Windows port; not yet integrated into production services.  
+**Status:** proposed architecture; the isolated Named Pipe primitive is implemented and passed MSVC/CTest on Windows Server 2022, but is not yet integrated into production services.  
 **Baseline:** `3928d9947b1ed11752d992c77c86f64e537eb5ea`.
+
+## Current implementation evidence
+
+`platform/windows/local_ipc.hpp/.cpp` now provides a Windows-only RAII Named Pipe endpoint with byte mode, overlapped exact reads/writes, bounded 64 MiB per-call I/O, deadlines/cancellation, a protected DACL granting the current user SID, `PIPE_REJECT_REMOTE_CLIENTS`, peer SID/PID checks and the unchanged 64-byte `LocalIpcHello`. The component and CTest test binary compile under MSVC; CTest 1/1 passes on Windows Server 2022 in [workflow run #2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246).
+
+This component is not a shared transport abstraction and is not yet called by the broker, artifact receiver or Brave. It therefore does not close the integrated IPC blocker or prove real capture.
 
 ## Goals
 

@@ -7,10 +7,10 @@
 
 ## Current status
 
-- **Current phase:** Phase 0 — baseline and source audit; initial design/port foundations next.
-- **Current task:** WIN-010 — finish the platform audit; WIN-100 is the first implementation target.
+- **Current phase:** Phase 2 — Windows IPC and capture infrastructure (the isolated Named Pipe foundation is tested; service integration is next).
+- **Current task:** WIN-010 — continue the full platform audit; WIN-110 — integrate the tested transport with broker and artifact receiver.
 - **Overall verified Windows parity:** 0% (no Windows runtime feature has been ported and verified yet).
-- **Last completed milestone:** created `windows-port` from the exact `main` baseline after confirming the fork and upstream were identical.
+- **Last completed milestone:** Windows Named Pipe foundation builds under MSVC and its CTest suite passes on Windows Server 2022; it is still an isolated component, not yet connected to the broker or Brave.
 - **Current blockers:** POSIX-only service transport, browser client stubs/unguarded POSIX sources, Unix-only backend process and storage code, macOS-only application host, no Windows CI or packaging.
 
 ## Completed
@@ -21,22 +21,26 @@
 - Read `AGENTS.md`, `README.md`, `SAFETY.md`, `CONTRIBUTING.md`, `Makefile`, `docs/README.md`, `docs/development/windows-linux-build.md`, `browser/README.md`, backend Cargo metadata, selected architecture/protocol material and platform-dependent source files.
 - Recorded Brave/Chromium/V8 pins: `v1.99.57`, `157.0.8103.79`, `307108153d1e35e6e74528ee55f97b0cd59bf182`.
 - Created branch `windows-port` based on `main`; no commits have been rewritten and `main` has not been changed.
+- Added `platform/windows/local_ipc.hpp/.cpp`: RAII `HANDLE` ownership, byte-mode Named Pipes, current-user protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, client SID/PID validation, unchanged hello authentication, bounded overlapped exact I/O, timeout and cancellation.
+- Added MSVC CMake/CTest target and `.github/workflows/windows-ipc.yml`.
+- Windows CI run [#2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246) passed on Windows Server 2022: CMake configure, MSVC Release build, CTest 1/1. The test exercises valid authenticated byte-stream exchange, fragmented writes, wrong token/session/version/reserved bytes, pre-auth I/O rejection, invalid endpoint name and bounded accept timeout.
+- Investigated and fixed first-run Win32 error 1368 (`ERROR_CANNOT_IMPERSONATE`): server now reads the fixed 64-byte client hello before impersonating the last pipe writer, then validates SID and token.
 
 ## In progress
 
 - Complete the platform-specific source inventory across Rust, C++, Brave overlays, scripts, tests and CI.
-- Define and implement the first Windows IPC primitive: same-user named-pipe endpoint, authenticated hello, bounded exact I/O and failure/timeout behavior.
-- Keep the implementation behind Windows-specific files until the shared transport boundary is ready; preserve the POSIX implementation.
+- Refactor the shared transport boundary so Windows `HANDLE`-based Named Pipes and existing POSIX descriptors are represented by a typed connection abstraction; never cast `HANDLE` to `int`.
+- Port broker and artifact receiver accept/read/write/drain paths to that abstraction while preserving protocol framing, backpressure and stop accounting.
 
 ## Next tasks
 
-1. Finish the P0 audit matrix and trace every producer/server/client in the event and artifact paths.
-2. Implement WIN-100 as a standalone MSVC/CTest-verifiable Windows transport component with explicit user SID ACL and remote-client rejection.
-3. Add a Windows CI job for that isolated component; do not mark the existing full product as Windows-buildable.
-4. Integrate the transport with the event broker and artifact receiver.
-5. Port the Brave browser-process clients and remove the current non-POSIX failure/no-op branches from required capture paths.
-6. Port Rust process supervision, safe storage and workspace leases.
-7. Prove an end-to-end session before beginning native host/package parity.
+1. Finish WIN-010 with a tracked-source inventory and per-component audit matrix; current findings are source-inspected, not yet exhaustive.
+2. Introduce a typed cross-platform connection/listener interface preserving existing POSIX behavior and wrapping Windows `HANDLE` safely.
+3. Port the event broker and artifact receiver to Windows Named Pipes; preserve authentication, byte-stream framing, bounded queues, acknowledgements and bounded drains.
+4. Port Brave local IPC, probe and artifact clients to the same Windows Named Pipe transport; remove required non-POSIX failure stubs.
+5. Port Rust process ownership, token generation, safe storage and workspace leases.
+6. Build and run the pinned instrumented Brave overlay on a native Windows runner.
+7. Prove real capture-to-evidence flow before native host and packaging parity.
 
 ## Build and test results
 
@@ -44,7 +48,10 @@
 |---|---|---|---|
 | GitHub fork/upstream commit comparison | GitHub API | PASS | Exact same commit and tree |
 | Recursive tree enumeration | GitHub API | PASS | 3,354 entries, not truncated |
-| Windows MSVC build | Not run | NOT RUN | No native Windows runner was executed in this session |
+| CMake configure | GitHub Actions / Windows Server 2022 | PASS | run #2, commit `9ef73786196a4b2f48bc5f84f226a1b4ae36652f` |
+| MSVC Release build | GitHub Actions / VS 2022, MSVC 19.44.35230.0, Windows SDK 10.0.26100.0 | PASS | `reb_windows_local_ipc.lib` and test EXE built with `/W4 /WX /permissive- /sdl` |
+| CTest | GitHub Actions / Windows Server 2022 | PASS | 1/1 test passed; [run #2](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51862541246) |
+| First CTest attempt | GitHub Actions / Windows Server 2022 | FAIL — fixed | run #1 returned Win32 1368 because impersonation preceded the first pipe read; fixed in commit `9ef7378` |
 | Rust Windows target check/test | Not run | NOT RUN | No local Windows toolchain/runtime |
 | C++ Windows service build | Not run | NOT RUN | Existing service code is POSIX-only |
 | Full Brave build | Not run | NOT RUN | Requires pinned upstream checkout, Windows toolchain and large disk |
@@ -70,7 +77,8 @@ These are verified Windows-port percentages, not estimates of reusable upstream 
 
 - Existing `docs/development/windows-linux-build.md` is a source-inspected guide, not proof of Windows builds.
 - A WSL development UI is not a native Windows capture product.
-- The native IPC API currently exposes POSIX integer file descriptors; the Windows transport needs an explicit handle/connection abstraction rather than truncating Win32 `HANDLE` values into `int`.
+- The native IPC API still exposes POSIX integer file descriptors; the Windows transport must be integrated through an explicit typed connection/listener abstraction rather than truncating Win32 `HANDLE` values into `int`.
+- The tested Windows Named Pipe foundation is not yet integrated with services or Brave. CI covers the initial local same-user authentication/data path and selected rejection/timeout cases; remote-client rejection, hostile ACL/reparse cases, overlapped I/O timeout/cancellation races and service-level multi-peer/drain behavior still need additional tests.
 - The current service signal/wakeup pipe and `poll` behavior must be replaced with Windows waitable events/overlapped I/O while preserving stop/drain semantics.
 - The remote GitHub API view cannot reveal an unpushed local working tree. The local `git status` and local dirty-diff state still need to be recorded by the next agent running in the user's checkout.
 
