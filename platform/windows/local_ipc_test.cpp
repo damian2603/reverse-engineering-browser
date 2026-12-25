@@ -97,7 +97,14 @@ void AuthenticateCase() {
         std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
     Check(server.WriteExact(acknowledgement, 5'000, error), error.c_str());
     std::array<std::byte, 7> payload{};
-    Check(server.ReadExact(payload, 5'000, error), error.c_str());
+    std::size_t received = 0;
+    while (received < payload.size()) {
+      std::size_t chunk = 0;
+      Check(server.ReadSome(std::span(payload).subspan(received), chunk,
+                            5'000, error), error.c_str());
+      Check(chunk > 0, "ReadSome returned no data");
+      received += chunk;
+    }
     Check(payload[0] == std::byte{0x10} && payload[6] == std::byte{0x70},
           "fragmented client writes were not reassembled");
   Check(server.WriteExact(payload, 5'000, error), error.c_str());
@@ -207,6 +214,51 @@ void TestSecureTokenFile() {
   Check(DeleteFileW(path.c_str()) != FALSE, "test token file cleanup failed");
 }
 
+
+void TestListenerMultipleClients() {
+  constexpr std::uint64_t kSession = 0x1122334455667788ULL;
+  constexpr std::size_t kClients = 3;
+  const LocalIpcToken token = TestToken();
+  const std::wstring name = TestPipeName();
+  NamedPipeListener listener;
+  std::string error;
+  Check(NamedPipeListener::Open(name, listener, error), error.c_str());
+
+  for (std::size_t index = 0; index < kClients; ++index) {
+    bool client_ok = false;
+    std::string client_error;
+    std::thread client([&] {
+      NamedPipe connection;
+      if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000,
+                                        connection, client_error)) {
+        return;
+      }
+      const std::array<std::byte, 5> payload = {
+          static_cast<std::byte>(index), std::byte{0x21}, std::byte{0x32},
+          std::byte{0x43}, std::byte{0x54}};
+      if (!connection.WriteExact(payload, 5'000, client_error)) {
+        return;
+      }
+      std::array<std::byte, 5> echoed{};
+      if (!connection.ReadExact(echoed, 5'000, client_error)) {
+        return;
+      }
+      client_ok = echoed == payload;
+      if (!client_ok) client_error = "multi-instance echo payload mismatch";
+    });
+
+    NamedPipe server;
+    Check(listener.Accept(5'000, server, error), error.c_str());
+    std::uint32_t pid = 0;
+    Check(server.AuthenticateClient(token, kSession, pid, 5'000, error), error.c_str());
+    std::array<std::byte, 5> payload{};
+    Check(server.ReadExact(payload, 5'000, error), error.c_str());
+    Check(server.WriteExact(payload, 5'000, error), error.c_str());
+    client.join();
+    Check(client_ok, client_error.empty() ? "multi-instance client failed" : client_error.c_str());
+  }
+}
+
 void TestAcceptTimeout() {
   NamedPipe server;
   std::string error;
@@ -222,6 +274,7 @@ void TestAcceptTimeout() {
 int main() {
   TestSecureTokenFile();
   AuthenticateCase();
+  TestListenerMultipleClients();
   TestInvalidHello(HelloCase::kWrongToken);
   TestInvalidHello(HelloCase::kWrongSession);
   TestInvalidHello(HelloCase::kWrongVersion);

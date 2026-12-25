@@ -537,6 +537,13 @@ NamedPipe& NamedPipe::operator=(NamedPipe&& other) noexcept {
 bool NamedPipe::CreateServer(const std::wstring_view pipe_name,
                              NamedPipe& output,
                              std::string& error) {
+  return CreateServerInstance(pipe_name, true, output, error);
+}
+
+bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
+                                     const bool first_instance,
+                                     NamedPipe& output,
+                                     std::string& error) {
   if (output.valid()) {
     error = "Output Named Pipe already owns a handle";
     return false;
@@ -563,8 +570,8 @@ bool NamedPipe::CreateServer(const std::wstring_view pipe_name,
   security.bInheritHandle = FALSE;
 
   const std::wstring name(pipe_name);
-  const DWORD open_mode =
-      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+  const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+                          (first_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0U);
   const DWORD pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
                           PIPE_REJECT_REMOTE_CLIENTS;
   HANDLE pipe = CreateNamedPipeW(name.c_str(), open_mode, pipe_mode, 1,
@@ -740,6 +747,58 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
   return true;
 }
 
+bool NamedPipe::ReadSome(const std::span<std::byte> output,
+                         std::size_t& bytes_read,
+                         const DWORD timeout_ms,
+                         std::string& error) const {
+  bytes_read = 0;
+  if (!valid() || !connected_) {
+    error = "ReadSome requires a connected Named Pipe";
+    return false;
+  }
+  if (server_ && !authenticated_) {
+    error = "Server Named Pipe reads require a successfully authenticated client";
+    return false;
+  }
+  if (output.size() > kMaxNamedPipeIoBytes) {
+    error = "Named Pipe read exceeds the maximum I/O bound";
+    return false;
+  }
+  if (output.empty()) {
+    error.clear();
+    return true;
+  }
+
+  ScopedHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (event.get() == nullptr) {
+    error = ErrorText("CreateEventW(ReadFile)", GetLastError());
+    return false;
+  }
+  OVERLAPPED operation{};
+  operation.hEvent = event.get();
+  DWORD transferred = 0;
+  const DWORD requested = static_cast<DWORD>(
+      std::min<std::size_t>(output.size(), std::numeric_limits<DWORD>::max()));
+  const BOOL read = ReadFile(handle_, output.data(), requested, &transferred, &operation);
+  if (!read) {
+    const DWORD code = GetLastError();
+    if (code != ERROR_IO_PENDING) {
+      error = ErrorText("ReadFile(Named Pipe)", code);
+      return false;
+    }
+    if (!CompleteOverlapped(handle_, operation, timeout_ms, transferred, error)) {
+      return false;
+    }
+  }
+  if (transferred == 0) {
+    error = "Named Pipe closed before a byte could be read";
+    return false;
+  }
+  bytes_read = transferred;
+  error.clear();
+  return true;
+}
+
 bool NamedPipe::ReadExact(const std::span<std::byte> output,
                           const DWORD timeout_ms,
                           std::string& error) const {
@@ -878,6 +937,74 @@ void NamedPipe::Close() noexcept {
   connected_ = false;
   authenticated_ = false;
   owner_sid_.clear();
+}
+
+
+NamedPipeListener::~NamedPipeListener() { Close(); }
+
+NamedPipeListener::NamedPipeListener(NamedPipeListener&& other) noexcept
+    : pipe_name_(std::move(other.pipe_name_)),
+      pending_(std::move(other.pending_)) {
+  other.pipe_name_.clear();
+}
+
+NamedPipeListener& NamedPipeListener::operator=(NamedPipeListener&& other) noexcept {
+  if (this != &other) {
+    Close();
+    pipe_name_ = std::move(other.pipe_name_);
+    pending_ = std::move(other.pending_);
+    other.pipe_name_.clear();
+  }
+  return *this;
+}
+
+bool NamedPipeListener::Open(const std::wstring_view pipe_name,
+                             NamedPipeListener& output,
+                             std::string& error) {
+  if (output.valid() || !output.pipe_name_.empty()) {
+    error = "Output Named Pipe listener is already open";
+    return false;
+  }
+  if (!NamedPipe::CreateServerInstance(pipe_name, true, output.pending_, error)) {
+    return false;
+  }
+  output.pipe_name_.assign(pipe_name);
+  error.clear();
+  return true;
+}
+
+bool NamedPipeListener::Accept(const DWORD timeout_ms,
+                               NamedPipe& connection,
+                               std::string& error) {
+  if (!valid() || pipe_name_.empty() || connection.valid()) {
+    error = "Accept requires an open listener and an empty connection output";
+    return false;
+  }
+
+  NamedPipe accepted(std::move(pending_));
+  if (!accepted.AcceptClient(timeout_ms, error)) {
+    pending_ = std::move(accepted);
+    return false;
+  }
+
+  // Keep the pipe name reserved while this client is active and have a
+  // listening instance ready for the next sequential/concurrent client.
+  NamedPipe next_instance;
+  if (!NamedPipe::CreateServerInstance(pipe_name_, false, next_instance, error)) {
+    accepted.Close();
+    Close();
+    return false;
+  }
+
+  pending_ = std::move(next_instance);
+  connection = std::move(accepted);
+  error.clear();
+  return true;
+}
+
+void NamedPipeListener::Close() noexcept {
+  pending_.Close();
+  pipe_name_.clear();
 }
 
 bool ConnectAuthenticatedLocalIpc(const std::wstring_view pipe_name,

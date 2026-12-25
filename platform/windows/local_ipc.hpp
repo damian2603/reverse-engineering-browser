@@ -65,6 +65,10 @@ class NamedPipe final {
                                         DWORD timeout_ms,
                                         std::string& error);
 
+  [[nodiscard]] bool ReadSome(std::span<std::byte> output,
+                               std::size_t& bytes_read,
+                               DWORD timeout_ms,
+                               std::string& error) const;
   [[nodiscard]] bool ReadExact(std::span<std::byte> output,
                                DWORD timeout_ms,
                                std::string& error) const;
@@ -78,6 +82,11 @@ class NamedPipe final {
   [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
 
  private:
+  friend class NamedPipeListener;
+  [[nodiscard]] static bool CreateServerInstance(std::wstring_view pipe_name,
+                                                 bool first_instance,
+                                                 NamedPipe& output,
+                                                 std::string& error);
   [[nodiscard]] bool ReadExactImpl(std::span<std::byte> output,
                                    DWORD timeout_ms,
                                    std::string& error) const;
@@ -90,6 +99,33 @@ class NamedPipe final {
   bool connected_ = false;
   bool authenticated_ = false;
   std::wstring owner_sid_;
+};
+
+
+class NamedPipeListener final {
+ public:
+  NamedPipeListener() noexcept = default;
+  ~NamedPipeListener();
+
+  NamedPipeListener(const NamedPipeListener&) = delete;
+  NamedPipeListener& operator=(const NamedPipeListener&) = delete;
+  NamedPipeListener(NamedPipeListener&& other) noexcept;
+  NamedPipeListener& operator=(NamedPipeListener&& other) noexcept;
+
+  [[nodiscard]] static bool Open(std::wstring_view pipe_name,
+                                 NamedPipeListener& output,
+                                 std::string& error);
+  // Accepts one connection and immediately provisions the next server
+  // instance. Multiple returned NamedPipe connections may remain active.
+  [[nodiscard]] bool Accept(DWORD timeout_ms,
+                            NamedPipe& connection,
+                            std::string& error);
+  void Close() noexcept;
+  [[nodiscard]] bool valid() const noexcept { return pending_.valid(); }
+
+ private:
+  std::wstring pipe_name_;
+  NamedPipe pending_;
 };
 
 // Converts the current process token's TokenUser SID to its canonical string.
