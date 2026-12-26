@@ -173,7 +173,7 @@ impl Service {
     }
 
     /// Holds every run from here on until the sender is dropped.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold(&self) -> std::sync::mpsc::Sender<()> {
         let (held, gate) = std::sync::mpsc::channel();
         *self.0.gate.lock().unwrap() = Some(gate);

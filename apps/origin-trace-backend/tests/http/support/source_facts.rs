@@ -2,6 +2,7 @@
 use super::{Server, assert_contract_response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::path::Path;
 
 pub(crate) fn source_facts_document(source: &str) -> Value {

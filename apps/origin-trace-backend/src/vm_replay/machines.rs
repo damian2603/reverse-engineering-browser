@@ -80,7 +80,7 @@ impl Caller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Caller {
     pub fn is_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.search, &other.search)
@@ -91,7 +91,7 @@ impl Caller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Search {
     pub fn found(&self) -> Option<Found> {
         self.found.borrow().clone()

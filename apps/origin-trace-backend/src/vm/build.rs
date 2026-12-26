@@ -28,7 +28,7 @@ pub(crate) struct Kept {
     contents: Contents,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Kept {
     /// How many contents were read and analyzed for these stores.
     pub(super) fn contents_read(&self) -> u64 {

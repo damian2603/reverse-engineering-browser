@@ -132,6 +132,7 @@ mod bin {
         out
     }
     pub const VOID: &[u8] = b"\x60\x00\x00";
+    #[cfg(unix)]
     pub const I32: &[u8] = b"\x60\x00\x01\x7f";
     pub fn body(code: &[u8]) -> Vec<u8> {
         let mut out = vec![0];

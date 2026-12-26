@@ -8,6 +8,7 @@
 mod body;
 #[cfg(unix)]
 mod client;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod engine;
 #[cfg(unix)]
 mod peer;
@@ -28,7 +29,9 @@ pub use peer::Peer;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::{io::AsRawFd, net::UnixStream};
-use std::{path::PathBuf, sync::atomic::AtomicU64, time::Duration};
+use std::{path::PathBuf, time::Duration};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use wasmparser::ValType;
 
 /// Full samples per window, as `kNativeWasmDispatchSampleBudget`. Page script
@@ -51,18 +54,29 @@ const MAX_OPERATORS: usize = 256;
 const MAX_MEMORY_PAGES: u64 = 16;
 const MAX_NAME_BYTES: usize = 64;
 const MAX_ARGS: usize = 16;
+#[cfg(unix)]
 const MAX_PAYLOAD: usize = 8_192;
+#[cfg(unix)]
 const MEMORY_SLICE: u32 = 4_096;
 /// Newest dispatch rows kept on the attachment. Counters stay exact past this.
 const OBSERVATION_WINDOW: usize = 32;
+#[cfg(unix)]
 const REQUEST_HEADER: usize = 56;
+#[cfg(unix)]
 const RESPONSE_HEADER: usize = 32;
+#[cfg(unix)]
 const MAGIC: u32 = 0x3157_4C52;
+#[cfg(unix)]
 const VERSION: u16 = 1;
+#[cfg(unix)]
 const OP_LIST: u16 = 1;
+#[cfg(unix)]
 const OP_READ: u16 = 2;
+#[cfg(unix)]
 const OP_WRITE: u16 = 3;
+#[cfg(unix)]
 const OP_CALL_EXPORT: u16 = 4;
+#[cfg(unix)]
 const OP_CALL_FUNCTION: u16 = 5;
 
 pub const FIXTURE_INSTANCE: u64 = 7;
@@ -135,6 +149,7 @@ impl Val {
     }
 }
 
+#[cfg(unix)]
 fn num_name(ty: NumType) -> &'static str {
     match ty {
         NumType::I32 => "i32",
@@ -171,6 +186,7 @@ pub enum Status {
     Unsupported,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
@@ -229,6 +245,7 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     PageScript,
+    #[cfg_attr(not(unix), allow(dead_code))]
     LiveCall,
 }
 
@@ -347,6 +364,7 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     }
 }
 
+#[cfg(unix)]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]

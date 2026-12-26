@@ -2,6 +2,7 @@
 //! with every store in its own temporary directory, OpenAPI contract
 //! assertions, event store records and directory snapshots. Topic-specific
 //! fixtures shared by several topic modules are in the child modules.
+#[cfg(unix)]
 pub(crate) mod broker;
 pub(crate) mod evidence_packages;
 pub(crate) mod source_facts;

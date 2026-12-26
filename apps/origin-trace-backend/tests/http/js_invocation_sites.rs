@@ -3,6 +3,7 @@
 use crate::support::source_facts::put_source_facts_artifact;
 use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Command};
 

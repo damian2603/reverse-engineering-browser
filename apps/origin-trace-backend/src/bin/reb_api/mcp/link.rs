@@ -469,6 +469,8 @@ impl Done {
     /// Nobody is told of the session this call started, so it does not stay
     /// open.
     pub(super) async fn abandon(&mut self, timeout: f64) {
+        #[cfg(not(unix))]
+        let _ = timeout;
         #[cfg(unix)]
         if let Outcome::Started(started) = &self.outcome {
             end_started(&started.endpoint, Some(&started.instance_id), timeout).await;

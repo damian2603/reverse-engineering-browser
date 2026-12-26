@@ -10,11 +10,13 @@
 //! no time budget and a request no size limit or deadline: a request that
 //! goes away, as when the reader stops Triskel, drops its future, which kills
 //! its worker.
+#[cfg(unix)]
 mod drawing;
 mod exchange;
 // The contained Triskel layout worker uses Unix descriptors/rlimit/getrusage.
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(unix)]
 mod triskel;
 #[cfg(unix)]
 mod worker;
@@ -26,10 +28,9 @@ use exchange::{encode, in_worker};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::io::{Read, Write};
-use std::{
-    sync::atomic::AtomicU64,
-    time::{Duration, Instant},
-};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 #[cfg(unix)]
 use worker::{no_core_dump, watch_memory};
@@ -50,6 +51,7 @@ const SHAPE: &str = "The graph layout body must be {\"graphs\": [{\"nodes\": [[w
 /// Two layouts at once keep a burst of graph views from taking every core; a
 /// third request waits for a slot instead of failing.
 static WORKERS: Semaphore = Semaphore::const_new(2);
+#[cfg(unix)]
 static MEMORY: AtomicU64 = AtomicU64::new(MEMORY_LIMIT);
 
 #[derive(Deserialize)]
@@ -72,6 +74,7 @@ struct Graph {
 struct Coord(f64);
 
 impl Coord {
+    #[cfg(unix)]
     fn rounded(value: f64) -> Self {
         let rounded = (value * 100.0).round() / 100.0;
         // Never write -0.

@@ -31,11 +31,14 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use std::{path::PathBuf, sync::atomic::AtomicU64};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 
 mod engine;
 #[cfg(unix)]
 mod peer;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod wire;
 
 pub use engine::{
@@ -87,6 +90,7 @@ fn unsupported_state(reason: &str) -> Value {
 
 /// The pausing half when the browser took the read and gave no answer that can
 /// be read. Nothing here is a fact about the page, so nothing says it runs.
+#[cfg(unix)]
 fn unread_state() -> Value {
     let mut state = unsupported_state("peer_not_answering");
     state["availability"] = json!("unknown");
@@ -279,6 +283,7 @@ struct Reply {
     body: Value,
 }
 
+#[cfg(unix)]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]

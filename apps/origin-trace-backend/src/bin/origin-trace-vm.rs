@@ -41,6 +41,7 @@ struct Options {
     lock_descriptor: Option<i32>,
 }
 /// `EX_TEMPFAIL` of sysexits.h, which lockf(1) answers with too.
+#[cfg(unix)]
 const BUSY: i32 = 75;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     origin_trace_backend::javascript_worker_entry();

@@ -29,6 +29,7 @@ impl Removed {
 /// include/reb/recording_format.hpp).
 pub const LOCK_NAME: &str = "recorder.lock";
 
+#[cfg(unix)]
 fn refuse(message: String) -> Error {
     Error::conflict(message).with_code(Code::StateConflict)
 }

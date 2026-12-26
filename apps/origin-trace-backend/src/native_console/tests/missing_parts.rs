@@ -3,6 +3,7 @@
 use super::*;
 use crate::native_console::refusals::{BROWSER_LOST, BROWSER_MISSING, HELPER_MISSING};
 
+#[cfg(unix)]
 async fn state_and_refusal(console: &NativeConsole) -> (String, String) {
     let state = console.state().await;
     assert_eq!(state["available"], false);

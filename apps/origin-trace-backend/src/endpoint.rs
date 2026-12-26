@@ -73,7 +73,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Holds an exclusive lock on a directory while it publishes or retires.
-struct Serialized(File);
+struct Serialized(#[cfg_attr(not(unix), allow(dead_code))] File);
 impl Serialized {
     fn acquire(directory: &Path) -> io::Result<Self> {
         #[cfg(unix)]

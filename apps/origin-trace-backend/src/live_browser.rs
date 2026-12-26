@@ -40,6 +40,7 @@ const RELAY_DEADLINE: Duration = Duration::from_secs(15);
 const RELAY_LAUNCHES: u32 = 3;
 /// Time for the end response to reach the caller before the launcher stops
 /// this backend with the rest of the session.
+#[cfg(unix)]
 const END_GRACE: Duration = Duration::from_millis(300);
 /// How long an opened page has to produce its first stored record. Any new
 /// record shows the browser is a connected capture browser; none does not.
@@ -73,6 +74,7 @@ pub struct LiveBrowser {
     /// The browser held its profile once, so without it now it was closed.
     seen: AtomicBool,
     /// The session was asked to end.
+    #[cfg_attr(not(unix), allow(dead_code))]
     ending: AtomicBool,
     /// The pages this session waits for.
     record: Arc<Record>,
