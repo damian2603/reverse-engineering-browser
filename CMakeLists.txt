@@ -41,30 +41,6 @@ else()
   option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
 endif()
 
-option(REB_MSVC_DIAGNOSTIC "Temporary MSVC build diagnostic" ON)
-if(MSVC AND REB_MSVC_DIAGNOSTIC)
-  # Temporary diagnostic: the automation maintaining this branch cannot
-  # read Actions job logs, so surface cl.exe/link.exe and nested
-  # CMake/MSBuild output as annotations. It runs at configure time so
-  # its workflow commands reach the step output unprefixed. The nested
-  # configure passes REB_MSVC_DIAGNOSTIC=OFF so it cannot recurse. This
-  # comes out once the windows-latest build is green again; do not
-  # remove it on a compile-only pass, the build step must go green.
-  # Kept until build, ctest and e2e are all green on windows-latest;
-  # the diagnostic now also runs nested ctest/e2e; summaries are
-  # ::notice:: and ::error:: is budgeted for failures only, under
-  # GitHub's 10-annotations-per-type-per-step cap. The script is
-  # ruff-clean (no ambiguous single-letter names) so Linux lint passes.
-  find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
-  if(REB_DIAGNOSTIC_PYTHON)
-    execute_process(
-      COMMAND ${REB_DIAGNOSTIC_PYTHON}
-              ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-msvc-diagnostic.py
-              ${CMAKE_COMMAND}
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  endif()
-endif()
-
 function(reb_compile_options target)
   if(MSVC)
     # /wd4324: the wire records and the SPSC ring are alignas(64) on
@@ -200,6 +176,7 @@ if(REB_BUILD_TESTS)
     js_dispatch_test
     js_invocation_test
     local_ipc_test
+    native_local_ipc_name_test
     network_scope_test
     tab_link_test
     vm_dispatch_test
@@ -213,9 +190,11 @@ if(REB_BUILD_TESTS)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(${test} PROPERTIES TIMEOUT 120)
   endforeach()
-  foreach(test recording_ring_test recording_verify_test recording_ipc_test)
+  foreach(test recording_ring_test recording_verify_test recording_ipc_test
+                recording_grant_wrap_test)
     add_executable(${test} tests/${test}.cpp)
     target_link_libraries(${test} PRIVATE reb_recording)
+    target_include_directories(${test} PRIVATE browser/integration/brave/overlay)
     reb_compile_options(${test})
     add_test(NAME ${test} COMMAND ${test}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

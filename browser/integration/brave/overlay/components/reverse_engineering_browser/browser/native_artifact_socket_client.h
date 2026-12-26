@@ -81,7 +81,7 @@ enum class NativeArtifactChannelState : std::uint8_t {
 // Owns the browser-process side of the artifact channel. Network and
 // generated-source capture sequences enqueue whole items and stream frames,
 // each holding its share of the in-flight pool; a dedicated writer thread
-// performs all socket I/O and waits for durable receiver acks. A receiver that
+// performs all local IPC I/O and waits for durable receiver acks. A receiver that
 // stops reading for kTransferTimeoutSeconds loses the connection, which
 // returns every share and ends every waiting stream.
 class NativeArtifactSocketClient final {
@@ -140,8 +140,9 @@ class NativeArtifactSocketClient final {
   std::deque<std::unique_ptr<NativeArtifactTransfer>> queue_ GUARDED_BY(lock_);
   // Writer thread only: streams the receiver opened on this connection.
   std::set<std::uint64_t> open_streams_;
-  // The writer replaces it on reconnect and Stop() shuts it down, both under
-  // lock_, so Stop() never touches a descriptor the writer already closed.
+  // The writer replaces it on reconnect, under lock_, and Stop() shuts it
+  // down on POSIX (on Windows the writer's bounded transfer ends it), so
+  // Stop() never touches a descriptor the writer already closed.
   int socket_descriptor_ GUARDED_BY(lock_) = -1;
   base::Thread writer_thread_{"REB artifact writer"};
   // Written before the writer starts and cleared after it is joined.

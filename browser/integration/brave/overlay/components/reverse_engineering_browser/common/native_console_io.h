@@ -33,7 +33,8 @@ using NativeConsoleDeadline = std::chrono::steady_clock::time_point;
 // Asks for 1 MiB socket buffers each way. A macOS local socket defaults to
 // 8 KiB, which moves a record of many megabytes in thousands of round trips;
 // this moves it about ten times faster. Only throughput depends on it, so a
-// refusal keeps the default buffers.
+// refusal keeps the default buffers. On Windows the descriptor is a named
+// pipe whose buffers the listener fixed at creation, so this is a no-op.
 void NativeConsoleWidenBuffers(int socket) noexcept;
 // Reads a `bytes`-long payload into `out` under the same stall rule. `out`
 // grows with the bytes that actually arrived, so a header's length alone

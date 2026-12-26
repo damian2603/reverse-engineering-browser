@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 
+#include <shellapi.h>
 #include <tlhelp32.h>
 #else
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -75,6 +77,52 @@ struct Options final {
   HANDLE parent_handle = nullptr;
 #endif
 };
+
+
+#if defined(_WIN32)
+// The CRT hands main() arguments in the ANSI codepage, so a session folder
+// outside it arrives mangled and every path built from it is wrong. Read
+// the command line wide and convert to UTF-8, the encoding the rest of the
+// program already speaks; a conversion failure refuses to start rather
+// than guess at a path.
+struct Utf8Argv final {
+  std::vector<std::string> storage;
+  std::vector<char*> pointers;
+};
+
+bool LoadUtf8Argv(Utf8Argv& result) {
+  int count = 0;
+  LPWSTR* const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide == nullptr || count <= 0) {
+    if (wide != nullptr) {
+      LocalFree(wide);
+    }
+    return false;
+  }
+  result.storage.reserve(static_cast<std::size_t>(count));
+  for (int index = 0; index < count; ++index) {
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, nullptr, 0,
+                                         nullptr, nullptr);
+    if (size <= 1) {
+      LocalFree(wide);
+      return false;
+    }
+    std::string utf8(static_cast<std::size_t>(size - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, utf8.data(), size,
+                            nullptr, nullptr) != size) {
+      LocalFree(wide);
+      return false;
+    }
+    result.storage.push_back(std::move(utf8));
+  }
+  LocalFree(wide);
+  result.pointers.reserve(result.storage.size());
+  for (std::string& argument : result.storage) {
+    result.pointers.push_back(argument.data());
+  }
+  return true;
+}
+#endif
 
 void PrintUsage(const char* program) {
   std::cerr << "Usage: " << program
@@ -427,19 +475,44 @@ void AcceptConnections(const int listener,
       }
       continue;
     }
-    std::string timeout_error;
-    static_cast<void>(reb::SetLocalIpcTimeouts(raw, kHandshakeSeconds * 1000, -1, timeout_error));
-    if (connections.size() >= kMaxConnections ||
-        !Authenticate(raw, options.recorder.session_id, token)) {
+    if (connections.size() >= kMaxConnections) {
       reb::CloseLocalIpc(raw);
       continue;
     }
-    // A trusted connection stays idle for as long as no page process starts.
-    static_cast<void>(reb::SetLocalIpcTimeouts(raw, 0, -1, timeout_error));
     auto entry = std::make_unique<Connection>();
     Connection* const raw_entry = entry.get();
-    // The thread owns the descriptor from here.
-    raw_entry->thread = std::thread([raw, raw_entry, &recorder] {
+    const std::uint64_t session_id = options.recorder.session_id;
+    // Authentication runs on the connection's own thread, never in the
+    // accept loop: a peer that connects and stalls its hello for the whole
+    // handshake bound must not delay the next accept, the parent check or
+    // a stop. Unauthenticated threads count against kMaxConnections, so a
+    // flood of stalled peers is bounded the same way. The wait for the
+    // first byte is sliced so a stop ends the handshake promptly; a hello
+    // that starts and then stalls is still bounded by the read timeout.
+    raw_entry->thread = std::thread([raw, raw_entry, session_id, &token, &recorder] {
+      std::string timeout_error;
+      static_cast<void>(reb::SetLocalIpcTimeouts(raw, kHandshakeSeconds * 1000, -1, timeout_error));
+      bool ready = false;
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(kHandshakeSeconds);
+      while (!StopSignal::Requested() && std::chrono::steady_clock::now() < deadline) {
+        const StopSignal::Wait handshake_wait = StopSignal::Readable(raw, 250);
+        if (handshake_wait == StopSignal::Wait::kReady) {
+          ready = true;
+          break;
+        }
+        if (handshake_wait == StopSignal::Wait::kStopped ||
+            handshake_wait == StopSignal::Wait::kFailed) {
+          break;
+        }
+      }
+      if (!ready || !Authenticate(raw, session_id, token)) {
+        reb::CloseLocalIpc(raw);
+        raw_entry->done.store(true, std::memory_order_release);
+        return;
+      }
+      // A trusted connection stays idle for as long as no page process starts.
+      static_cast<void>(reb::SetLocalIpcTimeouts(raw, 0, -1, timeout_error));
       ServeConnection(raw, recorder);
       raw_entry->done.store(true, std::memory_order_release);
     });
@@ -483,8 +556,16 @@ int Report(const rec::RecorderResult& result) {
 
 }  // namespace
 
-int main(const int argc, char* argv[]) {
-#if !defined(_WIN32)
+int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+  Utf8Argv utf8_argv;
+  if (!LoadUtf8Argv(utf8_argv)) {
+    std::cerr << "Unable to read the command line as UTF-8\n";
+    return kExitUsage;
+  }
+  argc = static_cast<int>(utf8_argv.pointers.size());
+  argv = utf8_argv.pointers.data();
+#else
   umask(S_IRWXG | S_IRWXO);
 #endif
   Options options;

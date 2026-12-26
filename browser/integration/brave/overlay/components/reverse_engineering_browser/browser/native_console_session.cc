@@ -5,15 +5,30 @@
 
 #include "brave/components/reverse_engineering_browser/browser/native_console_session.h"
 
+#include "build/build_config.h"
+
+#if BUILDFLAG(IS_POSIX)
 #include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
+#elif BUILDFLAG(IS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <aclapi.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <memory>
@@ -24,7 +39,6 @@
 
 #include "base/command_line.h"
 #include "base/files/file_util.h"
-#include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
@@ -182,6 +196,215 @@ class ConsoleActivity final : public content::WebContentsObserver {
   Capture capture_;
 };
 
+// The descriptor ConnectNativeLocalIpc returns, closed the way slice A
+// requires: on Windows it is registered with its overlapped-I/O events, so a
+// bare close would leak that registration. There is no base::ScopedFD on
+// Windows either.
+class OwnedConsoleConnection final {
+ public:
+  explicit OwnedConsoleConnection(int descriptor) noexcept : descriptor_(descriptor) {}
+  ~OwnedConsoleConnection() {
+    if (descriptor_ >= 0) {
+      static_cast<void>(CloseNativeLocalIpc(descriptor_));
+    }
+  }
+  OwnedConsoleConnection(const OwnedConsoleConnection&) = delete;
+  OwnedConsoleConnection& operator=(const OwnedConsoleConnection&) = delete;
+  [[nodiscard]] bool is_valid() const noexcept { return descriptor_ >= 0; }
+  [[nodiscard]] int get() const noexcept { return descriptor_; }
+
+ private:
+  int descriptor_;
+};
+
+#if BUILDFLAG(IS_POSIX)
+
+// The directory the owner put the socket in is the owner's alone, and so is
+// the socket file in it. Anything else is refused before a token is read.
+bool ConsoleParentDirectoryIsPrivate(const std::string& socket_path) {
+  struct stat parent = {};
+  const auto directory = base::FilePath(socket_path).DirName();
+  return lstat(directory.value().c_str(), &parent) == 0 && S_ISDIR(parent.st_mode) &&
+         parent.st_uid == geteuid() && (parent.st_mode & 0777) == 0700;
+}
+
+bool ConsoleEndpointIsReady(const std::string& socket_path) {
+  struct stat endpoint = {};
+  return lstat(socket_path.c_str(), &endpoint) == 0 && S_ISSOCK(endpoint.st_mode) &&
+         endpoint.st_uid == geteuid() && (endpoint.st_mode & 0777) == 0600;
+}
+
+#elif BUILDFLAG(IS_WIN)
+
+// There is no socket file to stat: the endpoint is a named pipe derived from
+// the absolute --socket path, and the token file's user-only DACL is already
+// enforced by ConnectNativeLocalIpc before the hello is sent. What remains
+// of the POSIX 0700/0600 gate is the parent directory, held to the
+// evidence-store checks' semantics (include/reb/evidence_guard.hpp, which
+// the overlay cannot include): a real directory, never a reparse point, a
+// DACL present and granting content access to nobody but the current user
+// and the trusted principals. The owner may be a trusted principal rather
+// than the user exactly, as in the evidence store: an elevated launcher's
+// default owner is the Administrators group, and the DACL scan is what
+// holds the directory user-only either way.
+
+const std::vector<std::byte>& ConsoleCurrentUserSid() {
+  static const std::vector<std::byte> sid = [] {
+    std::vector<std::byte> result;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+      return result;
+    }
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::byte> buffer(size);
+    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+      const DWORD sid_size = GetLengthSid(user->User.Sid);
+      const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
+      result.assign(begin, begin + sid_size);
+    }
+    CloseHandle(token);
+    return result;
+  }();
+  return sid;
+}
+
+bool ConsoleSidIsCurrentUser(const PSID sid) noexcept {
+  const std::vector<std::byte>& user = ConsoleCurrentUserSid();
+  return !user.empty() && EqualSid(sid, const_cast<std::byte*>(user.data())) != FALSE;
+}
+
+// The trusted set an ACE may name, as in slice A and the evidence store.
+// OWNER RIGHTS is not a principal: an ACE for it applies to whoever owns
+// the directory, and ownership is checked separately below.
+bool ConsoleSidIsTrusted(const PSID sid) noexcept {
+  return ConsoleSidIsCurrentUser(sid) || IsWellKnownSid(sid, WinLocalSystemSid) != FALSE ||
+         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE ||
+         IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != FALSE;
+}
+
+bool ConsoleOwnerIsTrusted(const PSID sid) noexcept {
+  return ConsoleSidIsCurrentUser(sid) || IsWellKnownSid(sid, WinLocalSystemSid) != FALSE ||
+         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE;
+}
+
+bool ConsoleDirectorySecurityIsPrivate(const HANDLE handle) noexcept {
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (GetSecurityInfo(handle, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+                      &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+    return false;
+  }
+  // The Windows reading of 0700: no content access at all for the
+  // untrusted, not merely no write access. A missing DACL grants everyone
+  // everything, so it fails.
+  constexpr DWORD kContentAccessMask = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                       FILE_EXECUTE | FILE_READ_EA | FILE_WRITE_EA |
+                                       FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+                                       FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER |
+                                       GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE |
+                                       GENERIC_ALL;
+  bool valid = owner != nullptr && dacl != nullptr && ConsoleOwnerIsTrusted(owner);
+  if (valid) {
+    ACL_SIZE_INFORMATION acl_info{};
+    valid = GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) != FALSE;
+    for (DWORD index = 0; valid && index < acl_info.AceCount; ++index) {
+      void* raw_ace = nullptr;
+      if (GetAce(dacl, index, &raw_ace) == FALSE) {
+        valid = false;
+        break;
+      }
+      const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+      if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+        continue;
+      }
+      const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+      if ((ace->Mask & kContentAccessMask) != 0 &&
+          !ConsoleSidIsTrusted(static_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) {
+        valid = false;
+      }
+    }
+  }
+  LocalFree(descriptor);
+  return valid;
+}
+
+bool ConsoleParentDirectoryIsPrivate(const std::string& socket_path) {
+  const base::FilePath socket = base::FilePath::FromUTF8Unsafe(socket_path);
+  const base::FilePath directory = socket.DirName();
+  if (!socket.IsAbsolute() || directory.empty()) {
+    return false;
+  }
+  // Opening a directory by name needs FILE_FLAG_BACKUP_SEMANTICS; the
+  // reparse point itself is opened so a junction is seen and refused
+  // instead of followed to wherever it points.
+  const HANDLE handle = CreateFileW(
+      directory.value().c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool valid = GetFileInformationByHandle(handle, &info) != FALSE &&
+                     (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                     (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                     ConsoleDirectorySecurityIsPrivate(handle);
+  CloseHandle(handle);
+  return valid;
+}
+
+bool ConsoleEndpointIsReady(const std::string& /*socket_path*/) {
+  // Readiness is the connect attempt itself (plan option (b)): the launcher
+  // starts reb-console before Brave, and a pipe that is not listening yet
+  // fails CreateFileW inside ConnectNativeLocalIpc with
+  // ERROR_FILE_NOT_FOUND, a busy one with ERROR_PIPE_BUSY, both before any
+  // hello byte exists. Retrying that is not a probe-connect: no connection
+  // exists until one succeeds, and then the hello follows immediately.
+  return true;
+}
+
+#else
+
+bool ConsoleParentDirectoryIsPrivate(const std::string& /*socket_path*/) {
+  return false;
+}
+
+bool ConsoleEndpointIsReady(const std::string& /*socket_path*/) {
+  return false;
+}
+
+#endif
+
+enum class OwnerState { kWaiting, kReadable, kLost };
+
+// Whether the owner has sent something (its Stop, or the end of the
+// session) while a command is in flight, without waiting for it.
+OwnerState ConsoleOwnerState(int socket) noexcept {
+#if BUILDFLAG(IS_POSIX)
+  pollfd owner{socket, POLLIN, 0};
+  const int ready = poll(&owner, 1, 0);
+  if (ready < 0) {
+    return errno == EINTR ? OwnerState::kWaiting : OwnerState::kLost;
+  }
+  if (ready == 0) {
+    return OwnerState::kWaiting;
+  }
+  // POLLHUP or POLLERR without POLLIN: the owner is gone and sent nothing.
+  return (owner.revents & POLLIN) != 0 ? OwnerState::kReadable : OwnerState::kLost;
+#elif BUILDFLAG(IS_WIN)
+  // PeekNamedPipe behind slice A: bytes waiting, or end of stream, which
+  // the Stop read that follows reports as the lost owner it is.
+  return NativeLocalIpcReadableNow(socket) ? OwnerState::kReadable : OwnerState::kWaiting;
+#else
+  static_cast<void>(socket);
+  return OwnerState::kLost;
+#endif
+}
+
 class Session final {
  public:
   static Session& Get() {
@@ -227,23 +450,23 @@ class Session final {
            std::uint64_t id) {
     // Socket I/O and token-file access never run on browser UI or renderer
     // threads. One command may be in flight.
+    // The owner may still be starting: 40 attempts 50 ms apart, each one
+    // non-blocking so the budget lives here and nowhere else. A parent
+    // directory that is not the owner's alone retires the session at once,
+    // before any token is read; an endpoint that is not ready yet, or a
+    // connect that fails, is retried until the budget is spent.
     int descriptor = -1;
     for (int attempt = 0; attempt < 40 && descriptor < 0; ++attempt) {
-      struct stat parent = {};
-      struct stat endpoint = {};
-      const auto directory = base::FilePath(path).DirName();
-      if (lstat(directory.value().c_str(), &parent) != 0 || !S_ISDIR(parent.st_mode) ||
-          parent.st_uid != geteuid() || (parent.st_mode & 0777) != 0700) {
+      if (!ConsoleParentDirectoryIsPrivate(path)) {
         ui->PostTask(FROM_HERE, base::BindOnce(&Session::Retire, base::Unretained(this)));
         return;
       }
-      if (lstat(path.c_str(), &endpoint) == 0 && S_ISSOCK(endpoint.st_mode) &&
-          endpoint.st_uid == geteuid() && (endpoint.st_mode & 0777) == 0600)
+      if (ConsoleEndpointIsReady(path))
         descriptor = ConnectNativeLocalIpc(path, token, id, true);
       if (descriptor < 0)
         base::PlatformThread::Sleep(base::Milliseconds(50));
     }
-    base::ScopedFD socket(descriptor);
+    OwnedConsoleConnection socket(descriptor);
     if (!socket.is_valid()) {
       ui->PostTask(FROM_HERE, base::BindOnce(&Session::Retire, base::Unretained(this)));
       return;
@@ -355,14 +578,14 @@ class Session final {
         stopping = now + std::chrono::milliseconds(kNativeConsoleStopMillis);
         continue;
       }
-      pollfd owner{socket, POLLIN, 0};
-      const int ready = poll(&owner, 1, 0);
-      if (ready < 0 && errno != EINTR)
-        return Outcome::kLost;
-      if (ready <= 0)
-        continue;
-      if ((owner.revents & POLLIN) == 0)
-        return Outcome::kLost;
+      switch (ConsoleOwnerState(socket)) {
+        case OwnerState::kWaiting:
+          continue;
+        case OwnerState::kLost:
+          return Outcome::kLost;
+        case OwnerState::kReadable:
+          break;
+      }
       NativeConsoleRequest stop;
       if (!NativeConsoleRead(socket, NativeConsoleBytes(stop),
                              now + std::chrono::milliseconds(kNativeConsoleTransferMillis)) ||

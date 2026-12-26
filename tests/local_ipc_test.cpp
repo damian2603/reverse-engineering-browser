@@ -21,6 +21,9 @@
 #include <string_view>
 
 #include "reb/local_ipc.hpp"
+#if defined(_WIN32)
+#include "reb/evidence_guard.hpp"
+#endif
 
 namespace {
 
@@ -78,6 +81,26 @@ int main() {
   Expect(reb::CaptureStopEventNameForSocketPath("c:/sessions/run1/broker.sock") ==
              "Local\\reb-capture-stop-93a6570f7eef5766",
          "separators normalize before hashing");
+  // Extended-length paths: absolute drive and UNC paths gain the prefix so
+  // a deep session folder crosses MAX_PATH; relative paths, plain names and
+  // already-prefixed paths keep their ordinary reading.
+  Expect(reb::evidence_detail::WidePathForFileApi(R"(C:\Sessions\Run1\streams\1\chunk)") ==
+             LR"(\\?\C:\Sessions\Run1\streams\1\chunk)",
+         "an absolute drive path gains the extended-length prefix");
+  Expect(reb::evidence_detail::WidePathForFileApi("c:/sessions/run1/chunk") ==
+             LR"(\\?\c:\sessions\run1\chunk)",
+         "separators normalize under the prefix");
+  Expect(reb::evidence_detail::WidePathForFileApi(R"(\\server\share\session\chunk)") ==
+             LR"(\\?\UNC\server\share\session\chunk)",
+         "a UNC path gains the UNC extended-length prefix");
+  Expect(reb::evidence_detail::WidePathForFileApi(R"(\\?\C:\Sessions\chunk)") ==
+             LR"(\\?\C:\Sessions\chunk)",
+         "an already-prefixed path passes through");
+  Expect(reb::evidence_detail::WidePathForFileApi(R"(sessions\run1\chunk)") ==
+             LR"(sessions\run1\chunk)",
+         "a relative path is not prefixed");
+  Expect(reb::evidence_detail::WidePathForFileApi("chunk") == L"chunk",
+         "a plain name is not prefixed");
 #endif
   const std::string socket_path = (root / "broker.sock").string();
   const std::string token_path = (root / "token").string();

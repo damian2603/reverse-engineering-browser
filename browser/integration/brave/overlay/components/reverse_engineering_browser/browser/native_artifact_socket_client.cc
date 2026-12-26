@@ -7,10 +7,12 @@
 
 #include "build/build_config.h"
 
+#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_WIN)
 #if BUILDFLAG(IS_POSIX)
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,12 +38,21 @@ namespace {
 constexpr char kArtifactSocketSwitch[] = "reb-artifact-socket";
 constexpr char kBrokerTokenFileSwitch[] = "reb-broker-token-file";
 constexpr int kTransferTimeoutSeconds = 30;
+#if BUILDFLAG(IS_WIN)
+// The bound is per write/read, as SO_SNDTIMEO/SO_RCVTIMEO are per send/recv
+// on POSIX: a transfer that keeps making progress is not cut off, one that
+// stalls for this long loses the connection. Writes go in frame-sized
+// chunks so progress resets the bound the way each send does.
+constexpr int kTransferTimeoutMs = kTransferTimeoutSeconds * 1000;
+constexpr std::size_t kWriteChunkBytes = 64 * 1024;
+#else
 // macOS starts a local stream socket with 8 KiB buffers, so a 64 KiB data
 // frame would cross in eight pieces, each waking the writer and the receiver.
 // With room for a whole frame it crosses in one write. The bytes stay charged
 // to the in-flight pool until their acknowledgment, so this adds no memory
 // the pool does not already bound.
 constexpr int kSocketBufferBytes = 1024 * 1024;
+#endif
 // A local receiver that refuses every connection for about three seconds is
 // gone for the session; transfers wait in the queue meanwhile.
 constexpr std::array<int, 5> kReconnectDelaysMs = {100, 200, 400, 800, 1600};
@@ -53,6 +64,20 @@ bool AcceptsTransfers(const State state) noexcept {
 }
 
 bool SendAll(const int descriptor, base::span<const std::uint8_t> bytes) {
+#if BUILDFLAG(IS_WIN)
+  while (!bytes.empty()) {
+    const base::span<const std::uint8_t> chunk =
+        bytes.first(std::min(bytes.size(), kWriteChunkBytes));
+    if (!WriteNativeLocalIpcAll(
+            descriptor,
+            std::as_bytes(std::span<const std::uint8_t>(chunk.data(), chunk.size())),
+            kTransferTimeoutMs)) {
+      return false;
+    }
+    bytes = bytes.subspan(chunk.size());
+  }
+  return true;
+#else
   while (!bytes.empty()) {
 #if defined(MSG_NOSIGNAL)
     const ssize_t count = send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL);
@@ -69,10 +94,21 @@ bool SendAll(const int descriptor, base::span<const std::uint8_t> bytes) {
     return false;
   }
   return true;
+#endif
 }
 
 bool ReadAll(const int descriptor, base::span<std::uint8_t> bytes) {
   while (!bytes.empty()) {
+#if BUILDFLAG(IS_WIN)
+    const std::ptrdiff_t count = ReadNativeLocalIpc(
+        descriptor, std::as_writable_bytes(std::span<std::uint8_t>(bytes.data(), bytes.size())),
+        kTransferTimeoutMs);
+    if (count > 0) {
+      bytes = bytes.subspan(static_cast<std::size_t>(count));
+      continue;
+    }
+    return false;
+#else
     const ssize_t count = read(descriptor, bytes.data(), bytes.size());
     if (count > 0) {
       bytes = bytes.subspan(static_cast<std::size_t>(count));
@@ -82,6 +118,7 @@ bool ReadAll(const int descriptor, base::span<std::uint8_t> bytes) {
       continue;
     }
     return false;
+#endif
   }
   return true;
 }
@@ -120,9 +157,13 @@ bool IsValidAck(const NativeArtifactAck& ack,
 // closed, as older receivers do after any rejection. Replacing it before the
 // next frame keeps that frame from failing on a dead connection.
 bool PeerClosed(const int descriptor) noexcept {
+#if BUILDFLAG(IS_WIN)
+  return NativeLocalIpcReadableNow(descriptor);
+#else
   pollfd connection{descriptor, static_cast<short>(POLLIN), 0};
   return poll(&connection, 1, 0) > 0 &&
          (connection.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
+#endif
 }
 
 // A receiver that rejects a frame before its body arrives may acknowledge and
@@ -131,10 +172,14 @@ bool PeerClosed(const int descriptor) noexcept {
 void ReadBufferedAck(const int descriptor,
                      const NativeArtifactTransfer& transfer,
                      NativeArtifactReceiveStatus& status) {
-  pollfd connection{descriptor, static_cast<short>(POLLIN), 0};
   NativeArtifactAck ack;
-  if (poll(&connection, 1, 0) > 0 && (connection.revents & POLLIN) != 0 &&
-      ReadAll(descriptor, base::byte_span_from_ref(ack)) &&
+#if BUILDFLAG(IS_WIN)
+  const bool readable = NativeLocalIpcReadableNow(descriptor);
+#else
+  pollfd connection{descriptor, static_cast<short>(POLLIN), 0};
+  const bool readable = poll(&connection, 1, 0) > 0 && (connection.revents & POLLIN) != 0;
+#endif
+  if (readable && ReadAll(descriptor, base::byte_span_from_ref(ack)) &&
       IsValidAck(ack, AckId(transfer), AckVersion(transfer))) {
     status = ack.status;
   }
@@ -217,7 +262,7 @@ bool NativeArtifactSocketClient::StartFromCommandLine(
   if (!writer_thread_.Start()) {
     {
       base::AutoLock lock(lock_);
-      close(socket_descriptor_);
+      CloseNativeLocalIpc(socket_descriptor_);
       socket_descriptor_ = -1;
       state_.store(State::kIdle, std::memory_order_release);
     }
@@ -285,16 +330,22 @@ int NativeArtifactSocketClient::Connect() const {
   if (descriptor < 0) {
     return -1;
   }
+#if BUILDFLAG(IS_WIN)
+  // The pipe's buffers are the listener's to size, and the transfer timeout
+  // travels with each read/write instead of living on the descriptor.
+  return descriptor;
+#else
   const timeval timeout{kTransferTimeoutSeconds, 0};
   if (setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
       setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
-    close(descriptor);
+    CloseNativeLocalIpc(descriptor);
     return -1;
   }
   // Only throughput depends on it, so a refusal keeps the default buffer.
   static_cast<void>(setsockopt(descriptor, SOL_SOCKET, SO_SNDBUF, &kSocketBufferBytes,
                                sizeof(kSocketBufferBytes)));
   return descriptor;
+#endif
 }
 
 bool NativeArtifactSocketClient::Reconnect() {
@@ -303,7 +354,7 @@ bool NativeArtifactSocketClient::Reconnect() {
     if (!Transition(State::kConnected, State::kReconnecting)) {
       return false;
     }
-    close(socket_descriptor_);
+    CloseNativeLocalIpc(socket_descriptor_);
     socket_descriptor_ = -1;
   }
   LOG(WARNING) << "Native artifact receiver connection lost; reconnecting";
@@ -329,7 +380,7 @@ bool NativeArtifactSocketClient::Reconnect() {
     }
     base::AutoLock lock(lock_);
     if (!Transition(State::kReconnecting, State::kConnected)) {
-      close(descriptor);
+      CloseNativeLocalIpc(descriptor);
       return false;
     }
     socket_descriptor_ = descriptor;
@@ -483,9 +534,16 @@ void NativeArtifactSocketClient::Stop() {
     }
     // The one transition allowed from every state.
     state_.store(State::kStopping, std::memory_order_release);
+#if BUILDFLAG(IS_POSIX)
     if (socket_descriptor_ >= 0) {
       shutdown(socket_descriptor_, SHUT_RDWR);
     }
+#else
+    // A named pipe has no shutdown to wake the writer with, and closing the
+    // descriptor under it would race its overlapped I/O. The writer is in
+    // bounded reads/writes (kTransferTimeoutSeconds each) or waiting on
+    // wakeup_, so the join below still ends; FinishStop closes after it.
+#endif
     wakeup_.Broadcast();
   }
   if (!writer_running) {
@@ -509,7 +567,7 @@ void NativeArtifactSocketClient::FinishStop() {
   {
     base::AutoLock lock(lock_);
     if (socket_descriptor_ >= 0) {
-      close(socket_descriptor_);
+      CloseNativeLocalIpc(socket_descriptor_);
       socket_descriptor_ = -1;
     }
   }

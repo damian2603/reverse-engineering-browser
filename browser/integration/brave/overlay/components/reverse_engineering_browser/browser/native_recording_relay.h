@@ -12,7 +12,6 @@
 
 #include "base/files/file.h"
 #include "base/files/file_path.h"
-#include "base/files/scoped_file.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
@@ -113,8 +112,13 @@ class NativeRecordingRelay final {
   // Writes the counters of what failed to the status file, on a task that may
   // block. Called after every increase of one of them.
   void PublishStatusLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // One whole reply and the ring files that came with it, in ring order:
+  // POSIX descriptors from SCM_RIGHTS, Windows HANDLEs the recorder
+  // duplicated into this process and trailed the reply as uint64 values,
+  // each wrapped in the base::File that owns it from here on. False leaves
+  // `rings` empty and the stream out of step; the caller breaks it.
   [[nodiscard]] bool ReceiveReplyLocked(recording::RecorderReply& reply,
-                                        std::vector<base::ScopedFD>& descriptors,
+                                        std::vector<base::File>& rings,
                                         int timeout_ms) EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   mutable base::Lock lock_;
@@ -122,6 +126,9 @@ class NativeRecordingRelay final {
   std::string socket_path_ GUARDED_BY(lock_);
   base::FilePath token_path_ GUARDED_BY(lock_);
   std::uint64_t session_id_ GUARDED_BY(lock_) = 0;
+  // The ConnectNativeLocalIpc descriptor on every platform: a socket fd on
+  // POSIX, the registered pipe descriptor of native_local_ipc_client.h on
+  // Windows, closed and moved over only through its helpers there.
   int descriptor_ GUARDED_BY(lock_) = -1;
   // After a request the recorder did not answer, the browser thread does not
   // wait for it again until this time, so a stalled recorder costs one wait.

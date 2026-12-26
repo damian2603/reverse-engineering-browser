@@ -7,6 +7,8 @@
 #endif
 #include <windows.h>
 
+#include <shellapi.h>
+
 #include "reb/local_ipc.hpp"
 #else
 #include <fcntl.h>
@@ -646,7 +648,62 @@ int Bridge(int socket) {
 
 }  // namespace
 
+
+#if defined(_WIN32)
+// The CRT hands main() arguments in the ANSI codepage, so a session folder
+// outside it arrives mangled and every path built from it is wrong. Read
+// the command line wide and convert to UTF-8, the encoding the rest of the
+// program already speaks; a conversion failure refuses to start rather
+// than guess at a path.
+struct Utf8Argv final {
+  std::vector<std::string> storage;
+  std::vector<char*> pointers;
+};
+
+bool LoadUtf8Argv(Utf8Argv& result) {
+  int count = 0;
+  LPWSTR* const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide == nullptr || count <= 0) {
+    if (wide != nullptr) {
+      LocalFree(wide);
+    }
+    return false;
+  }
+  result.storage.reserve(static_cast<std::size_t>(count));
+  for (int index = 0; index < count; ++index) {
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, nullptr, 0,
+                                         nullptr, nullptr);
+    if (size <= 1) {
+      LocalFree(wide);
+      return false;
+    }
+    std::string utf8(static_cast<std::size_t>(size - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, utf8.data(), size,
+                            nullptr, nullptr) != size) {
+      LocalFree(wide);
+      return false;
+    }
+    result.storage.push_back(std::move(utf8));
+  }
+  LocalFree(wide);
+  result.pointers.reserve(result.storage.size());
+  for (std::string& argument : result.storage) {
+    result.pointers.push_back(argument.data());
+  }
+  return true;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+  Utf8Argv utf8_argv;
+  if (!LoadUtf8Argv(utf8_argv)) {
+    std::cerr << "Unable to read the command line as UTF-8\n";
+    return 2;
+  }
+  argc = static_cast<int>(utf8_argv.pointers.size());
+  argv = utf8_argv.pointers.data();
+#endif
   std::string socket_path;
   std::string token_path;
   std::uint64_t session = 0;

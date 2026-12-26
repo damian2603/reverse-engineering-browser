@@ -185,7 +185,7 @@ int OpenFile(const std::string& path, const OpenOptions& options) noexcept {
     errno = EACCES;
     return -1;
   }
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   if (wide.empty()) {
     errno = EINVAL;
     return -1;
@@ -475,7 +475,7 @@ bool StatDescriptor(const int descriptor, FileInfo& info) noexcept {
 
 bool StatPath(const std::string& path, FileInfo& info) noexcept {
 #if defined(_WIN32)
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   WIN32_FILE_ATTRIBUTE_DATA found{};
   if (wide.empty() || GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &found) == FALSE) {
     SetErrnoFromWin32(wide.empty() ? ERROR_INVALID_NAME : GetLastError());
@@ -500,7 +500,7 @@ bool StatPath(const std::string& path, FileInfo& info) noexcept {
 bool ListDirectory(const std::string& path, std::vector<std::string>& names) {
   names.clear();
 #if defined(_WIN32)
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   if (wide.empty()) {
     errno = EINVAL;
     return false;
@@ -546,7 +546,7 @@ bool MakeDirectoryUserOnly(const std::string& path, std::string& error) {
     error = "cannot create " + path + ": no user-only security descriptor";
     return false;
   }
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   if (!wide.empty() && CreateDirectoryW(wide.c_str(), security.attributes()) != FALSE) {
     return true;
   }
@@ -593,7 +593,7 @@ bool MakeDirectoryUserOnly(const std::string& path, std::string& error) {
 
 bool RemoveFile(const std::string& path) noexcept {
 #if defined(_WIN32)
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   if (wide.empty() || DeleteFileW(wide.c_str()) == FALSE) {
     SetErrnoFromWin32(wide.empty() ? ERROR_INVALID_NAME : GetLastError());
     return false;
@@ -606,7 +606,7 @@ bool RemoveFile(const std::string& path) noexcept {
 
 bool RemoveDirectory(const std::string& path) noexcept {
 #if defined(_WIN32)
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   if (wide.empty() || RemoveDirectoryW(wide.c_str()) == FALSE) {
     SetErrnoFromWin32(wide.empty() ? ERROR_INVALID_NAME : GetLastError());
     return false;
@@ -619,15 +619,36 @@ bool RemoveDirectory(const std::string& path) noexcept {
 
 bool RenameReplace(const std::string& from, const std::string& to) noexcept {
 #if defined(_WIN32)
-  const std::wstring wide_from = evidence_detail::Utf8ToWide(from);
-  const std::wstring wide_to = evidence_detail::Utf8ToWide(to);
-  if (wide_from.empty() || wide_to.empty() ||
-      MoveFileExW(wide_from.c_str(), wide_to.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
-    SetErrnoFromWin32(wide_from.empty() || wide_to.empty() ? ERROR_INVALID_NAME : GetLastError());
+  const std::wstring wide_from = evidence_detail::WidePathForFileApi(from);
+  const std::wstring wide_to = evidence_detail::WidePathForFileApi(to);
+  if (wide_from.empty() || wide_to.empty()) {
+    SetErrnoFromWin32(ERROR_INVALID_NAME);
     return false;
   }
-  return true;
+  // A reader holding the destination without FILE_SHARE_DELETE (the backend
+  // reading the manifest) refuses the replace with a sharing violation for
+  // as long as its handle lives. That is transient, unlike a real access
+  // refusal, so retry briefly with backoff; the bound keeps a permanently
+  // held destination a visible failure, never a hang.
+  DWORD delay_ms = 5;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (MoveFileExW(wide_from.c_str(), wide_to.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+      return true;
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) {
+      SetErrnoFromWin32(error);
+      return false;
+    }
+    if (attempt == 7) {
+      SetErrnoFromWin32(error);
+      return false;
+    }
+    Sleep(delay_ms);
+    delay_ms *= 2;
+  }
+  return false;
 #else
   return rename(from.c_str(), to.c_str()) == 0;
 #endif
@@ -830,7 +851,7 @@ bool ProcessGone(const std::uint32_t pid) noexcept {
 
 std::uint64_t FreeBytesOf(const std::string& path) {
 #if defined(_WIN32)
-  const std::wstring wide = evidence_detail::Utf8ToWide(path);
+  const std::wstring wide = evidence_detail::WidePathForFileApi(path);
   ULARGE_INTEGER available{};
   if (wide.empty() || GetDiskFreeSpaceExW(wide.c_str(), &available, nullptr, nullptr) == FALSE) {
     return 0;

@@ -180,6 +180,40 @@ inline std::wstring Utf8ToWide(const std::string_view text) {
   return {};
 }
 
+// A path for a Win32 file API, with the extended-length prefix when the
+// path is absolute: without it a deep session folder plus streams/<n>/<chunk>
+// crosses MAX_PATH and every open fails, however private the folder is. The
+// prefix disables Win32 path normalization, so it is added only to absolute
+// drive and UNC paths (separators normalized first, "." and ".." left to the
+// caller, which builds these paths from validated names); relative paths
+// and plain names keep the ordinary reading, and an already-prefixed path
+// passes through. Empty when the UTF-8 does not convert.
+inline std::wstring WidePathForFileApi(const std::string_view path) {
+  std::wstring wide = Utf8ToWide(path);
+  if (wide.empty()) {
+    return wide;
+  }
+  for (wchar_t& character : wide) {
+    if (character == L'/') {
+      character = L'\\';
+    }
+  }
+  const bool prefixed = wide.starts_with(L"\\\\?\\") || wide.starts_with(L"\\\\.\\");
+  if (prefixed) {
+    return wide;
+  }
+  const bool drive_absolute = wide.size() >= 3 &&
+      ((wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z')) &&
+      wide[1] == L':' && wide[2] == L'\\';
+  if (drive_absolute) {
+    return L"\\\\?\\" + wide;
+  }
+  if (wide.starts_with(L"\\\\")) {
+    return L"\\\\?\\UNC\\" + wide.substr(2);
+  }
+  return wide;
+}
+
 inline std::string WideToUtf8(const std::wstring_view text) {
   if (text.empty()) {
     return {};

@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""Windows Origin Trace live-session launcher (draft, prep clone).
+
+Python, not PowerShell: the pure logic (paths, token, command construction,
+capture-stop event name) is unit-testable on any platform, and the Win32
+parts (user-only DACL, Job Object, named event) are small ctypes calls.
+PowerShell would make both harder to test and easier to get quoting wrong.
+
+Contract, mirrored from scripts/run-live-session.sh + live-session/*.sh:
+  * one session directory, user-only, holding stores/logs/token/endpoint;
+  * identical absolute --socket strings for broker, receiver, recorder,
+    console and backend (the named-pipe and capture-stop names derive
+    deterministically from that string, so spelling must not drift);
+  * the broker creates the token file (LoadOrCreateLocalIpcToken, 32 random
+    bytes hex-encoded, user-only DACL, CREATE_NEW); the launcher refuses a
+    pre-existing token file instead of reusing a stale secret;
+  * readiness is the listening line in each helper's log, never a probe
+    connect (a probe would consume the first pipe instance / hello);
+  * every child joins one Job Object with KILL_ON_JOB_CLOSE, so closing the
+    launcher (or it dying) cannot orphan helpers holding evidence stores;
+  * capture-stop is signalled through the named event
+    Local\\reb-capture-stop-<fnv1a64 of the canonical socket path>, opened
+    with EVENT_MODIFY_STATE only, never created by the launcher;
+  * any failure before Brave starts stops everything already started and
+    exits non-zero: fail closed, no partial session.
+
+Not yet: Brave launch/profile/flags, Shields lists, VM analyzer, summary.
+Those stay with the overlay/launcher slices that own them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ntpath
+import os
+import secrets
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+OPEN_ENDED_DURATION_SECONDS = 3_155_760_000  # options.sh open_ended_duration_seconds
+TOKEN_BYTES = 32  # kLocalIpcTokenSize
+
+
+class LauncherError(RuntimeError):
+    """A fail-closed launcher refusal; message is operator-facing."""
+
+
+# --------------------------------------------------------------------------
+# Pure logic (unit-tested on Linux)
+# --------------------------------------------------------------------------
+
+def canonical_hash(text: str) -> int:
+    """FNV-1a 64 over UTF-16 code units, ASCII-lowercased, '/' -> '\\\\'.
+
+    Mirror of HashCanonicalPath in src/transport/local_ipc.cpp.
+    """
+    units = text.encode("utf-16-le")
+    value = 14695981039346656037
+    for index in range(0, len(units), 2):
+        unit = units[index] | (units[index + 1] << 8)
+        if 0x41 <= unit <= 0x5A:
+            unit += 0x20
+        if unit == 0x2F:  # '/'
+            unit = 0x5C  # '\\'
+        value ^= unit
+        value = (value * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def is_pipe_path(text: str) -> bool:
+    return text.replace("/", "\\").lower().startswith("\\\\.\\pipe\\")
+
+
+def capture_stop_event_name(socket_path: str) -> str:
+    """Local\\reb-capture-stop-<hash>; pipe paths hash as given, never absolutized."""
+    # ntpath, not os.path: socket strings are Windows paths even when the
+    # pure logic is unit-tested on Linux.
+    if not is_pipe_path(socket_path) and not ntpath.isabs(socket_path):
+        raise LauncherError(
+            f"--socket must be an absolute path or a pipe path, got: {socket_path!r}"
+        )
+    return f"Local\\reb-capture-stop-{canonical_hash(socket_path):016x}"
+
+
+def new_session_id() -> int:
+    value = secrets.randbits(64)
+    return value or 1
+
+
+def generate_token_hex() -> str:
+    """Shape only: the broker creates the real token file. Used by tests to
+    pin the format (64 lowercase hex chars) the launcher validates."""
+    return secrets.token_hex(TOKEN_BYTES)
+
+
+def validate_token_text(text: str) -> bool:
+    stripped = text.strip()
+    return len(stripped) == TOKEN_BYTES * 2 and all(
+        char in "0123456789abcdef" for char in stripped
+    )
+
+
+@dataclass(frozen=True)
+class SessionPaths:
+    session_dir: Path
+    session_id: int
+
+    @property
+    def store(self) -> Path:
+        return self.session_dir / "events.jsonl"
+
+    @property
+    def trace_store(self) -> Path:
+        return self.session_dir / "origin-trace.jsonl"
+
+    @property
+    def signal_store(self) -> Path:
+        return self.session_dir / "request-signals.jsonl"
+
+    @property
+    def artifact_store(self) -> Path:
+        return self.session_dir / "artifacts"
+
+    @property
+    def recording_dir(self) -> Path:
+        return self.session_dir / "recording"
+
+    @property
+    def native_console_dir(self) -> Path:
+        return self.session_dir / "native-console"
+
+    @property
+    def token_file(self) -> Path:
+        return self.session_dir / "broker.token"
+
+    @property
+    def endpoint_file(self) -> Path:
+        return self.session_dir / "research-ui.endpoint"
+
+    # Socket strings are identifiers, not files, on Windows: the pipe name
+    # derives from the absolute path. One spelling, built once, shared by
+    # every child. Backslashes only, so the hash input is stable.
+    def _socket(self, name: str) -> str:
+        return str(self.session_dir / name).replace("/", "\\")
+
+    @property
+    def broker_socket(self) -> str:
+        return self._socket("broker.sock")
+
+    @property
+    def artifact_socket(self) -> str:
+        return self._socket("artifacts.sock")
+
+    @property
+    def recorder_socket(self) -> str:
+        return self._socket("recorder.sock")
+
+    @property
+    def console_socket(self) -> str:
+        return self._socket("console.sock")
+
+    def log(self, name: str) -> Path:
+        return self.session_dir / f"{name}.log"
+
+
+@dataclass(frozen=True)
+class Binaries:
+    broker: Path
+    artifact_receiver: Path
+    recorder: Path
+    console: Path
+    backend: Path
+    decoder: Path
+
+    @classmethod
+    def from_build_dir(cls, build_dir: Path, backend: Path) -> "Binaries":
+        return cls(
+            broker=build_dir / "reb-event-broker.exe",
+            artifact_receiver=build_dir / "reb-artifact-receiver.exe",
+            recorder=build_dir / "reb-recorder.exe",
+            console=build_dir / "reb-console.exe",
+            backend=backend,
+            decoder=build_dir / "reb-decoder.exe",
+        )
+
+    def missing(self) -> list[Path]:
+        return [
+            path
+            for path in (
+                self.broker,
+                self.artifact_receiver,
+                self.recorder,
+                self.console,
+                self.backend,
+                self.decoder,
+            )
+            if not path.is_file()
+        ]
+
+
+@dataclass(frozen=True)
+class Options:
+    category_mask: int = 0
+    duration_seconds: int = OPEN_ENDED_DURATION_SECONDS
+    recording_mode: str = "off"  # off | light | complete
+    allow_sensitive_artifacts: bool = False
+    disk_reserve_mib: int | None = None
+    brave_binary: Path | None = None
+    brave_profile: Path | None = None
+
+    def validate(self) -> None:
+        if self.recording_mode not in ("off", "light", "complete"):
+            raise LauncherError(f"unknown recording mode: {self.recording_mode!r}")
+        if self.category_mask < 0 or self.duration_seconds <= 0:
+            raise LauncherError("category mask / duration out of range")
+        if self.disk_reserve_mib is not None and self.disk_reserve_mib < 0:
+            raise LauncherError("disk reserve out of range")
+
+
+def broker_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
+    return [
+        str(binaries.broker),
+        "--store", str(paths.store),
+        "--trace-store", str(paths.trace_store),
+        "--signal-store", str(paths.signal_store),
+        "--socket", paths.broker_socket,
+        "--token-file", str(paths.token_file),
+        "--session-id", str(paths.session_id),
+        "--category-mask", str(options.category_mask),
+        "--duration-seconds", str(options.duration_seconds),
+    ]
+
+
+def artifact_receiver_command(
+    binaries: Binaries, paths: SessionPaths, options: Options
+) -> list[str]:
+    command = [
+        str(binaries.artifact_receiver),
+        "--store", str(paths.artifact_store),
+        "--socket", paths.artifact_socket,
+        "--token-file", str(paths.token_file),
+        "--session-id", str(paths.session_id),
+    ]
+    if options.allow_sensitive_artifacts:
+        command.append("--allow-sensitive")
+    if options.disk_reserve_mib is not None:
+        command += ["--disk-reserve-bytes", str(options.disk_reserve_mib * 1048576)]
+    return command
+
+
+def recorder_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
+    command = [
+        str(binaries.recorder),
+        "--socket", paths.recorder_socket,
+        "--token-file", str(paths.token_file),
+        "--session-id", str(paths.session_id),
+        "--directory", str(paths.recording_dir),
+    ]
+    if options.disk_reserve_mib is not None:
+        command += ["--disk-reserve-bytes", str(options.disk_reserve_mib * 1048576)]
+    return command
+
+
+def console_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
+    return [
+        str(binaries.console),
+        "--socket", paths.console_socket,
+        "--token-file", str(paths.token_file),
+        "--session", str(paths.session_id),
+        "--bridge",
+    ]
+
+
+def backend_command(
+    binaries: Binaries,
+    paths: SessionPaths,
+    options: Options,
+    *,
+    broker_pid: int,
+    launcher_pid: int,
+) -> list[str]:
+    command = [
+        str(binaries.backend),
+        "--host", "127.0.0.1",
+        "--port", "0",
+        "--endpoint-file", str(paths.endpoint_file),
+        "--store", str(paths.store),
+        "--trace-store", str(paths.trace_store),
+        "--signal-store", str(paths.signal_store),
+        "--artifacts", str(paths.artifact_store),
+        "--decoder", str(binaries.decoder),
+        "--socket", paths.broker_socket,
+        "--artifact-socket", paths.artifact_socket,
+        "--capture-session-id", str(paths.session_id),
+        "--broker-pid", str(broker_pid),
+        "--launcher-pid", str(launcher_pid),
+        "--native-console-live-directory", str(paths.native_console_dir),
+    ]
+    if options.brave_binary is not None:
+        command += ["--brave-binary", str(options.brave_binary)]
+    if options.brave_profile is not None:
+        command += ["--brave-profile", str(options.brave_profile)]
+    if options.recording_mode == "complete":
+        command += ["--session-complete-recording",
+                    "--recording-directory", str(paths.recording_dir)]
+    elif options.recording_mode == "light":
+        command += ["--session-light-recording",
+                    "--recording-directory", str(paths.recording_dir)]
+    return command
+
+
+# Listening lines, verbatim from the services (grep-verified):
+LISTENING_LINES = {
+    "broker": "Broker listening on ",
+    "artifact-receiver": "Artifact receiver listening on ",
+    "recorder": "Recorder listening on ",
+}
+
+
+# --------------------------------------------------------------------------
+# Win32 layer (ctypes; exercised only on Windows)
+# --------------------------------------------------------------------------
+
+def _require_windows() -> None:
+    if sys.platform != "win32":
+        raise LauncherError("the Windows launcher runs on Windows only")
+
+
+def create_user_only_directory(path: Path) -> None:
+    """CreateDirectoryW with a protected DACL granting the current user only.
+
+    Refuses an existing directory: a session directory another process made
+    first is not this session's (same rule as the evidence store).
+    """
+    _require_windows()
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    # SDDL: protected DACL, full access for the owner (current user) only.
+    sddl = "D:P(A;;FA;;;OW)"
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None
+    ):
+        raise LauncherError(f"security descriptor failed: {ctypes.get_last_error()}")
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    attributes = SecurityAttributes(
+        ctypes.sizeof(SecurityAttributes), descriptor, False
+    )
+    try:
+        if not kernel32.CreateDirectoryW(str(path), ctypes.byref(attributes)):
+            error = ctypes.get_last_error()
+            raise LauncherError(
+                f"could not create user-only session directory {path} "
+                f"(Windows error {error}); refusing to reuse an existing one"
+            )
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+class JobObject:
+    """One job for every child; KILL_ON_JOB_CLOSE ends the tree with us."""
+
+    def __init__(self) -> None:
+        _require_windows()
+        import ctypes
+
+        self._ctypes = ctypes
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.handle = self._kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise LauncherError(f"CreateJobObjectW failed: {ctypes.get_last_error()}")
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimit),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        # JobObjectExtendedLimitInformation = 9
+        if not self._kernel32.SetInformationJobObject(
+            self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise LauncherError(
+                f"SetInformationJobObject failed: {ctypes.get_last_error()}"
+            )
+
+    def assign(self, process: subprocess.Popen) -> None:
+        # Assign right after Popen; a child that already spawned its own
+        # children before assignment would escape the job, so helpers must
+        # not daemonize during startup (they do not).
+        handle = int(process._handle)  # noqa: SLF001 - Windows Popen handle
+        if not self._kernel32.AssignProcessToJobObject(self.handle, handle):
+            raise LauncherError(
+                f"AssignProcessToJobObject failed: {self._ctypes.get_last_error()}"
+            )
+
+    def close(self) -> None:
+        if self.handle:
+            self._kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+def signal_capture_stop(socket_path: str) -> None:
+    """Open the broker's event with EVENT_MODIFY_STATE and set it.
+
+    Never creates the event: a missing event means no live broker for this
+    socket string, and signalling must fail closed, not invent one.
+    """
+    _require_windows()
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    name = capture_stop_event_name(socket_path)
+    event = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if not event:
+        raise LauncherError(
+            f"capture-stop event {name} is not openable "
+            f"(Windows error {ctypes.get_last_error()}); no live broker?"
+        )
+    try:
+        if not kernel32.SetEvent(event):
+            raise LauncherError(
+                f"SetEvent failed: {ctypes.get_last_error()}"
+            )
+    finally:
+        kernel32.CloseHandle(event)
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+
+@dataclass
+class Child:
+    name: str
+    process: subprocess.Popen
+    log_path: Path
+
+
+@dataclass
+class Session:
+    paths: SessionPaths
+    job: JobObject | None = None
+    children: list[Child] = field(default_factory=list)
+
+    def start(self, name: str, command: list[str]) -> Child:
+        log_path = self.paths.log(name)
+        log = open(log_path, "ab", buffering=0)
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                cwd=self.paths.session_dir,
+            )
+        finally:
+            log.close()
+        child = Child(name, process, log_path)
+        self.children.append(child)
+        if self.job is not None:
+            self.job.assign(process)
+        return child
+
+    def wait_listening(self, child: Child, timeout_seconds: float = 30.0) -> None:
+        needle = LISTENING_LINES[child.name]
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if child.process.poll() is not None:
+                raise LauncherError(
+                    f"{child.name} stopped during startup "
+                    f"(exit {child.process.returncode}). See: {child.log_path}"
+                )
+            try:
+                if needle in child.log_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ):
+                    return
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
+        raise LauncherError(
+            f"{child.name} did not become ready in {timeout_seconds:.0f}s. "
+            f"See: {child.log_path}"
+        )
+
+    def stop_all(self, grace_seconds: float = 10.0) -> None:
+        # Reverse start order: backend/console first, recorder last among
+        # helpers is wrong for evidence (recorder drains after Brave), but
+        # in this draft Brave is not started here, so reverse order stands.
+        for child in reversed(self.children):
+            if child.process.poll() is None:
+                child.process.terminate()
+        deadline = time.monotonic() + grace_seconds
+        for child in reversed(self.children):
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                child.process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                child.process.kill()
+                child.process.wait(timeout=5)
+        if self.job is not None:
+            self.job.close()
+
+
+def launch(
+    *,
+    session_root: Path,
+    binaries: Binaries,
+    options: Options,
+    session_id: int | None = None,
+) -> Session:
+    _require_windows()
+    options.validate()
+    missing = binaries.missing()
+    if missing:
+        raise LauncherError(
+            "missing binaries: " + ", ".join(str(path) for path in missing)
+        )
+    if not session_root.is_absolute():
+        raise LauncherError("session root must be an absolute path")
+
+    # One id, used for both the directory and every --session-id.
+    resolved_id = session_id or new_session_id()
+    paths = SessionPaths(session_root / str(resolved_id), resolved_id)
+
+    session_root.mkdir(parents=True, exist_ok=True)
+    create_user_only_directory(paths.session_dir)
+    for sub in (paths.artifact_store, paths.native_console_dir):
+        create_user_only_directory(sub)
+    if paths.token_file.exists():
+        raise LauncherError(
+            f"token file already exists in a fresh session directory: "
+            f"{paths.token_file}; refusing a stale secret"
+        )
+
+    session = Session(paths=paths, job=JobObject())
+    try:
+        broker = session.start("broker", broker_command(binaries, paths, options))
+        session.wait_listening(broker)
+        if not paths.token_file.is_file() or not validate_token_text(
+            paths.token_file.read_text(encoding="utf-8", errors="replace")
+        ):
+            raise LauncherError("broker did not create a valid token file")
+
+        if options.category_mask & (512 | 1024):
+            receiver = session.start(
+                "artifact-receiver",
+                artifact_receiver_command(binaries, paths, options),
+            )
+            session.wait_listening(receiver)
+
+        if options.recording_mode != "off":
+            create_user_only_directory(paths.recording_dir)
+            recorder = session.start(
+                "recorder", recorder_command(binaries, paths, options)
+            )
+            session.wait_listening(recorder)
+
+        backend = session.start(
+            "backend",
+            backend_command(
+                binaries,
+                paths,
+                options,
+                broker_pid=broker.process.pid,
+                launcher_pid=os.getpid(),
+            ),
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if backend.process.poll() is not None:
+                raise LauncherError(
+                    f"backend stopped during startup. See: {backend.log_path}"
+                )
+            if paths.endpoint_file.is_file() and paths.endpoint_file.stat().st_size:
+                break
+            time.sleep(0.05)
+        else:
+            raise LauncherError(
+                f"backend endpoint did not become ready. See: {backend.log_path}"
+            )
+    except BaseException:
+        session.stop_all()
+        raise
+    return session
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--session-root", required=True, type=Path)
+    parser.add_argument("--build-dir", required=True, type=Path)
+    parser.add_argument("--backend", required=True, type=Path)
+    parser.add_argument("--category-mask", type=int, default=0)
+    parser.add_argument("--duration-seconds", type=int,
+                        default=OPEN_ENDED_DURATION_SECONDS)
+    parser.add_argument("--recording-mode", choices=("off", "light", "complete"),
+                        default="off")
+    parser.add_argument("--allow-sensitive-artifacts", action="store_true")
+    parser.add_argument("--disk-reserve-mib", type=int)
+    parser.add_argument("--brave-binary", type=Path)
+    parser.add_argument("--brave-profile", type=Path)
+    parser.add_argument("--capture-stop-socket",
+                        help="signal capture-stop for this socket string and exit")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.capture_stop_socket:
+            signal_capture_stop(args.capture_stop_socket)
+            return 0
+        session = launch(
+            session_root=args.session_root,
+            binaries=Binaries.from_build_dir(args.build_dir, args.backend),
+            options=Options(
+                category_mask=args.category_mask,
+                duration_seconds=args.duration_seconds,
+                recording_mode=args.recording_mode,
+                allow_sensitive_artifacts=args.allow_sensitive_artifacts,
+                disk_reserve_mib=args.disk_reserve_mib,
+                brave_binary=args.brave_binary,
+                brave_profile=args.brave_profile,
+            ),
+        )
+    except LauncherError as error:
+        print(f"REB_LIVE_SESSION_FAILURE: {error}", file=sys.stderr)
+        return 1
+
+    print(f"session {session.paths.session_id} at {session.paths.session_dir}")
+    print(f"endpoint file: {session.paths.endpoint_file}")
+    try:
+        while all(child.process.poll() is None for child in session.children):
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        session.stop_all()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

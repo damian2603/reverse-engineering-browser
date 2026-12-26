@@ -7,11 +7,23 @@
 
 #include "build/build_config.h"
 
+#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_WIN)
 #if BUILDFLAG(IS_POSIX)
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#elif BUILDFLAG(IS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <io.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -19,6 +31,7 @@
 #include <cerrno>
 #include <limits>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,11 +86,34 @@ constexpr base::TimeDelta kLastCountsTimeout = base::Milliseconds(250);
 // change a few times a session.
 constexpr base::TimeDelta kControlFilePollInterval = base::Milliseconds(100);
 
-// `sent` receives how many bytes the socket took, whole or not.
+// `sent` receives how many bytes the connection took, whole or not. Every
+// caller sends whole records, and the counters count whole records, so the
+// Windows branch writes one record at a time: WriteNativeLocalIpcAll does
+// not report a partial count, and a failed batch write would leave how many
+// whole records the pipe took unknown. The write is unbounded, as the POSIX
+// poll loop below retries its timeouts without an overall bound; the quit
+// flush bounds its own wait for the writer, not the writer's send.
 bool SendAll(const int descriptor,
              base::span<const std::uint8_t> bytes,
              const bool non_blocking,
              std::size_t* const sent = nullptr) {
+#if BUILDFLAG(IS_WIN)
+  static_cast<void>(non_blocking);
+  while (!bytes.empty()) {
+    const base::span<const std::uint8_t> record =
+        bytes.first(std::min(bytes.size(), sizeof(NativeProbeEvent)));
+    if (!WriteNativeLocalIpcAll(
+            descriptor,
+            std::as_bytes(std::span<const std::uint8_t>(record.data(), record.size())), -1)) {
+      return false;
+    }
+    bytes = bytes.subspan(record.size());
+    if (sent) {
+      *sent += record.size();
+    }
+  }
+  return true;
+#else
   while (!bytes.empty()) {
     ssize_t count = -1;
 #if defined(MSG_NOSIGNAL)
@@ -111,6 +147,7 @@ bool SendAll(const int descriptor,
     return false;
   }
   return true;
+#endif
 }
 
 // A direct write, not LOG(): the launcher reads this line from the browser's
@@ -119,7 +156,13 @@ void WriteStderrLine(const std::string& line) {
   const std::string text = line + '\n';
   std::string_view rest = text;
   while (!rest.empty()) {
+#if BUILDFLAG(IS_WIN)
+    const unsigned int wanted =
+        static_cast<unsigned int>(std::min<std::size_t>(rest.size(), 1U << 30U));
+    const int count = _write(2, rest.data(), wanted);
+#else
     const ssize_t count = write(STDERR_FILENO, rest.data(), rest.size());
+#endif
     if (count > 0) {
       rest.remove_prefix(static_cast<std::size_t>(count));
     } else if (count < 0 && errno == EINTR) {
@@ -222,7 +265,7 @@ bool NativeProbeSocketClient::StartFromCommandLine() {
       (!has_artifact_socket || !NativeArtifactSocketClient::Get().StartFromCommandLine(
                                    session_id, &NativeArtifactCaptureSink::TransferCompleted,
                                    &NativeProbeSocketClient::ArtifactChannelLost))) {
-    close(socket_descriptor_);
+    CloseNativeLocalIpc(socket_descriptor_);
     socket_descriptor_ = -1;
     return false;
   }
@@ -244,7 +287,7 @@ bool NativeProbeSocketClient::StartFromCommandLine() {
       std::memory_order_relaxed);
   const auto refuse = [this] {
     connected_.store(false, std::memory_order_release);
-    close(socket_descriptor_);
+    CloseNativeLocalIpc(socket_descriptor_);
     socket_descriptor_ = -1;
     NativeArtifactSocketClient::Get().Stop();
     return false;
@@ -408,18 +451,32 @@ void NativeProbeSocketClient::SpillRecord(const NativeProbeEvent& event) noexcep
 }
 
 NativeProbeSocketClient::SpillChunkPointer NativeProbeSocketClient::MapSpillChunk() noexcept {
+#if BUILDFLAG(IS_WIN)
+  // VirtualAlloc/VirtualFree are the mmap/munmap pair here: pages the burst
+  // returns to the system whole when the writer has sent the chunk.
+  void* const pages =
+      VirtualAlloc(nullptr, kSpillChunkBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (pages == nullptr) {
+    return nullptr;
+  }
+#else
   void* const pages =
       mmap(nullptr, kSpillChunkBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (pages == MAP_FAILED) {
     return nullptr;
   }
+#endif
   return SpillChunkPointer(new (pages) SpillChunk);
 }
 
 void NativeProbeSocketClient::SpillChunkUnmapper::operator()(
     SpillChunk* const chunk) const noexcept {
   chunk->~SpillChunk();
+#if BUILDFLAG(IS_WIN)
+  VirtualFree(chunk, 0, MEM_RELEASE);
+#else
   munmap(chunk, kSpillChunkBytes);
+#endif
 }
 
 NativeProbeEvent NativeProbeSocketClient::MakeTransportGap(
@@ -443,6 +500,12 @@ void NativeProbeSocketClient::Run() {
   while (connected_.load(std::memory_order_acquire)) {
     WaitWhileHeldForTesting(WriterHoldPoint::kBeforePass);
     wakeup_.TimedWait(base::Milliseconds(250));
+#if BUILDFLAG(IS_WIN)
+    // The broker never writes on this channel, so a readable pipe is its
+    // end (or bytes the protocol does not have): either way the connection
+    // is over, as in the artifact client's PeerClosed.
+    const bool peer_closed = NativeLocalIpcReadableNow(socket_descriptor_);
+#else
     pollfd connection{socket_descriptor_, static_cast<short>(POLLIN), 0};
     const int connection_status = poll(&connection, 1, 0);
     std::uint8_t control_byte = 0;
@@ -450,6 +513,7 @@ void NativeProbeSocketClient::Run() {
         connection_status > 0 && ((connection.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 ||
                                   ((connection.revents & POLLIN) != 0 &&
                                    recv(socket_descriptor_, &control_byte, 1, MSG_PEEK) == 0));
+#endif
     if (const base::TimeTicks now = base::TimeTicks::Now(); now >= next_file_poll) {
       PollWasmBudgetReset();
       PollJsInvocationSites();
@@ -665,7 +729,7 @@ void NativeProbeSocketClient::PollJsInvocationSites() {
   // reaches the session as a refused revision and its gap. The file has no
   // size limit; the session parses it off the browser sequence.
   std::string json;
-  if (!base::ReadFileToString(base::FilePath(js_invocation_sites_file_), &json)) {
+  if (!base::ReadFileToString(base::FilePath::FromUTF8Unsafe(js_invocation_sites_file_), &json)) {
     json.clear();
   }
   browser_task_runner_->PostTask(FROM_HERE,
@@ -685,7 +749,7 @@ void NativeProbeSocketClient::HandleDisconnect() {
   NativeProbeSession::Get().StopSession();
   NativeArtifactSocketClient::Get().Stop();
   if (socket_descriptor_ >= 0) {
-    close(socket_descriptor_);
+    CloseNativeLocalIpc(socket_descriptor_);
     socket_descriptor_ = -1;
   }
   // The writer has returned, so nothing will send what is still held: count it
@@ -792,8 +856,14 @@ void NativeProbeSocketClient::FinishFlush() {
   }
   ok = ok && ReportSpillDrops() && RingAndSpillEmpty() && SendStreamEnd();
   if (ok) {
+#if BUILDFLAG(IS_POSIX)
     // The broker reads to the end of the stream.
     shutdown(socket_descriptor_, SHUT_WR);
+#else
+    // A named pipe has no client half-close, and FlushFileBuffers would wait
+    // unbounded for the broker to read; the close in FlushAtQuit, once this
+    // writer has returned, is the end of the stream.
+#endif
   }
   flush_succeeded_.store(ok, std::memory_order_release);
   writer_finished_.store(true, std::memory_order_release);
@@ -846,7 +916,7 @@ void NativeProbeSocketClient::FlushAtQuit(const base::TimeDelta timeout) {
   connected_.store(false, std::memory_order_release);
   if (writer_done && socket_descriptor_ >= 0) {
     // The writer has returned, so nothing else uses the descriptor.
-    close(socket_descriptor_);
+    CloseNativeLocalIpc(socket_descriptor_);
     socket_descriptor_ = -1;
   }
   if (delivered && artifacts == 0) {

@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
@@ -81,10 +82,10 @@ class NativeProbeSocketClient final {
  private:
   friend class base::NoDestructor<NativeProbeSocketClient>;
 
-  // Each chunk is its own mapping of ten 16 KiB pages, unmapped as soon as
-  // the writer has sent it, so a burst's memory goes back to the system when
-  // the burst ends instead of staying with the allocator. It holds 511
-  // records and their count, sent in one write.
+  // Each chunk is its own mapping of ten 16 KiB pages (VirtualAlloc on
+  // Windows), unmapped as soon as the writer has sent it, so a burst's
+  // memory goes back to the system when the burst ends instead of staying
+  // with the allocator. It holds 511 records and their count.
   static constexpr std::size_t kSpillChunkBytes = 160 * 1024;
   static constexpr std::size_t kSpillChunkRecords =
       (kSpillChunkBytes - sizeof(std::size_t)) / sizeof(NativeProbeEvent);
@@ -224,7 +225,8 @@ class NativeProbeSocketClient final {
   std::atomic<bool> flush_succeeded_{false};
   // Written on the starting sequence before the writer starts. Only the
   // writer reads it until it posts HandleDisconnect() and returns, so the
-  // descriptor is closed only after the writer has stopped using it.
+  // descriptor is closed (CloseNativeLocalIpc) only after the writer has
+  // stopped using it.
   int socket_descriptor_ = -1;
   // Written before the writer starts. Only the writer reads and advances it.
   // Empty means this launch has no reset file.
