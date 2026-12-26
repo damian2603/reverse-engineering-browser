@@ -13,7 +13,6 @@ use serde_json::Value;
 use std::{
     fs::File,
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -29,6 +28,28 @@ const SEARCHES: usize = 2;
 
 /// One file as it was when it was read: another one in its place is read again.
 type Stamp = (u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn stamp(metadata: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
+}
+
+#[cfg(windows)]
+fn stamp(metadata: &std::fs::Metadata) -> Stamp {
+    use std::os::windows::fs::MetadataExt;
+    (
+        u64::from(metadata.volume_serial_number().unwrap_or_default()),
+        metadata.file_index().unwrap_or_default(),
+        metadata.len() as i64,
+        metadata.last_write_time() as i64,
+    )
+}
 
 pub type Found = std::result::Result<Arc<Open>, String>;
 
@@ -130,7 +151,7 @@ impl Machines {
         };
         let file = open_file(&folder.join(STATES)).map_err(missing)?;
         let seen = file.metadata()?;
-        let stamp = (seen.ino(), seen.len(), seen.mtime(), seen.mtime_nsec());
+        let stamp = stamp(&seen);
         let mut kept = self.kept.lock().unwrap();
         let known = kept
             .iter()

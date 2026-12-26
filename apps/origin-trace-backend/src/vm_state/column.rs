@@ -10,9 +10,13 @@ use std::{
     fs::File,
     io::{self, Write},
     ops::{Deref, DerefMut},
-    os::fd::AsRawFd,
     ptr::NonNull,
 };
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 
 /// Bytes a column holds before it goes to a file.
 const HERE_BYTES: usize = 8 << 20;
@@ -43,8 +47,21 @@ unsafe impl<T: Plain> Sync for Mapped<T> {}
 
 impl<T> Drop for Mapped<T> {
     fn drop(&mut self) {
-        // SAFETY: the range `map` returned, unmapped once.
-        unsafe { libc::munmap(self.at.as_ptr().cast(), self.len * size_of::<T>()) };
+        let bytes = self.len * size_of::<T>();
+        #[cfg(unix)]
+        {
+            // SAFETY: the range `map` returned, unmapped once.
+            unsafe { libc::munmap(self.at.as_ptr().cast(), bytes) };
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn UnmapViewOfFile(address: *const std::ffi::c_void) -> i32;
+            }
+            // SAFETY: this is the exact view returned by MapViewOfFile.
+            unsafe { UnmapViewOfFile(self.at.as_ptr().cast()) };
+        }
     }
 }
 
@@ -75,20 +92,89 @@ impl<T: Plain> Column<T> {
     }
 
     fn map(file: &File, len: usize) -> io::Result<Self> {
-        // SAFETY: `len` items were written to a file nobody else can name.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len * size_of::<T>(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mapping length overflow"))?;
+        #[cfg(unix)]
+        let at = {
+            // SAFETY: `len` items were written to a file nobody else can name.
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            mapped
         };
-        if at == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        #[cfg(windows)]
+        let at = {
+            use std::ffi::c_void;
+            type Handle = *mut c_void;
+            const PAGE_READWRITE: u32 = 0x04;
+            const FILE_MAP_WRITE: u32 = 0x0002;
+            const FILE_MAP_READ: u32 = 0x0004;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateFileMappingW(
+                    file: Handle,
+                    attributes: *mut c_void,
+                    protection: u32,
+                    maximum_size_high: u32,
+                    maximum_size_low: u32,
+                    name: *const u16,
+                ) -> Handle;
+                fn MapViewOfFile(
+                    mapping: Handle,
+                    desired_access: u32,
+                    file_offset_high: u32,
+                    file_offset_low: u32,
+                    bytes_to_map: usize,
+                ) -> *mut c_void;
+                fn CloseHandle(handle: Handle) -> i32;
+                fn GetLastError() -> u32;
+            }
+
+            let bytes_u64 = u64::try_from(bytes).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "mapping length exceeds u64")
+            })?;
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle() as Handle,
+                    std::ptr::null_mut(),
+                    PAGE_READWRITE,
+                    (bytes_u64 >> 32) as u32,
+                    bytes_u64 as u32,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let view = unsafe {
+                MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, bytes)
+            };
+            let error = if view.is_null() {
+                Some(unsafe { GetLastError() })
+            } else {
+                None
+            };
+            unsafe {
+                CloseHandle(mapping);
+            }
+            if let Some(code) = error {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            view
+        };
+
         let at = NonNull::new(at.cast()).ok_or_else(|| io::Error::other("no mapping"))?;
         Ok(Self(Store::File(Mapped { at, len })))
     }
