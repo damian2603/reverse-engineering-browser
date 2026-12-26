@@ -44,9 +44,10 @@ endif()
 if(MSVC)
   # Temporary diagnostic: the automation maintaining this branch cannot
   # read Actions job logs, so surface cl.exe/link.exe output as
-  # annotations. It runs at configure time so its workflow commands reach
-  # the step output unprefixed, and comes out once the windows-latest
-  # build is green again.
+  # annotations. The script derives its translation-unit list from this
+  # file, so it cannot drift from the targets below. It runs at configure
+  # time so its workflow commands reach the step output unprefixed, and
+  # comes out once the windows-latest build is green again.
   find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
   if(REB_DIAGNOSTIC_PYTHON)
     execute_process(
