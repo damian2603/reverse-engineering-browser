@@ -37,13 +37,47 @@ fn live_peer() -> (Session, TempDir) {
     )
     .unwrap();
     let script = r#"
-import json, pathlib, select, struct, sys, time
+import json, os, pathlib, struct, sys, threading, time
 root = pathlib.Path(sys.argv[1])
 request = struct.Struct('<IHHQQII')
 response = struct.Struct('<IHHQHHIII')
 target_header = struct.Struct('<QIIIHH')
+# Read stdin on a daemon thread so waiting polls work on Windows pipes, where
+# select.select rejects non-socket handles (WinError 10093).
+_in_cond = threading.Condition()
+_in_buf = bytearray()
+_in_eof = False
+def _pump_stdin():
+    global _in_eof
+    fd = sys.stdin.fileno()
+    while True:
+        chunk = os.read(fd, 4096)
+        with _in_cond:
+            if not chunk:
+                _in_eof = True
+                _in_cond.notify_all()
+                return
+            _in_buf.extend(chunk)
+            _in_cond.notify_all()
+threading.Thread(target=_pump_stdin, daemon=True).start()
+def read_exact(count, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _in_cond:
+        while len(_in_buf) < count and not _in_eof:
+            if deadline is None:
+                _in_cond.wait()
+            else:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                _in_cond.wait(left)
+        if len(_in_buf) < count:
+            return b''
+        data = bytes(_in_buf[:count])
+        del _in_buf[:count]
+        return data
 while True:
-    header = sys.stdin.buffer.read(32)
+    header = read_exact(32)
     if not header:
         break
     magic, version, operation, sequence, target, size, reserved = request.unpack(header)
@@ -52,7 +86,7 @@ while True:
         with (root / 'requests.jsonl').open('a') as log:
             log.write(json.dumps({'operation':5,'target':0,'source':'','request':sequence}) + '\n')
         continue
-    source = sys.stdin.buffer.read(size).decode()
+    source = read_exact(size).decode()
     with (root / 'requests.jsonl').open('a') as log:
         log.write(json.dumps({'operation':operation,'target':target,'source':source}) + '\n')
     count, kind, flags, wire_status = 0, 11, 0, 0
@@ -76,8 +110,8 @@ while True:
     # page is free. A Stop that comes first takes it back.
     withdrawn = False
     while operation in (2, 3) and not withdrawn and (root / 'busy-page').exists():
-        if select.select([sys.stdin], [], [], 0.02)[0]:
-            header = sys.stdin.buffer.read(32)
+        header = read_exact(32, timeout=0.02)
+        if header is not None:
             if not header:
                 sys.exit(0)
             stop = request.unpack(header)
@@ -88,8 +122,11 @@ while True:
     # An older browser has nobody answer for the page: it waits, and a Stop that
     # the page does not answer ends the connection.
     while silent and (root / 'older-browser').exists() and (root / 'silent-page').exists():
-        if select.select([sys.stdin], [], [], 0.05)[0]:
-            stop = request.unpack(sys.stdin.buffer.read(32))
+        header = read_exact(32, timeout=0.05)
+        if header is not None:
+            if not header:
+                sys.exit(0)
+            stop = request.unpack(header)
             with (root / 'requests.jsonl').open('a') as log:
                 log.write(json.dumps({'operation':stop[2],'target':stop[4],'source':'','request':stop[3]}) + '\n')
             sys.exit(0)
@@ -97,7 +134,7 @@ while True:
     if withdrawn:
         payload, kind, wire_status = b'Stopped before it began; nothing ran', 0, 7
     elif stopped or silent:
-        stop = request.unpack(sys.stdin.buffer.read(32))
+        stop = request.unpack(read_exact(32))
         with (root / 'requests.jsonl').open('a') as log:
             log.write(json.dumps({'operation':stop[2],'target':stop[4],'source':'','request':stop[3]}) + '\n')
         assert stop[2] == 5 and stop[3] == sequence and stop[4] == 0 and stop[5] == 0

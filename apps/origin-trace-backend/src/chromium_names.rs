@@ -33,7 +33,7 @@ pub(crate) struct ChromiumNames {
 pub(crate) static NAMES: LazyLock<ChromiumNames> = LazyLock::new(|| {
     let object = SOURCE
         .split_once("Object.freeze(")
-        .and_then(|(_, rest)| rest.strip_suffix(");\n"))
+        .and_then(|(_, rest)| rest.trim_end().strip_suffix(");"))
         .expect("the names are one frozen object");
     serde_json::from_str(object).expect("the names are a JSON object")
 });

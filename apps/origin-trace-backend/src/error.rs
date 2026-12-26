@@ -352,7 +352,12 @@ mod tests {
         let error = Error::from(kept);
         assert_eq!(error.status, 500);
         assert_eq!(error.reason.code, Code::EvidenceUnavailable);
-        assert!(error.message.starts_with("blobs/a.bin is missing."));
+        assert!(
+            error
+                .message
+                .replace('\\', "/")
+                .starts_with("blobs/a.bin is missing.")
+        );
         // Without a file only a full disk is something to put right.
         let full = Error::from(io::Error::from(io::ErrorKind::StorageFull));
         assert_eq!(full.reason.code, Code::StorageFailed);

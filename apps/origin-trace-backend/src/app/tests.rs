@@ -771,6 +771,8 @@ async fn pages_and_bounded_maps_wait_for_an_export_place_and_archives_do_not() {
 }
 
 /// Nothing a map said of cleared evidence stays in memory.
+// Depends on evidence::clear_stores (fail-closed 503 on Windows until ported).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_clear_forgets_the_maps_that_were_kept() {
     let (_root, app) = app_with_requests(3).await;

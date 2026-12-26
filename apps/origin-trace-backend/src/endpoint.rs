@@ -87,9 +87,18 @@ impl Serialized {
         };
         #[cfg(windows)]
         let directory = {
-            let directory = crate::windows_platform::open_dir_nofollow(directory)?;
-            crate::windows_platform::lock_exclusive(&directory)?;
-            directory
+            // LockFileEx cannot lock a directory handle on Windows; serialize
+            // publish/retire through a private sidecar lock file instead.
+            let lock_path = directory.join(".reb-endpoint.lock");
+            let lock = match crate::windows_platform::create_new_private_file(&lock_path, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    crate::windows_platform::open_file_nofollow(&lock_path, true)?
+                }
+                Err(error) => return Err(error),
+            };
+            crate::windows_platform::lock_exclusive(&lock)?;
+            lock
         };
         #[cfg(not(any(unix, windows)))]
         let directory = File::open(directory)?;

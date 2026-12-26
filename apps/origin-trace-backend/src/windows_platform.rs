@@ -40,11 +40,12 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
         FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-        GetFileInformationByHandle, GetFileType, LOCKFILE_EXCLUSIVE_LOCK,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_EXECUTE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFileType, LOCKFILE_EXCLUSIVE_LOCK,
         LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         MoveFileExW, OPEN_EXISTING, UnlockFileEx, WRITE_DAC, WRITE_OWNER,
     },
@@ -587,6 +588,33 @@ pub(crate) fn handle_info(file: &File) -> io::Result<HandleInfo> {
         links: info.nNumberOfLinks,
         size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
     })
+}
+
+/// Returns the NTFS `ChangeTime` of an open handle (updated even when
+/// `LastWriteTime` is restored), mirroring POSIX `ctime`.
+pub(crate) fn file_change_time(file: &File) -> Option<std::time::SystemTime> {
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: `file` owns a valid handle and `basic` matches `FileBasicInfo`.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == FALSE
+    {
+        return None;
+    }
+    const TICKS_PER_SEC: i64 = 10_000_000;
+    const EPOCH_OFFSET_TICKS: i64 = 116_444_736_000_000_000;
+    let ticks = basic.ChangeTime.checked_sub(EPOCH_OFFSET_TICKS)?;
+    if ticks < 0 {
+        return None;
+    }
+    let secs = (ticks / TICKS_PER_SEC) as u64;
+    let nanos = ((ticks % TICKS_PER_SEC) * 100) as u32;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
 }
 
 /// Acquires a non-blocking exclusive byte-range lock on byte 0 (matching the
