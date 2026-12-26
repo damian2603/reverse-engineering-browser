@@ -1,9 +1,9 @@
 //! Verified artifact content reads: many blobs through one opened `blobs`
 //! directory, byte ranges, and a stream hashed as it is read.
-#[cfg(not(unix))]
-use super::regular_file;
 #[cfg(unix)]
 use super::named;
+#[cfg(not(unix))]
+use super::regular_file;
 use super::{escapes, open_sized};
 use crate::error::{Code, Error, Result, check_cancelled};
 use serde_json::Value;
