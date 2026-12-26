@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 const COMPILER_HINT: &str = "Triskel needs a C++23 compiler and standard library with \
-std::ranges::to and std::ranges::contains: MSVC 14.44 or later with /std:c++latest, \
+std::ranges::to and std::ranges::contains: MSVC 14.44 or later with /std:c++latest and /utf-8, \
 GCC 14 or later, Clang 18 or later, or a current Apple Clang. Point the cc crate at one \
 with CXX or CXX_<target>, for example CXX_x86_64_unknown_linux_gnu=g++-14 on Ubuntu 24.04.";
 
@@ -97,6 +97,8 @@ fn main() {
     // default C++14 mode and the C++23 ranges/concepts headers fail.
     if base.get_compiler().is_like_msvc() {
         base.flag("/std:c++latest");
+        // fmt's Unicode support checks the MSVC source/execution character set.
+        base.flag("/utf-8");
     } else {
         base.std("c++23");
     }
