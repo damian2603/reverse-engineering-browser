@@ -381,6 +381,8 @@ mod tests {
         }
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn regex_and_division_ambiguity_never_become_static_initializers() {
         for source in [
@@ -492,6 +494,8 @@ mod tests {
         (analysis, workspace)
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn persisted_workspace_distinguishes_static_preview_from_missing_runtime() {
         for initializer in [

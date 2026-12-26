@@ -912,6 +912,8 @@ pub(crate) mod tests {
         exported(source).unwrap_or_else(|| panic!("no interpreter candidate: {source}"))
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn arming_export_writes_the_canonical_site_file() {
         // 257 owned switch interpreters: 256 are armed, the last is the limit.
@@ -983,6 +985,8 @@ pub(crate) mod tests {
             .collect()
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn an_aliased_call_is_armed_at_the_read_its_temporary_holds() {
         let source =
@@ -1021,6 +1025,8 @@ pub(crate) mod tests {
         );
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_self_call_is_armed_at_every_read_that_feeds_it_or_at_none() {
         let machine = |table: &str, rest: &str| {
@@ -1094,6 +1100,8 @@ pub(crate) mod tests {
         assert_eq!(refused(&arming), [("self call", "js-dispatch-site-limit")]);
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn an_if_ladder_is_armed_only_when_its_first_test_stands_for_the_chain() {
         let machine =
@@ -1168,6 +1176,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn every_form_that_writes_the_ladder_variable_between_its_tests_refuses_it() {
         let ladder = |body: &str| {
@@ -1241,6 +1251,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_self_call_with_another_supplier_or_a_reachable_table_is_refused() {
         let add = "function(s){s.a+=1;return ops[c[p++]];}";
@@ -1340,6 +1352,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_temporary_with_another_writer_or_read_inside_its_call_is_not_armed() {
         let machine =

@@ -94,7 +94,8 @@ pub(crate) fn unique_effect(handler: &Value) -> Option<&Value> {
         .then_some(first)
 }
 
-#[cfg(test)]
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;

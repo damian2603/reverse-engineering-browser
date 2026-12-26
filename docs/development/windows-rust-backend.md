@@ -89,7 +89,7 @@ implemented and aligned with the C++ services:
 | --- | --- | --- |
 | `evidence::clear_stores` (`src/evidence.rs`) | HTTP 503 `DependencyUnavailable` | Needs shared contract alignment with C++ `evidence_guard.hpp` directory/ACL/lock semantics for multi-store truncation and live broker guard handoff. |
 | `recording_clear::clear` (`src/recording_clear.rs`) | HTTP 503 `DependencyUnavailable` | Already fail-closed on non-Unix; requires Windows ACL/reparse-point/recorder lock verification matching the recorder port (not yet ported). |
-| `js_worker_alloc::contain` (`src/js_worker_alloc.rs`) | `io::Error::other("Worker sandbox unavailable on this platform")` | `windows-port` (`aeb9a38c`) skips `/dev/fd` closing on Windows (noting `std::process::Command` passes an explicit handle list) but still returns `Err` from `contain_network()`. Needs a real Windows AppContainer / Job-object / WFP network isolation design equivalent to macOS `sandbox_init` / Linux `seccomp`. |
+| `js_worker_alloc::contain` (`src/js_worker_alloc.rs`) | `io::Error::other("Worker sandbox unavailable on this platform")` | `windows-port` (`aeb9a38c`) skips `/dev/fd` closing on Windows (noting `std::process::Command` passes an explicit handle list) but still returns `Err` from `contain_network()`. Needs a real Windows AppContainer / Job-object / WFP network isolation design equivalent to macOS `sandbox_init` / Linux `seccomp`. Covered on Windows by `js_worker_alloc::tests::contain_fails_closed_on_windows_until_network_sandbox_exists` (asserts `contain()` returns `Err` and `graph_layout::worker_main()` returns `70`; callers map worker refusal to HTTP `503 DependencyUnavailable`). **94** unit tests that require executing the sandboxed JS worker are gated `#[cfg(unix)]` (4 full modules: `vm::continuation_tests`, `vm::document::tests`, `vm_effects::tests`, `vm_opcode::observed::tests::javascript`; 8 macro shards in `vm_opcode::tests::claim_gate`; 68 individual tests across `source_format`, `vm::dispatch_shape`, `vm::dispatch_shape_tests`, `vm_bytecode`, `vm_dispatch_input`, `vm_opcode::native_js`, `vm_opcode::observed`, `vm_opcode::tests::{claim_gate,classifier_budget,javascript,samples,wasm_workspace}`, `vm_pack`). |
 | `graph_layout::worker_main` (`src/graph_layout.rs`, `src/graph_layout/worker.rs`, `src/graph_layout/exchange.rs`) | Still exits with code `70` via `js_worker_alloc::contain()` | Windows `SetErrorMode`, CRT stdout duplication (`_dup`/`_dup2`/`_get_osfhandle`/`DuplicateHandle`), `GetProcessMemoryInfo` memory watchdog (`TerminateProcess`), and NT exception exit code mapping (`0xC000_0000..=0xCFFF_FFFF`) are adapted from `windows-port` `f9f4723a` and compiled on Windows. Execution remains fail-closed at exit `70` until `js_worker_alloc::contain_network()` has a real Windows network sandbox. |
 | `live_wasm` (`src/live_wasm.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Transport uses Unix domain sockets with `SO_PEERCRED`/`getpeereid`. Brave Windows transport is not ported yet. |
 | `native_debugger_pause` (`src/native_debugger_pause.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Same Unix domain socket boundary; Brave Windows debugger transport is not ported yet. |
@@ -162,6 +162,8 @@ New cross-platform and Windows contract tests added:
 - `windows_platform::tests::random_bytes_produces_non_zero_output`
 - `windows_platform::tests::user_only_security_and_job_object_initialize`
 - `windows_platform::tests::missing_capture_stop_event_fails_closed`
+- `js_worker_alloc::tests::contain_fails_closed_on_windows_until_network_sandbox_exists` (verifies `contain()` refuses on Windows and `graph_layout::worker_main()` exits `70`).
+- `capture::tests::capture_stop_event_name_normalizes_case_and_separators` pins Jaga's exact C++ broker vectors from `GEMINI-ANSWERS.md` Q4 (`C:\Sessions\Run1\broker.sock` → `Local\reb-capture-stop-93a6570f7eef5766`, `\\.\pipe\Reb-Test` → `Local\reb-capture-stop-4cb000c6f1edef59`), and `windows_platform::capture_stop_event_name` hashes exact `\\.\pipe\` strings literally without calling `std::path::absolute`.
 
 ## How to build and test on Windows (MSVC)
 
@@ -180,32 +182,25 @@ git diff --check
 
 Added as a separate workflow
 [`.github/workflows/windows-rust-backend.yml`](../../.github/workflows/windows-rust-backend.yml)
-(running `cargo fmt --check`, `cargo check --locked --target
-x86_64-pc-windows-msvc --all-targets`, `cargo clippy --locked --all-targets --
--D warnings`, and `cargo test --locked` on `windows-latest` for pushes to
-`windows-port-gemini`, PRs touching `apps/origin-trace-backend/**` or
-`apps/js-lexer/**`, and `workflow_dispatch`).
+(fail-fast order: `cargo fmt --check` → Cargo cache → `cargo clippy --locked
+--all-targets -- -D warnings` → `cargo test --locked` on `windows-latest` for
+pushes to `windows-port-gemini` touching backend paths or the workflow file,
+and `workflow_dispatch`; no duplicate `pull_request` trigger).
 
-## Propozycje kontraktów do Jagi
+## Odpowiedzi Jagi (`GEMINI-ANSWERS.md`, 2026-12-26)
 
-1. **Capture-stop named event in `event-broker` & `stop_signal.hpp`:**
-   Create `Local\reb-capture-stop-<fnv1a64(canonical_socket)>` with
-   `UserOnlySecurity`, refuse startup on `ERROR_ALREADY_EXISTS`, and wire it as
-   a separate manual-reset handle in `StopSignal` distinct from `SIGINT` /
-   `SIGBREAK` so capture-stop drains without exiting the browser.
-2. **Evidence clear (`evidence::clear_stores`):**
-   Define whether Rust should directly implement the Windows `evidence_guard.hpp`
-   multi-store open/validate/lock/truncate protocol or delegate clearing to a
-   broker/helper command.
-3. **Named-pipe readiness for `native_console` & `live_wasm` / `native_debugger_pause`:**
-   Confirm whether Windows Console, live Wasm, and pausing debugger transports
-   will reuse `src/transport/local_ipc.cpp`'s `PipeNameForPath` + 256-bit token
-   hello protocol so Rust clients can share one named-pipe helper.
-4. **Windows `src/transport/local_ipc.cpp` note for `--socket`:**
-   If a caller passes an already-prefixed `\\.\pipe\NAME` directly, confirm
-   whether `capture_stop_event_name` should hash the literal lower-cased pipe
-   name (current behavior via `std::path::absolute` fallback) or normalize the
-   suffix separately.
+1. **Q1 (`ERROR_ALREADY_EXISTS`):** broker odmawia startu (zaimplementowane w
+   `windows-port-jaga` commit `4fa7483b`).
+2. **Q2 (`evidence::clear_stores`):** kolejny slice w Ruście bezpośrednio na
+   `windows_platform.rs` (bez helpera), z pełną semantyką `evidence_guard.hpp`,
+   fail-closed przy żywym brokerze i testami Windows dla reparse/hard-link/DACL.
+3. **Q3 (wspólny transport lokalny):** jeden klient named-pipe zgodny z
+   `src/transport/local_ipc.cpp` (`PipeNameForPath` + 64 B hello z 256-bitowym
+   tokenem) dla `native_console`, `live_wasm` i `native_debugger_pause` (z
+   wyjątkiem `DuplicateHandle` ringów dla recordera).
+4. **Q4 (`\\.\pipe\NAME`):** literalne hashowanie prefiksu `\\.\pipe\` bez
+   `std::path::absolute` (nie `//./pipe/`), wektory testowe przypięte w
+   `capture::tests::capture_stop_event_name_normalizes_case_and_separators`.
 
 ## Validation status
 

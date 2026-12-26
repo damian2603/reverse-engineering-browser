@@ -277,3 +277,18 @@ unsafe impl GlobalAlloc for JavaScriptWorkerAllocator {
         ptr
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn contain_fails_closed_on_windows_until_network_sandbox_exists() {
+        let error = super::contain().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(
+            error.to_string().contains("unavailable"),
+            "unexpected error: {error}"
+        );
+        // Callers map worker containment refusal to HTTP 503 DependencyUnavailable.
+        assert_eq!(crate::graph_layout::worker_main(), 70);
+    }
+}

@@ -235,6 +235,8 @@ mod tests {
             .iter()
             .any(|row| row["reason"] == reason)
     }
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn caller_reports_reach_workspace_without_native_proof_or_host_parentage() {
         let (root, input) = fixture();
@@ -360,6 +362,8 @@ mod tests {
         assert!(import(root.path(), &input).is_err());
         assert!(!root.path().join("reports.jsonl").exists());
     }
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[test]
     fn unknown_provenance_and_mixed_samples_do_not_upgrade_caller_opcodes() {
         let (root, input) = fixture();

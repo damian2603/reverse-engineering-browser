@@ -8,6 +8,8 @@ use std::{fs, path::Path};
 
 #[path = "tests/call_indirect.rs"]
 mod call_indirect;
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[path = "tests/javascript.rs"]
 mod javascript;
 
@@ -337,6 +339,8 @@ fn wasm_observed_claims_keep_exact_sites_and_contradictions() {
         .unwrap();
     assert_eq!(arm["state"], "observed");
 }
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 
 #[test]
 fn nested_guest_links_inner_interpreter_to_outer_handler() {

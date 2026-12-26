@@ -747,12 +747,34 @@ pub(crate) fn process_alive(pid: i32) -> bool {
 
 /// Derives the Windows named capture-stop event for a broker `--socket` path.
 ///
-/// Matches the FNV-1a 64-bit canonicalization of `PipeNameForPath` in
-/// `src/transport/local_ipc.cpp`: lower-cased ASCII, `/` normalized to `\`,
-/// over the absolute path.
+/// Matches the FNV-1a 64-bit canonicalization of `PipeNameForPath` /
+/// `CaptureStopEventNameForSocketPath` in `src/transport/local_ipc.cpp`:
+/// literal `\\.\pipe\NAME` strings are hashed verbatim (ASCII lower-case, `/`
+/// to `\`, no `absolute()` expansion); all other paths are absolutized first.
 pub(crate) fn capture_stop_event_name(socket: &Path) -> String {
-    let absolute = std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf());
-    crate::capture::capture_stop_event_name_from_wide(absolute.as_os_str().encode_wide())
+    const PIPE_PREFIX: [u16; 9] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'\\' as u16,
+        b'p' as u16,
+        b'i' as u16,
+        b'p' as u16,
+        b'e' as u16,
+        b'\\' as u16,
+    ];
+    let raw: Vec<u16> = socket.as_os_str().encode_wide().collect();
+    // Match C++ literally: only exact lowercase `\\.\pipe\` skips absolutization.
+    let units = if raw.starts_with(&PIPE_PREFIX) {
+        raw
+    } else {
+        std::path::absolute(socket)
+            .unwrap_or_else(|_| socket.to_path_buf())
+            .as_os_str()
+            .encode_wide()
+            .collect()
+    };
+    crate::capture::capture_stop_event_name_from_wide(units)
 }
 
 /// Opens and signals an existing capture-stop named event. Fails closed if the

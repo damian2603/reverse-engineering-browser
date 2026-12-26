@@ -19,6 +19,8 @@ fn budget_gap(sequence: u64, dropped: u64) -> Value {
     })
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn dispatch_budget_gap_keeps_a_capped_trace_incomplete() {
     let source = fixture("stack-vm.js");
@@ -72,6 +74,8 @@ fn dispatch_budget_gap_keeps_a_capped_trace_incomplete() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn xor_fixture_links_verified_post_decode_snapshot() {
     let fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -165,6 +169,8 @@ fn snapshot_parent_and_scope_are_exact_and_metadata_is_validated() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn canvas_burst_and_snapshot_do_not_create_guest_dispatch_evidence() {
     let mut events = (0..256)
@@ -236,6 +242,8 @@ fn invocation() -> Value {
     marker
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn dispatch_retains_exact_payload_and_scoped_invocation_units() {
     let mut value = event(80);
@@ -296,6 +304,8 @@ fn dispatch_retains_exact_payload_and_scoped_invocation_units() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn dispatch_rejects_wrong_interpreter_scope_short_reserved_and_truncated() {
     let source = fixture("stack-vm.js");
@@ -352,6 +362,8 @@ fn dispatch_rejects_wrong_interpreter_scope_short_reserved_and_truncated() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn dispatch_unknown_opcode_and_retention_limit_preserve_total_counts() {
     let mut events = Vec::new();
@@ -390,6 +402,8 @@ fn dispatch_unknown_opcode_and_retention_limit_preserve_total_counts() {
     assert_schema(&document);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn workspace_v1_is_not_guessed_into_v2() {
     let (_, _, mut document) = analyze(&fixture("stack-vm.js"), &[]);

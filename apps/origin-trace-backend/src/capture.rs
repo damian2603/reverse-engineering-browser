@@ -343,8 +343,10 @@ mod tests {
         let c = super::capture_stop_event_name_from_wide(
             r"C:\Sessions\Run2\broker.sock".encode_utf16(),
         );
-        assert!(a.starts_with("Local\\reb-capture-stop-"));
-        assert_eq!(a.len(), "Local\\reb-capture-stop-".len() + 16);
+        let pipe = super::capture_stop_event_name_from_wide(r"\\.\pipe\Reb-Test".encode_utf16());
+        // Vectors pinned to C++ broker CaptureStopEventNameForSocketPath tests (GEMINI-ANSWERS Q4).
+        assert_eq!(a, r"Local\reb-capture-stop-93a6570f7eef5766");
+        assert_eq!(pipe, r"Local\reb-capture-stop-4cb000c6f1edef59");
         assert_eq!(a, b);
         assert_ne!(a, c);
     }

@@ -36,6 +36,8 @@ const CLASSIFICATION_SHARDS: usize = 8;
 macro_rules! classification_shards {
     ($($name:ident = $shard:literal),+ $(,)?) => {
         $(
+            // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+            #[cfg(unix)]
             #[test]
             fn $name() {
                 classification_never_changes_tier_or_score_in_shard($shard);
@@ -91,6 +93,8 @@ fn slot_advance_has_no_silent_prefix_cut() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Function-array tables, rotated loops, aliases, fetch helpers and
 /// threaded handlers claim exactly their statically bound handlers; each
 /// look-alike claims none. The canonical fixtures also keep likely-vm.
@@ -121,6 +125,8 @@ fn static_shapes_claim_only_their_bound_handlers() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Third review: tables bind by declaring scope. A nested `ops` that an
 /// inner cursor loop dispatches does not tie the outer `ops` handlers.
 #[test]
@@ -135,6 +141,8 @@ fn handler_tables_bind_to_their_declaring_scope() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Third review: strong sites are classified before trivial noise, in a
 /// JavaScript region and across Wasm functions.
 #[test]
@@ -148,6 +156,8 @@ fn trivial_noise_never_starves_the_interpreter() {
     assert_eq!(classification["role_counts"]["interpreter-candidate"], 1);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Third review: a handler table no indexed call dispatches is withheld
 /// as unclassified, not as "not a cursor-advancing loop". A temporary
 /// written twice is not an alias of the table read.
@@ -171,6 +181,8 @@ fn a_table_without_a_dispatch_site_is_withheld_as_unclassified() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Second review, blockers: tier and score are the unchanged base
 /// recovery's. A table dispatched in a nested function keeps base's
 /// likely-vm, and a loop dispatch beside a router stays a candidate.
@@ -193,6 +205,8 @@ fn handler_opcodes(document: &Value) -> Vec<u64> {
         .collect()
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Regular-expression literals, template substitutions and lone carriage
 /// returns are lexed, not read as quotes or comments that blank code: the
 /// region tree, case labels and function-array positions survive them.
@@ -214,6 +228,8 @@ fn literals_and_line_ends_keep_handlers_and_array_positions() {
     assert_eq!(handler_opcodes(&document), [0, 1, 2]);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Second review: the gate reads the full classification, not the 256
 /// listed sites, and an interpreter region is never starved of budget
 /// by larger noise regions.
@@ -237,6 +253,8 @@ fn listing_and_budget_never_starve_the_interpreter() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Review regression: classification never changes a tier. Where the gate
 /// withholds recovered handlers, the tier stays and a distinct omission
 /// names the withholding; demotion still follows genuine recovery only.
@@ -270,6 +288,8 @@ fn classification_never_changes_tier_and_names_withheld_handlers() {
     assert_schema(&document);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Review regression: opcode handlers come only from a table or switch
 /// tied to a classified interpreter-candidate site. A `.call` dispatch, a
 /// temporary, a nested function or no dispatch at all yields none.
@@ -320,6 +340,8 @@ fn opcode_handlers_require_a_classified_interpreter_table_or_switch() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Review regression: per-region truncation must rank interpreter
 /// candidates first and count every classified site.
 #[test]
@@ -352,6 +374,8 @@ fn many_ordinary_calls_never_hide_an_interpreter_switch() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// Case values become opcode handlers only at a cursor-loop interpreter
 /// candidate. A one-shot fetch and a router on an argument claim none.
 #[test]

@@ -482,7 +482,8 @@ impl Read for Listed<'_> {
     }
 }
 
-#[cfg(test)]
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

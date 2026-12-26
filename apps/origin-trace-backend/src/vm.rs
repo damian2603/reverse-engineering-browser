@@ -295,7 +295,8 @@ pub fn store(root: &Path, event_store: &Path) -> Result<Value> {
 #[cfg(all(test, unix))]
 mod chain_tests;
 
-#[cfg(test)]
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(all(test, unix))]
 mod continuation_tests;
 
 #[cfg(test)]
