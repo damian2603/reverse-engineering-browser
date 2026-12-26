@@ -157,8 +157,16 @@ fn an_archive_whose_store_went_away_says_so() {
     };
     const GONE: &str = "was cleared or replaced";
     type Change<'a> = (&'a str, &'a str, &'a dyn Fn(&Session));
+    #[cfg(unix)]
+    const REMOVED: &str = "events.jsonl is missing";
+    // On Windows, unlinking a file while the reader handle is open leaves it
+    // DELETE_PENDING, so reopening reports permission denied instead of NotFound.
+    #[cfg(windows)]
+    const REMOVED: &str = "events.jsonl cannot be read: permission denied";
+    #[cfg(not(any(unix, windows)))]
+    const REMOVED: &str = "events.jsonl is missing";
     let changes: [Change; 5] = [
-        ("removed", "events.jsonl is missing", &|session| {
+        ("removed", REMOVED, &|session| {
             fs::remove_file(&session.store).unwrap()
         }),
         ("shortened", GONE, &|session| half(&session.store)),

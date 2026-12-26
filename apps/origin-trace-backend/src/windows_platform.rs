@@ -44,10 +44,10 @@ use windows_sys::Win32::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-        FILE_WRITE_EA, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        FILE_WRITE_EA, FileBasicInfo, FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx,
         GetFileType, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
-        UnlockFileEx, WRITE_DAC, WRITE_OWNER,
+        SetFileInformationByHandle, UnlockFileEx, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         IO::OVERLAPPED,
@@ -691,6 +691,66 @@ pub(crate) fn unlock(file: &File) -> io::Result<()> {
 /// True when `error` indicates lock contention (`ERROR_LOCK_VIOLATION`).
 pub(crate) fn is_lock_contention(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+}
+
+/// Creates a new file exclusively with a protected user-only DACL and `DELETE`
+/// access so it can be atomically renamed with `replace_handle_posix`.
+pub(crate) fn create_new_private_replaceable_file(path: &Path) -> io::Result<File> {
+    let security = UserOnlySecurity::new()?;
+    let wide = wide_null(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated and `security` stays alive during the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            security.as_ptr(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a fresh owned file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Atomically replaces `to` with the open handle `from` (must have `DELETE`
+/// access) using NTFS POSIX rename semantics so existing open handles on `to`
+/// stay valid on the unlinked file object.
+pub(crate) fn replace_handle_posix(from: &File, to: &Path) -> io::Result<()> {
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    let target = std::path::absolute(to).unwrap_or_else(|_| to.to_path_buf());
+    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let name_bytes = name.len() * 2;
+    // FILE_RENAME_INFO layout on 64-bit Windows:
+    //   0: Flags (u32), 4: padding (u32), 8: RootDirectory (HANDLE),
+    //   16: FileNameLength (u32), 20: FileName ([u16; ...]).
+    let total = 20 + name_bytes;
+    let words = total.div_ceil(8);
+    let mut buffer = vec![0u64; words];
+    let bytes = buffer.as_mut_ptr().cast::<u8>();
+    // SAFETY: `buffer` is 8-byte aligned and at least `20 + name_bytes` bytes.
+    unsafe {
+        bytes
+            .cast::<u32>()
+            .write(FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS);
+        bytes.add(16).cast::<u32>().write(name_bytes as u32);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), bytes.add(20).cast::<u16>(), name.len());
+        if SetFileInformationByHandle(
+            from.as_raw_handle(),
+            FileRenameInfoEx,
+            buffer.as_ptr().cast(),
+            total as u32,
+        ) == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Atomically replaces `to` with `from`, flushing metadata.

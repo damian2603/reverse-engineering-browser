@@ -119,16 +119,15 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let temp = crate::windows_platform::create_new_private_file(&temp_path, true)?;
+        let temp = crate::windows_platform::create_new_private_replaceable_file(&temp_path)?;
         let result = (|| {
-            // Keep `temp` open for its unique (volume, file_index) without a
-            // byte-range lock on the data file: NTFS rejects MoveFileExW
-            // replacement onto a handle holding LockFileEx (ERROR_ACCESS_DENIED).
-            // publish/retire are already serialized via `.reb-endpoint.lock`.
+            // Keep `temp` open for its unique (volume, file_index). Use NTFS
+            // POSIX rename semantics so replacing a live endpoint keeps the
+            // old handle bound to the unlinked previous file object.
             let mut writer = &temp;
             writer.write_all(bytes)?;
             temp.sync_all()?;
-            crate::windows_platform::replace_file(&temp_path, path)
+            crate::windows_platform::replace_handle_posix(&temp, path)
         })();
         if let Err(error) = result {
             drop(temp);
