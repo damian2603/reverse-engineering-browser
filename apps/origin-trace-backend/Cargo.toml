@@ -20,7 +20,6 @@ hex = "0.4"
 # which are keyed by evidence identifiers rather than untrusted strings.
 foldhash = "0.2"
 tempfile = "3"
-libc = "0.2"
 regex = "1"
 # Names the nearest right argument or tool for a misspelled one in reb-api mcp.
 strsim = "0.11"
@@ -49,6 +48,25 @@ stacker = "=0.1.25"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["backup", "bundled", "functions", "collation", "cache"] }
 # The parser-free token pass shared with the deobfuscation worker.
 reb-js-lexer = { path = "../js-lexer" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 # Compiles the vendored Triskel graph layout engine; see vendor/README.md.
