@@ -160,8 +160,10 @@ fn physical_memory() -> Option<u64> {
 #[cfg(windows)]
 fn physical_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX::default();
-    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     // SAFETY: `status` has `dwLength` initialized as required by Win32.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)

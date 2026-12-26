@@ -144,11 +144,11 @@ impl NativeDebuggerPause {
         #[cfg(not(unix))]
         {
             let _ = value;
-            return Err(Error::new(
+            Err(Error::new(
                 503,
                 "The pausing debugger transport is not available on this platform. Nothing was sent.",
             )
-            .with_code(Code::DependencyUnavailable));
+            .with_code(Code::DependencyUnavailable))
         }
         #[cfg(unix)]
         {

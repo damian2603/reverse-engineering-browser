@@ -245,12 +245,12 @@ impl Manifest {
             }
             streams.push(ManifestStream {
                 stream,
-                process_id: number(entry, "process_id", u32::MAX as u64).map_err(&fail)?,
-                thread_id: number(entry, "thread_id", u32::MAX as u64).map_err(&fail)?,
-                thread_kind: number(entry, "thread_kind", u32::MAX as u64).map_err(&fail)? as u32,
+                process_id: number(entry, "process_id", u32::MAX as u64).map_err(fail)?,
+                thread_id: number(entry, "thread_id", u32::MAX as u64).map_err(fail)?,
+                thread_kind: number(entry, "thread_kind", u32::MAX as u64).map_err(fail)? as u32,
                 state,
-                words: number(entry, "words", u64::MAX).map_err(&fail)?,
-                discarded_words: number(entry, "discarded_words", u64::MAX).map_err(&fail)?,
+                words: number(entry, "words", u64::MAX).map_err(fail)?,
+                discarded_words: number(entry, "discarded_words", u64::MAX).map_err(fail)?,
                 chunks,
             });
         }
