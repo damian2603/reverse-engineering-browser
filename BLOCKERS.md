@@ -74,3 +74,28 @@ These items are **component-tested / compile-tested**, not end-to-end verified. 
 6. Windows application host, installer and release packaging remain incomplete.
 
 The general CI result that failed lint at SHA `bb9c4bb` predates the formatter commit `80b78d3`; require a fresh full CI result on the formatted HEAD.
+
+
+## Native Windows Rust backend compile audit — 2026-12-26
+
+The current Windows workflow run [#51975452771](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51975452771) completed CMake configure, MSVC Release build and CTest successfully, then failed the backend command `cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --lib` with **77 compiler errors**. The decoded job log was inspected; this is a broad platform-port gap, not one missing import. Do not paper over it by disabling modules.
+
+### Confirmed error groups from the job log
+
+| Area | Files / symbols observed | Required native Windows replacement |
+|---|---|---|
+| Live Wasm IPC | `live_wasm/client.rs`, `live_wasm/peer.rs`, `live_wasm.rs`; `std::os::unix`, `UnixStream`, `geteuid`, `uid_t`, socket ownership | Win32 named-pipe transport and current-user peer identity/ACL checks, preserving wire protocol |
+| Native Console | `native_console/live.rs`, `native_console/process.rs`, `native_console.rs`; Unix file extensions, `lstat`, `geteuid`, socket type checks, `/dev/urandom`, process groups, mode bits | Named Pipe live transport, secure per-user session directory/token, Job Object process-tree lifecycle |
+| Native debugger pause | `native_debugger_pause.rs`, `peer.rs`, `wire.rs`; Unix sockets, uid/mode checks, `getuid`, `uid_t` | Windows named-pipe peer authentication and ACL/reparse-safe temporary session state |
+| Recording stream replay | `recording_stream/replay_values.rs`, `replays.rs`, `source.rs`; `OpenOptionsExt`, `O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`, `read_exact_at` | Windows file-open/reparse policy and positional-read abstraction with cursor-safe semantics |
+| VM replay | `vm_replay.rs`, `vm_replay/launch.rs`; Unix `OsStrExt`, `CommandExt`, process groups, `waitid`, signals, `pid_t`, `OsStr::from_bytes`, POSIX open flags | Platform-neutral path decoding where possible; Windows Job Objects/process handles and Win32 file semantics |
+| Native Console process ownership | `process.rs`; `process_group`, `libc::kill`, `/dev/urandom`, `.mode(0o600)` | Job Object with kill-on-close and descendants; CSPRNG; explicit user-only ACL token creation |
+
+### Acceptance order
+
+1. Split the Windows compile blockers into explicit modules and preserve all POSIX behavior behind `cfg(unix)`.
+2. Implement Windows equivalents rather than no-op stubs: Named Pipes for IPC, ACL-backed private directories/files, Job Objects for process trees, and positional file reads with stable semantics.
+3. Add native Windows tests for authentication, hostile paths/reparse points, process descendants, cancellation and cleanup.
+4. Re-run the exact workflow until `cargo check --locked --lib` is green; then run backend tests on Windows. A green check is still not full product parity.
+
+**Status:** WIN-B-018 — P0 — OPEN. The backend crate does not compile for native Windows; 77 errors are confirmed across the modules above. Current source/CI evidence is recorded in PROGRESS.md and AGENT_HANDOFF.md.
