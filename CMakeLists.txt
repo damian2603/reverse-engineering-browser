@@ -41,7 +41,8 @@ if(MSVC)
   # Temporary diagnostic: the automation maintaining this branch cannot
   # read Actions job logs, so surface cl.exe output as annotations.
   # It runs at configure time so its workflow commands reach the step
-  # output unprefixed. Removed once the windows-latest build is green.
+  # output unprefixed, and comes out once the windows-latest build is
+  # green.
   find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
   if(REB_DIAGNOSTIC_PYTHON)
     execute_process(

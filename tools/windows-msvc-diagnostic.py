@@ -94,7 +94,7 @@ def find_cl():
 def include_args(cl):
     # .../VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
     msvc_dir = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(cl))))
+        os.path.dirname(os.path.dirname(os.path.dirname(cl)))
     )
     args = ["/I" + os.path.join(msvc_dir, "include")]
     kits = os.path.join(
