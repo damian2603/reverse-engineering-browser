@@ -633,20 +633,33 @@ BatchResult StoreBatch(Outputs& out,
 // 250 ms after the last one.
 void Drain(reb::LocalIpcConnection& connection,
            const Options& options,
-           const DrainKind kind,
+           DrainKind kind,
            SocketEventReader& reader,
            Outputs& out,
            Outcome& outcome) {
   outcome.drain_attempted = true;
   outcome.drain_kind = kind;
-  const bool until_closed = kind == DrainKind::kSessionEnd;
-  const std::uint64_t bound =
+  bool until_closed = kind == DrainKind::kSessionEnd;
+  std::uint64_t bound =
       MonotonicTimeNs() + (until_closed                   ? DrainBoundNs(options)
                            : kind == DrainKind::kDeadline ? kDeadlineEndBoundNs
                                                           : kCaptureStopBoundNs);
+  const auto upgrade_to_session_end = [&]() {
+    if (kind == DrainKind::kCaptureStop &&
+        reb::services::StopSignal::Reason() == reb::services::StopReason::kSessionEnd) {
+      kind = DrainKind::kSessionEnd;
+      until_closed = true;
+      outcome.drain_kind = kind;
+      outcome.detail.clear();
+      bound = MonotonicTimeNs() + DrainBoundNs(options);
+      return true;
+    }
+    return false;
+  };
   std::array<reb::EventRecord, kSocketEventBatchCapacity> events{};
   std::string error;
   for (;;) {
+    static_cast<void>(upgrade_to_session_end());
     if (MonotonicTimeNs() >= bound) {
       outcome.drain_completed = false;
       outcome.drain_browser_open = true;
@@ -665,10 +678,19 @@ void Drain(reb::LocalIpcConnection& connection,
         connection, events,
         until_closed || waiting_for_first_end ? bound : std::min(bound, now + kCaptureStopQuietNs),
         count, error, false);
+    // Session shutdown may be requested while a capture-stop drain is in its
+    // quiet-period read. Escalate before treating that read's timeout as the
+    // end of capture.
+    const bool upgraded_to_session_end = upgrade_to_session_end();
     if (status == TimedReadStatus::kEndOfFile) {
       break;
     }
     if (status == TimedReadStatus::kExpired) {
+      if (upgraded_to_session_end) {
+        // This was only the capture-stop quiet-period timeout; the full session
+        // drain now waits for the browser to close.
+        continue;
+      }
       // The browser is still connected: whatever it sends next is not read.
       outcome.drain_completed = false;
       outcome.drain_browser_open = true;

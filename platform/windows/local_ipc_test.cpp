@@ -710,6 +710,19 @@ void TestNamedStopEventReasons() {
     Check(stop.reason() == reb::windows::StopReason::kCaptureStop,
           "external capture-stop event preserves the capture-stop reason");
     CloseHandle(sender);
+
+    const std::wstring end_name = StopSignal::SessionEndEventName(kCaptureSession);
+    HANDLE end_sender = OpenEventW(EVENT_MODIFY_STATE, FALSE, end_name.c_str());
+    Check(end_sender != nullptr, "same-user process can open session-end after capture-stop");
+    Check(SetEvent(end_sender) != FALSE,
+          "external session-end request can escalate an earlier capture-stop");
+    for (int attempt = 0;
+         attempt < 1'000 && stop.reason() != reb::windows::StopReason::kSessionEnd; ++attempt) {
+      Sleep(1);
+    }
+    Check(stop.reason() == reb::windows::StopReason::kSessionEnd,
+          "session-end supersedes capture-stop without reinstalling the monitor");
+    CloseHandle(end_sender);
   }
 
   {

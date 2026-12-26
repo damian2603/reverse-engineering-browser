@@ -41,9 +41,9 @@ BOOL WINAPI ConsoleControlHandler(const DWORD control) noexcept {
   AcquireSRWLockShared(&g_handler_lock);
   const HANDLE event = g_stop_event;
   if (event != nullptr) {
-    static_cast<void>(InterlockedCompareExchange(&g_stop_reason,
-                                                 static_cast<LONG>(StopReason::kSessionEnd),
-                                                 static_cast<LONG>(StopReason::kNone)));
+    // A real session end supersedes an earlier capture-only stop.
+    static_cast<void>(
+        InterlockedExchange(&g_stop_reason, static_cast<LONG>(StopReason::kSessionEnd)));
   }
   const BOOL handled = event != nullptr && SetEvent(event);
   ReleaseSRWLockShared(&g_handler_lock);
@@ -194,8 +194,15 @@ StopReason StopSignal::reason() const noexcept {
 }
 
 void StopSignal::SetReasonAndSignal(const StopReason reason) noexcept {
-  static_cast<void>(InterlockedCompareExchange(&g_stop_reason, static_cast<LONG>(reason),
-                                               static_cast<LONG>(StopReason::kNone)));
+  if (reason == StopReason::kSessionEnd) {
+    // Session end is stronger than capture stop, and may arrive later.
+    static_cast<void>(
+        InterlockedExchange(&g_stop_reason, static_cast<LONG>(StopReason::kSessionEnd)));
+  } else if (reason == StopReason::kCaptureStop) {
+    static_cast<void>(InterlockedCompareExchange(
+        &g_stop_reason, static_cast<LONG>(StopReason::kCaptureStop),
+        static_cast<LONG>(StopReason::kNone)));
+  }
   if (event_ != nullptr) {
     static_cast<void>(SetEvent(event_));
   }
@@ -203,13 +210,27 @@ void StopSignal::SetReasonAndSignal(const StopReason reason) noexcept {
 
 void StopSignal::MonitorNamedEvents() noexcept {
   const HANDLE events[] = {session_end_event_, capture_stop_event_, monitor_shutdown_event_};
-  const DWORD result = WaitForMultipleObjects(3, events, FALSE, INFINITE);
-  if (result == WAIT_OBJECT_0) {
-    SetReasonAndSignal(StopReason::kSessionEnd);
-  } else if (result == WAIT_OBJECT_0 + 1) {
-    SetReasonAndSignal(StopReason::kCaptureStop);
-  } else if (result == WAIT_FAILED) {
-    SetReasonAndSignal(StopReason::kSessionEnd);
+  for (;;) {
+    const DWORD result = WaitForMultipleObjects(3, events, FALSE, INFINITE);
+    if (result == WAIT_OBJECT_0) {
+      SetReasonAndSignal(StopReason::kSessionEnd);
+      return;
+    }
+    if (result == WAIT_OBJECT_0 + 1) {
+      SetReasonAndSignal(StopReason::kCaptureStop);
+      // The named events are manual-reset so a sender cannot be lost while
+      // the monitor is waking. Reset only the capture event; then keep
+      // listening for a stronger session-end request.
+      static_cast<void>(ResetEvent(capture_stop_event_));
+      continue;
+    }
+    if (result == WAIT_OBJECT_0 + 2) {
+      return;
+    }
+    if (result == WAIT_FAILED) {
+      SetReasonAndSignal(StopReason::kSessionEnd);
+      return;
+    }
   }
 }
 

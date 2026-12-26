@@ -63,7 +63,7 @@ const FIXES: &[Fix] = &[
                 fixed: "                bool has_unranked_parent = false;\n                for (const auto& parent : node.parent_nodes()) {\n                    if (ranks.get(parent) >= rank) {\n                        has_unranked_parent = true;\n                        break;\n                    }\n                }\n                if (has_unranked_parent) {\n                    continue;\n                }\n",
             },
             Edit {
-                upstream: "            continue_loop:\\n",
+                upstream: "            continue_loop:\n",
                 fixed: "",
             },
         ],
