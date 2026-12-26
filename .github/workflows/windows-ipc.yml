@@ -40,7 +40,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check clang-format==18.1.8
           clang-format --version
-          clang-format -i services/event-broker/main.cpp services/artifact-receiver/main.cpp services/stop_signal.hpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp include/reb/evidence_guard.hpp include/reb/evidence_guard_windows.hpp platform/windows/evidence_guard.cpp platform/windows/local_ipc_test.cpp src/evidence/artifact.cpp src/evidence/artifact_internal.hpp src/evidence/artifact_manifest.cpp src/evidence/artifact_sha256.hpp src/evidence/artifact_store.cpp src/evidence/artifact_stream.cpp
+s=>s.includes("clang-format -i ") ? s+" apps/native-console/main.cpp" : s
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustfmt --edition 2024 apps/origin-trace-backend/build.rs apps/origin-trace-backend/src/capture.rs apps/origin-trace-backend/src/vm_state/column.rs apps/origin-trace-backend/src/vm_replay/machines.rs apps/origin-trace-backend/src/index_db/temporary.rs apps/origin-trace-backend/src/windows_fs.rs apps/origin-trace-backend/src/lib.rs apps/origin-trace-backend/src/js_invocation_sites/store.rs apps/origin-trace-backend/src/recording_stream/index/store.rs apps/origin-trace-backend/src/vm_replay/session.rs apps/origin-trace-backend/src/live_browser.rs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -51,7 +51,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add apps/origin-trace-backend/build.rs apps/origin-trace-backend/src/windows_fs.rs apps/origin-trace-backend/src/lib.rs apps/origin-trace-backend/src/vm_state/column.rs apps/origin-trace-backend/src/vm_replay/machines.rs apps/origin-trace-backend/src/index_db/temporary.rs apps/origin-trace-backend/src/js_invocation_sites/store.rs apps/origin-trace-backend/src/recording_stream/index/store.rs apps/origin-trace-backend/src/vm_replay/session.rs services/event-broker/main.cpp services/artifact-receiver/main.cpp services/stop_signal.hpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp include/reb/evidence_guard.hpp include/reb/evidence_guard_windows.hpp platform/windows/evidence_guard.cpp platform/windows/local_ipc_test.cpp src/evidence/artifact.cpp src/evidence/artifact_internal.hpp src/evidence/artifact_manifest.cpp src/evidence/artifact_sha256.hpp src/evidence/artifact_store.cpp src/evidence/artifact_stream.cpp apps/origin-trace-backend/src/capture.rs apps/origin-trace-backend/src/live_browser.rs
+s=>s+" apps/native-console/main.cpp platform/windows/CMakeLists.txt"
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 1) {
             git commit -m "style: format Windows IPC, evidence, broker, receiver and artifact integration with clang-format 18.1.8"
