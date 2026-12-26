@@ -187,18 +187,24 @@ pub async fn run_cancel(
         }=>result,
     };
     match result {
-        Ok(Ok(((), bytes, stderr, status))) => Ok(Output {
+        Ok(Ok(((), bytes, stderr, status))) => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(windows)]
+            let signal = None;
+            Ok(Output {
             bytes,
             stderr,
             success: status.success(),
             exit_code: status.code(),
-            signal: std::os::unix::process::ExitStatusExt::signal(&status),
+            signal,
             duration_us: started
                 .elapsed()
                 .as_micros()
                 .max(1)
                 .min(u128::from(u64::MAX)) as u64,
-        }),
+            })
+        }
         Ok(Err(error)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;

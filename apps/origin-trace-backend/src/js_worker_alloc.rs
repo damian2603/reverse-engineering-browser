@@ -16,14 +16,23 @@ pub(crate) const REFUSED: &[u8; 8] = b"REBJSOOM";
 /// Drop inherited capabilities before reading any artifact. The worker needs
 /// only its three anonymous pipes, memory, and the already loaded executable.
 pub(crate) fn contain() -> std::io::Result<()> {
-    let descriptors = std::fs::read_dir("/dev/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|fd| *fd > 2)
-        .collect::<Vec<_>>();
-    for fd in descriptors {
-        // SAFETY: close owns no Rust object here. The directory iterator has
-        // already closed its descriptor; closing that stale number is harmless.
-        unsafe { libc::close(fd) };
+    #[cfg(unix)]
+    {
+        let descriptors = std::fs::read_dir("/dev/fd")?
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+            .collect::<Vec<_>>();
+        for fd in descriptors {
+            // SAFETY: close owns no Rust object here. The directory iterator has
+            // already closed its descriptor; closing that stale number is harmless.
+            unsafe { libc::close(fd) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        // std::process::Command on Windows supplies an explicit inherited-handle
+        // list for stdin/stdout/stderr. No ambient file or IPC handles are passed
+        // to the disposable JavaScript worker.
     }
     contain_network()
 }
@@ -120,7 +129,7 @@ fn contain_network() -> std::io::Result<()> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn contain_network() -> std::io::Result<()> {
     Err(std::io::Error::other(
-        "Worker sandbox unavailable on this platform",
+        "Worker network sandbox is not implemented on this platform",
     ))
 }
 
@@ -154,7 +163,7 @@ fn physical_memory() -> Option<u64> {
     (status == 0 && bytes > 0).then_some(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn physical_memory() -> Option<u64> {
     // SAFETY: sysconf reads process-independent configuration values.
     let (pages, page) = unsafe {
@@ -164,6 +173,40 @@ fn physical_memory() -> Option<u64> {
         )
     };
     (pages > 0 && page > 0).then(|| pages as u64 * page as u64)
+}
+
+#[cfg(windows)]
+fn physical_memory() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: the initialized structure is writable and its length is exact.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.total_phys > 0)
+        .then_some(status.total_phys)
 }
 
 pub(crate) fn start(limit: u64) {
@@ -177,6 +220,7 @@ pub(crate) fn record_work(work: u64) {
     WORK.store(work, Relaxed);
 }
 
+#[cfg(unix)]
 fn refuse() -> ! {
     let mut report = [0u8; 24];
     report[..8].copy_from_slice(REFUSED);
@@ -187,6 +231,42 @@ fn refuse() -> ! {
     unsafe {
         libc::write(libc::STDOUT_FILENO, report.as_ptr().cast(), report.len());
         libc::_exit(75);
+    }
+}
+
+#[cfg(windows)]
+fn refuse() -> ! {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: i32) -> *mut c_void;
+        fn WriteFile(
+            file: *mut c_void,
+            bytes: *const c_void,
+            count: u32,
+            written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+    }
+    let mut report = [0u8; 24];
+    report[..8].copy_from_slice(REFUSED);
+    report[8..16].copy_from_slice(&peak().to_le_bytes());
+    report[16..24].copy_from_slice(&WORK.load(Relaxed).to_le_bytes());
+    let mut written = 0u32;
+    // SAFETY: report is fixed storage; WriteFile is synchronous on the pipe.
+    unsafe {
+        let stdout = GetStdHandle(-11);
+        let _ = WriteFile(
+            stdout,
+            report.as_ptr().cast(),
+            report.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+        let _ = TerminateProcess(GetCurrentProcess(), 75);
+        std::hint::unreachable_unchecked()
     }
 }
 fn reserve(bytes: usize) {
