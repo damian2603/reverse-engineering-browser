@@ -154,4 +154,14 @@ if(REB_BUILD_TESTS)
     add_test(NAME ${test} COMMAND ${test}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endforeach()
+  if(MSVC AND REB_DIAGNOSTIC_PYTHON)
+    # Temporary, with the configure-time diagnostic above: annotate the
+    # output of failing tests, since job logs are not readable by the
+    # automation maintaining this branch.
+    add_test(NAME reb_test_diagnostic
+      COMMAND ${REB_DIAGNOSTIC_PYTHON}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-test-diagnostic.py
+              ${CMAKE_BINARY_DIR}/$<CONFIG>
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
 endif()
