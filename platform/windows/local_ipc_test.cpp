@@ -352,7 +352,6 @@ void TestSharedLocalIpcApi() {
   Check(DeleteFileW(token_path_wide.c_str()) != FALSE, "shared IPC token file cleanup failed");
 }
 
-
 void TestSharedLocalIpcPartialHelloResume() {
   constexpr std::uint64_t kSession = 0xD203040506070809ULL;
   const std::wstring pipe_name = TestPipeName();
@@ -388,8 +387,8 @@ void TestSharedLocalIpcPartialHelloResume() {
     HANDLE raw_pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                   OPEN_EXISTING, 0, nullptr);
     if (raw_pipe == INVALID_HANDLE_VALUE) {
-      client_error = "CreateFileW(raw partial hello client) failed with " +
-                     std::to_string(GetLastError());
+      client_error =
+          "CreateFileW(raw partial hello client) failed with " + std::to_string(GetLastError());
       (void)SetEvent(first_fragment_written);
       return;
     }
@@ -401,8 +400,8 @@ void TestSharedLocalIpcPartialHelloResume() {
     DWORD written = 0;
     if (!WriteFile(raw_pipe, &hello, first_fragment, &written, nullptr) ||
         written != first_fragment) {
-      client_error = "WriteFile(first hello fragment) failed with " +
-                     std::to_string(GetLastError());
+      client_error =
+          "WriteFile(first hello fragment) failed with " + std::to_string(GetLastError());
       (void)SetEvent(first_fragment_written);
       CloseHandle(raw_pipe);
       return;
@@ -419,8 +418,7 @@ void TestSharedLocalIpcPartialHelloResume() {
     written = 0;
     if (!WriteFile(raw_pipe, bytes.data() + first_fragment, remaining, &written, nullptr) ||
         written != remaining) {
-      client_error = "WriteFile(remaining hello) failed with " +
-                     std::to_string(GetLastError());
+      client_error = "WriteFile(remaining hello) failed with " + std::to_string(GetLastError());
       CloseHandle(raw_pipe);
       return;
     }
@@ -434,8 +432,7 @@ void TestSharedLocalIpcPartialHelloResume() {
   });
 
   LocalIpcConnection server;
-  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete,
-        error.c_str());
+  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete, error.c_str());
   Check(WaitForSingleObject(first_fragment_written, 5'000) == WAIT_OBJECT_0,
         client_error.empty() ? "partial hello client did not write its first fragment"
                              : client_error.c_str());
@@ -451,13 +448,11 @@ void TestSharedLocalIpcPartialHelloResume() {
                       : error.c_str());
   Check(client_pid == GetCurrentProcessId(),
         "partial hello test authenticated the expected client PID");
-  Check(SetEvent(authentication_done) != FALSE,
-        "SetEvent(authentication complete) failed");
+  Check(SetEvent(authentication_done) != FALSE, "SetEvent(authentication complete) failed");
 
   client.join();
   Check(client_ok, client_error.empty() ? "partial hello client finished" : client_error.c_str());
-  Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
-        "partial hello token file cleanup failed");
+  Check(DeleteFileW(token_path_wide.c_str()) != FALSE, "partial hello token file cleanup failed");
   CloseHandle(authentication_done);
   CloseHandle(send_remaining);
   CloseHandle(first_fragment_written);

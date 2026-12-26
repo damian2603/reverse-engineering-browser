@@ -7,8 +7,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
-#include "reb/local_ipc.hpp"
 #include "../../platform/windows/local_ipc.hpp"
+#include "reb/local_ipc.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -26,16 +26,16 @@ bool Utf8ToWide(const std::string_view input, std::wstring& output, std::string&
     return false;
   }
   const int input_size = static_cast<int>(input.size());
-  const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                           input.data(), input_size, nullptr, 0);
+  const int required =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size, nullptr, 0);
   if (required <= 0) {
     error = "Local IPC endpoint or path is not valid UTF-8 (Win32 error " +
             std::to_string(GetLastError()) + ")";
     return false;
   }
   output.resize(static_cast<std::size_t>(required));
-  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size,
-                          output.data(), required) != required) {
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size, output.data(),
+                          required) != required) {
     error = "Unable to convert local IPC endpoint or path to UTF-16 (Win32 error " +
             std::to_string(GetLastError()) + ")";
     output.clear();
@@ -101,9 +101,12 @@ bool DecodeLocalIpcToken(const std::string_view encoded, LocalIpcToken& token) n
   }
   for (std::size_t index = 0; index < token.size(); ++index) {
     const auto hex_value = [](const char value) noexcept -> int {
-      if (value >= '0' && value <= '9') return value - '0';
-      if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-      if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+      if (value >= '0' && value <= '9')
+        return value - '0';
+      if (value >= 'a' && value <= 'f')
+        return value - 'a' + 10;
+      if (value >= 'A' && value <= 'F')
+        return value - 'A' + 10;
       return -1;
     };
     const int high = hex_value(encoded[index * 2]);
@@ -129,20 +132,16 @@ std::string EncodeLocalIpcToken(const LocalIpcToken& token) {
 
 bool LoadLocalIpcToken(const std::string& path, LocalIpcToken& token, std::string& error) {
   std::wstring wide_path;
-  return Utf8ToWide(path, wide_path, error) &&
-         windows::LoadLocalIpcToken(wide_path, token, error);
+  return Utf8ToWide(path, wide_path, error) && windows::LoadLocalIpcToken(wide_path, token, error);
 }
 
-bool LoadOrCreateLocalIpcToken(const std::string& path,
-                               LocalIpcToken& token,
-                               std::string& error) {
+bool LoadOrCreateLocalIpcToken(const std::string& path, LocalIpcToken& token, std::string& error) {
   std::wstring wide_path;
   return Utf8ToWide(path, wide_path, error) &&
          windows::LoadOrCreateLocalIpcToken(wide_path, token, error);
 }
 
-bool ConstantTimeTokenEquals(const LocalIpcToken& left,
-                             const LocalIpcToken& right) noexcept {
+bool ConstantTimeTokenEquals(const LocalIpcToken& left, const LocalIpcToken& right) noexcept {
   unsigned difference = 0;
   for (std::size_t index = 0; index < left.size(); ++index) {
     difference |= std::to_integer<unsigned>(left[index] ^ right[index]);
@@ -157,14 +156,13 @@ LocalIpcConnection::~LocalIpcConnection() = default;
 LocalIpcConnection::LocalIpcConnection(LocalIpcConnection&& other) noexcept = default;
 LocalIpcConnection& LocalIpcConnection::operator=(LocalIpcConnection&& other) noexcept = default;
 
-bool LocalIpcConnection::ConnectAuthenticated(
-    const std::string_view endpoint,
-    const std::string_view token_path,
-    const std::uint64_t session_id,
-    const std::uint32_t timeout_ms,
-    LocalIpcConnection& output,
-    std::string& error,
-    const LocalIpcCancelEvent cancel_event) {
+bool LocalIpcConnection::ConnectAuthenticated(const std::string_view endpoint,
+                                              const std::string_view token_path,
+                                              const std::uint64_t session_id,
+                                              const std::uint32_t timeout_ms,
+                                              LocalIpcConnection& output,
+                                              std::string& error,
+                                              const LocalIpcCancelEvent cancel_event) {
   if (output.valid() || session_id == 0) {
     error = "Invalid local IPC connection configuration";
     return false;
@@ -188,8 +186,8 @@ bool LocalIpcConnection::ConnectAuthenticated(
 
   windows::NamedPipe pipe;
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  if (!windows::ConnectAuthenticatedLocalIpc(
-          wide_endpoint, token, session_id, timeout, pipe, error, cancel_handle)) {
+  if (!windows::ConnectAuthenticatedLocalIpc(wide_endpoint, token, session_id, timeout, pipe, error,
+                                             cancel_handle)) {
     return false;
   }
   output.impl_ = std::make_unique<Impl>(std::move(pipe), false);
@@ -197,13 +195,12 @@ bool LocalIpcConnection::ConnectAuthenticated(
   return true;
 }
 
-LocalIpcIoResult LocalIpcConnection::Authenticate(
-    const LocalIpcToken& expected_token,
-    const std::uint64_t expected_session_id,
-    std::uint32_t& client_process_id,
-    const std::uint32_t timeout_ms,
-    std::string& error,
-    const LocalIpcCancelEvent cancel_event) {
+LocalIpcIoResult LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
+                                                  const std::uint64_t expected_session_id,
+                                                  std::uint32_t& client_process_id,
+                                                  const std::uint32_t timeout_ms,
+                                                  std::string& error,
+                                                  const LocalIpcCancelEvent cancel_event) {
   if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
     error = "Authentication requires a connected server pipe and nonzero session ID";
     return LocalIpcIoResult::kError;
@@ -213,9 +210,8 @@ LocalIpcIoResult LocalIpcConnection::Authenticate(
     return LocalIpcIoResult::kError;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  if (!impl_->pipe.AuthenticateClient(
-          expected_token, expected_session_id, client_process_id, timeout, error,
-          cancel_handle)) {
+  if (!impl_->pipe.AuthenticateClient(expected_token, expected_session_id, client_process_id,
+                                      timeout, error, cancel_handle)) {
     return ClassifyIoError(error);
   }
   impl_->authenticated = true;
@@ -224,10 +220,10 @@ LocalIpcIoResult LocalIpcConnection::Authenticate(
 }
 
 LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
-                                               std::size_t& bytes_read,
-                                               const std::uint32_t timeout_ms,
-                                               std::string& error,
-                                               const LocalIpcCancelEvent cancel_event) const {
+                                              std::size_t& bytes_read,
+                                              const std::uint32_t timeout_ms,
+                                              std::string& error,
+                                              const LocalIpcCancelEvent cancel_event) const {
   bytes_read = 0;
   if (!valid() || (impl_->server && !impl_->authenticated)) {
     error = "ReadSome requires a valid authenticated local IPC connection";
@@ -276,7 +272,9 @@ bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
   return impl_->pipe.WriteExact(input, timeout, error, cancel_handle);
 }
 
-void LocalIpcConnection::Close() noexcept { impl_.reset(); }
+void LocalIpcConnection::Close() noexcept {
+  impl_.reset();
+}
 bool LocalIpcConnection::valid() const noexcept {
   return impl_ != nullptr && impl_->pipe.valid();
 }
@@ -329,7 +327,9 @@ LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
   return LocalIpcIoResult::kComplete;
 }
 
-void LocalIpcListener::Close() noexcept { impl_.reset(); }
+void LocalIpcListener::Close() noexcept {
+  impl_.reset();
+}
 bool LocalIpcListener::valid() const noexcept {
   return impl_ != nullptr && impl_->listener.valid();
 }

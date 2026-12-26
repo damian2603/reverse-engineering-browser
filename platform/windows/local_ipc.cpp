@@ -399,9 +399,9 @@ bool CompleteOverlapped(const HANDLE pipe,
 
   if (cancelled || timed_out || wait == WAIT_FAILED || !completed) {
     const DWORD code =
-        wait == WAIT_FAILED ? GetLastError()
-                            : (cancelled ? ERROR_CANCELLED
-                                         : (timed_out ? ERROR_TIMEOUT : ERROR_GEN_FAILURE));
+        wait == WAIT_FAILED
+            ? GetLastError()
+            : (cancelled ? ERROR_CANCELLED : (timed_out ? ERROR_TIMEOUT : ERROR_GEN_FAILURE));
     (void)CancelIoEx(pipe, &operation);
     (void)WaitForSingleObject(operation.hEvent, INFINITE);
     // Cancellation races with a completed read/write. If the operation won
