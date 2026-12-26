@@ -3,6 +3,10 @@
 
 #include "reb/local_ipc.hpp"
 
+namespace reb::services {
+enum class StopReason { kNone, kCaptureStop, kSessionEnd };
+}  // namespace reb::services
+
 #if defined(_WIN32)
 #include "../platform/windows/stop_signal.hpp"
 
@@ -12,8 +16,6 @@
 #include <string>
 
 namespace reb::services {
-
-enum class StopReason { kNone, kCaptureStop, kSessionEnd };
 
 class StopSignal final {
  public:
