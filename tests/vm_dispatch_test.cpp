@@ -215,11 +215,11 @@ int main() {
     if (!Check(reb::DecodeWasmDispatchOverflowPayload(encoded, dispatch_at),
                "dispatch overflow decode for offset bounds"))
       return 1;
-    for (const auto [offset, valid] : {std::pair{7U, false},
-                                       {16'777'215U, true},
-                                       {16'777'216U, true},
-                                       {reb::kWasmModuleByteOffsetLimit - 1, true},
-                                       {reb::kWasmModuleByteOffsetLimit, false}}) {
+    for (const auto& [offset, valid] : {std::pair{7U, false},
+                                        {16'777'215U, true},
+                                        {16'777'216U, true},
+                                        {reb::kWasmModuleByteOffsetLimit - 1, true},
+                                        {reb::kWasmModuleByteOffsetLimit, false}}) {
       indirect_decoded.module_byte_offset = offset;
       event.header.type = reb::EventType::kWasmIndirectOverflow;
       if (!Check(reb::SetInlinePayload(event,

@@ -1,4 +1,7 @@
-#include <unistd.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -127,6 +130,11 @@ bool WriteArtifact(const int descriptor,
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if defined(_WIN32)
+  // The standard-output mode is a binary frame stream; the CRT would
+  // otherwise translate newlines in it and corrupt the records.
+  static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     std::cerr << "Usage: " << argv[0]
@@ -180,7 +188,7 @@ export function runGuest(host, program = guestProgram) {
   const auto javascript_vm_bytes =
       std::as_bytes(std::span(kJavaScriptVm.data(), kJavaScriptVm.size()));
   std::string error;
-  const int descriptor = options.socket_path.empty() ? STDOUT_FILENO
+  const int descriptor = options.socket_path.empty() ? 1
                                                      : reb::ConnectAuthenticatedLocalIpc(
                                                            options.socket_path, options.token_path,
                                                            options.session_id, error);
@@ -212,7 +220,7 @@ export function runGuest(host, program = guestProgram) {
                       reb::ArtifactCaptureOrigin::kRuntimeTypedArray,
                       "fixture://owned-xor/interpreter.js", "application/octet-stream",
                       initialized);
-    if (expect_ack && close(descriptor) != 0)
+    if (expect_ack && !reb::CloseLocalIpc(descriptor))
       return 1;
     return complete ? 0 : 1;
   }
@@ -230,7 +238,7 @@ export function runGuest(host, program = guestProgram) {
           descriptor, expect_ack, frame_session_id, options.artifact_id_base + 2, 0, 0, 2200,
           reb::ArtifactKind::kJavaScript, reb::ArtifactCaptureOrigin::kDynamicJavaScript,
           "https://checkout.acme.test/assets/vm-sample.js", "text/javascript", javascript_vm_bytes);
-  if (expect_ack && close(descriptor) != 0) {
+  if (expect_ack && !reb::CloseLocalIpc(descriptor)) {
     std::cerr << "Failed to close artifact socket\n";
     return 1;
   }

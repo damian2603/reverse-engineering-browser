@@ -1,6 +1,16 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstdlib>
@@ -8,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -18,13 +29,25 @@
 namespace {
 
 // Commits fsync the manifest; failing those calls drives the rollback paths.
-// The test needs ordering, not durability, so every other call succeeds.
+// The test needs ordering, not durability, so every other call succeeds. The
+// interposition is POSIX-only: Windows has no fsync/fstatvfs symbol to
+// replace, so the fault-injection checks below are skipped there and say so.
+#if !defined(_WIN32)
 ino_t g_failing_inode = 0;
 int g_failures_left = 0;
 // What fstatvfs reports for the store's volume, so the disk reserve paths run
 // against known free space: bytes available, or a failed read.
 std::uint64_t g_free_bytes = 1ULL << 40;
 bool g_free_space_fails = false;
+#endif
+
+std::uint64_t ProcessId() {
+#if defined(_WIN32)
+  return GetCurrentProcessId();
+#else
+  return static_cast<std::uint64_t>(getpid());
+#endif
+}
 
 int failures = 0;
 
@@ -62,6 +85,9 @@ std::string Frame(const std::uint64_t artifact_id,
 reb::ArtifactReceiverLimits Limits() {
   reb::ArtifactReceiverLimits limits;
   limits.expected_session_id = 7;
+  // The reserve paths set their own reserve; the rest of the test must not
+  // depend on the volume it happens to run on.
+  limits.disk_reserve_bytes = 1;
   return limits;
 }
 
@@ -90,7 +116,7 @@ reb::ArtifactReceiveStatus Receive(reb::ArtifactReceiver& receiver, const std::s
   return receiver.ReceiveOne(stream);
 }
 
-std::uintmax_t BlobBytes(const std::filesystem::path& store) {
+[[maybe_unused]] std::uintmax_t BlobBytes(const std::filesystem::path& store) {
   std::uintmax_t total = 0;
   for (const auto& entry : std::filesystem::directory_iterator(store / "blobs")) {
     total += entry.file_size();
@@ -112,8 +138,8 @@ bool ContainsText(const std::string& text, const std::string_view needle) {
 }
 
 void CheckFraming() {
-  const std::filesystem::path store =
-      std::filesystem::temp_directory_path() / ("reb-artifact-framing-" + std::to_string(getpid()));
+  const std::filesystem::path store = std::filesystem::temp_directory_path() /
+                                      ("reb-artifact-framing-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(store);
   {
     reb::ArtifactReceiver receiver(store, Limits());
@@ -146,8 +172,12 @@ void CheckFraming() {
 }
 
 void CheckManifestRollback() {
+#if defined(_WIN32)
+  std::cerr << "manifest rollback fault injection skipped on Windows (no fsync interposition)\n";
+  return;
+#else
   const std::filesystem::path store = std::filesystem::temp_directory_path() /
-                                      ("reb-artifact-rollback-" + std::to_string(getpid()));
+                                      ("reb-artifact-rollback-" + std::to_string(ProcessId()));
   const std::filesystem::path manifest = store / "manifest.jsonl";
   std::filesystem::remove_all(store);
   using Status = reb::ArtifactReceiveStatus;
@@ -197,13 +227,14 @@ void CheckManifestRollback() {
            "capture resumes after a restart");
   }
   std::filesystem::remove_all(store);
+#endif
 }
 
 // A canvas readback names the record that made it and no execution context. A
 // receiver that starts again over a store with one reads every record it wrote.
 void CheckCanvasReopens() {
-  const std::filesystem::path store =
-      std::filesystem::temp_directory_path() / ("reb-artifact-canvas-" + std::to_string(getpid()));
+  const std::filesystem::path store = std::filesystem::temp_directory_path() /
+                                      ("reb-artifact-canvas-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(store);
   using Status = reb::ArtifactReceiveStatus;
   auto limits = Limits();
@@ -278,8 +309,8 @@ std::string Field(const std::string& line, const std::string& name) {
 }
 
 void CheckStreams() {
-  const std::filesystem::path store =
-      std::filesystem::temp_directory_path() / ("reb-artifact-streams-" + std::to_string(getpid()));
+  const std::filesystem::path store = std::filesystem::temp_directory_path() /
+                                      ("reb-artifact-streams-" + std::to_string(ProcessId()));
   const std::filesystem::path manifest = store / "manifest.jsonl";
   std::filesystem::remove_all(store);
   using Op = reb::ArtifactStreamOp;
@@ -412,6 +443,7 @@ void CheckStreams() {
     reinterpret_cast<reb::ArtifactHeader*>(sized.data())->content_size = 1;
     Expect(Receive(receiver, sized) == Status::kInvalid, "an open header declares no size");
   }
+#if !defined(_WIN32)
   {
     // A store that failed answers a checkpoint under the snapshot's ID, as the
     // writer expects, so the refusal is not mistaken for a lost connection.
@@ -434,6 +466,7 @@ void CheckStreams() {
                failed.LastArtifactId() == 60,
            "a failed store refuses a checkpoint under the snapshot's ID");
   }
+#endif
   {
     auto limits = Limits();
     limits.allow_sensitive = true;
@@ -449,6 +482,7 @@ void CheckStreams() {
                checkpoints.LastArtifactId() == 71 && checkpoints.OpenStreams() == 0,
            "a checkpoint with the wrong digest is refused and drops the stream");
 
+#if !defined(_WIN32)
     // The store has no byte limit. Each admission reads its volume's free
     // space and refuses what would leave less than the reserve.
     constexpr std::uint64_t kFree = 1ULL << 20;
@@ -491,6 +525,15 @@ void CheckStreams() {
     Expect(tight.Stats().disk_reserve == 4 && tight.Stats().io_errors == 1,
            "each reserve refusal is counted as such");
     g_free_bytes = 1ULL << 40;
+#else
+    // Without fstatvfs interposition the reserve is still exercised against
+    // the real volume: a reserve no volume can leave free refuses the frame.
+    auto reserved = Limits();
+    reserved.disk_reserve_bytes = std::numeric_limits<std::uint64_t>::max() / 2;
+    reb::ArtifactReceiver tight(store / "disk-reserve", reserved);
+    Expect(Receive(tight, Frame(74, "x")) == Status::kDiskReserve,
+           "a frame past the reserve is refused");
+#endif
   }
   {
     // No open-stream cap: more bodies at once than the 128 streams older
@@ -542,6 +585,7 @@ void CheckStreams() {
 
 }  // namespace
 
+#if !defined(_WIN32)
 // glibc declares fstatvfs noexcept; Apple's SDK does not.
 #if defined(__GLIBC__)
 #define REB_TEST_LIBC_NOEXCEPT noexcept
@@ -572,12 +616,13 @@ extern "C" int fsync(const int descriptor) {
   }
   return 0;
 }
+#endif
 
 // The end of the response that a script or a module is, from the end frame to the
 // manifest and back.
 void CheckCompletions() {
   const auto store = std::filesystem::temp_directory_path() /
-                     ("reb-artifact-completions-" + std::to_string(getpid()));
+                     ("reb-artifact-completions-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(store);
   using Completion = reb::ArtifactCompletion;
   using Kind = reb::ArtifactKind;

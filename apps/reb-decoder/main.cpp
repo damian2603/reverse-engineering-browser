@@ -1,6 +1,19 @@
 #include "reb/decoder.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <sys/resource.h>
+#endif
 
 #include <array>
 #include <cerrno>
@@ -17,6 +30,7 @@
 
 namespace {
 
+#if !defined(_WIN32)
 bool SetProcessLimit(const int resource, const rlimit& limit, const std::string_view label) {
   if (setrlimit(resource, &limit) == 0) {
     return true;
@@ -35,6 +49,16 @@ bool ApplyProcessLimits() {
   return SetProcessLimit(RLIMIT_CORE, no_core, "core") &&
          SetProcessLimit(RLIMIT_NOFILE, open_files, "open-file");
 }
+#else
+// The Windows reading of the same limits: no crash dialog or error report
+// may carry captured bytes away, and the CRT descriptor table stays small.
+// There is no core-file switch to turn off; a dump is the caller's and the
+// system's configuration, not this process's to promise.
+bool ApplyProcessLimits() {
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+  return _setmaxstdio(32) == 32;
+}
+#endif
 
 std::vector<std::uint8_t> ReadStandardInput() {
   std::vector<std::uint8_t> input;
@@ -207,6 +231,10 @@ void PrintUsage() {
 }  // namespace
 
 int main(const int argc, const char* const argv[]) {
+#if defined(_WIN32)
+  static_cast<void>(_setmode(_fileno(stdin), _O_BINARY));
+  static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
+#endif
   if (!ApplyProcessLimits()) {
     std::cerr << "Decoder process limits could not be applied\n";
     return 5;

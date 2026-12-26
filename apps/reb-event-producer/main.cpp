@@ -1,4 +1,7 @@
-#include <unistd.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -112,6 +115,11 @@ reb::VmFindingPayload Finding(const reb::VmFindingKind kind,
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if defined(_WIN32)
+  // The standard-output mode is a binary frame stream; the CRT would
+  // otherwise translate newlines in it and corrupt the records.
+  static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     std::cerr << "Usage: " << argv[0] << " [--socket PATH --token-file PATH --session-id ID]\n";
@@ -218,11 +226,11 @@ int main(const int argc, char* argv[]) {
     for (const reb::EventRecord& event : events) {
       if (!reb::WriteExact(descriptor, std::as_bytes(std::span(&event, 1)), error)) {
         std::cerr << error << '\n';
-        close(descriptor);
+        reb::CloseLocalIpc(descriptor);
         return 1;
       }
     }
-    if (close(descriptor) != 0) {
+    if (!reb::CloseLocalIpc(descriptor)) {
       std::cerr << "Unable to close broker connection\n";
       return 1;
     }
