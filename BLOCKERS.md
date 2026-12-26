@@ -99,3 +99,14 @@ The current Windows workflow run [#51975452771](https://github.com/damian2603/re
 4. Re-run the exact workflow until `cargo check --locked --lib` is green; then run backend tests on Windows. A green check is still not full product parity.
 
 **Status:** WIN-B-018 — P0 — OPEN. The backend crate does not compile for native Windows; 77 errors are confirmed across the modules above. Current source/CI evidence is recorded in PROGRESS.md and AGENT_HANDOFF.md.
+
+
+## Partial mitigation — 2026-12-26
+
+The following source fixes have landed after the original 77-error Windows check:
+- `recording_stream/source.rs`: platform-specific positional reads, using Windows `seek_read` with exact-read semantics.
+- `windows_fs.rs`: new handle-based regular-file opener that rejects reparse points and non-disk objects.
+- `recording_stream/replay_values.rs`, `recording_stream/replays.rs`, `vm_replay.rs`: Windows code paths now use that opener; POSIX paths retain their existing no-follow/nonblocking flags.
+- Positional read regression tests cover cursor preservation and short-file EOF.
+
+**Verification state:** pending. The current workflow for code HEAD `09fb2d9` is [#51978528355](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51978528355). The prior 77-error count belongs to the pre-patch HEAD and must not be repeated as the current count. Fetch the new job log after completion and update the remaining inventory from actual diagnostics.
