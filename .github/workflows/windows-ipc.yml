@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: windows-ipc-${{ github.workflow }}-${{ github.ref }}
@@ -49,6 +49,23 @@ jobs:
             platform/windows/local_ipc_test.cpp
             platform/windows/stop_signal.hpp
             platform/windows/stop_signal.cpp
+
+      - name: Commit repository-formatted C++ sources
+        if: github.event_name == 'push' && github.ref == 'refs/heads/windows-port'
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add include/reb/local_ipc.hpp src/transport/local_ipc.cpp platform/windows/local_ipc.hpp platform/windows/local_ipc.cpp platform/windows/local_ipc_test.cpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
+            git commit -m "style: format Windows IPC implementation with clang-format 18.1.8"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin HEAD:windows-port
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Configure with Visual Studio
         run: cmake -S platform/windows -B build/windows-ipc -A x64
