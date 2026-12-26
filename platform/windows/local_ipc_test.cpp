@@ -6,6 +6,7 @@
 #endif
 #include "local_ipc.hpp"
 #include "../../services/stop_record.hpp"
+#include "reb/artifact.hpp"
 #include "reb/evidence_guard.hpp"
 #include "stop_signal.hpp"
 
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -465,6 +467,82 @@ void TestEvidenceGuardAndFiles() {
         "RemoveDirectoryW(evidence root) succeeded after handles closed");
 }
 
+void TestArtifactReceiverStorage() {
+  const std::wstring root = TestEvidenceDirectoryPath();
+  const std::filesystem::path store(root);
+  const std::string payload = "window.__reb_windows_artifact_test__ = true;";
+  const std::string url = "https://fixture.test/windows-artifact";
+  const std::string mime = "text/javascript";
+
+  reb::ArtifactHeader header{};
+  header.session_id = 7;
+  header.artifact_id = 0xA2026126ULL;
+  header.kind = reb::ArtifactKind::kJavaScript;
+  header.content_size = payload.size();
+  header.url_size = static_cast<std::uint32_t>(url.size());
+  header.mime_type_size = static_cast<std::uint32_t>(mime.size());
+  const std::string frame =
+      std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + url + mime + payload;
+
+  std::uint64_t manifest_bytes = 0;
+  {
+    reb::ArtifactReceiverLimits limits{};
+    limits.expected_session_id = 7;
+    limits.disk_reserve_bytes = 0;
+    reb::ArtifactReceiver receiver(store, limits);
+
+    std::istringstream input(frame);
+    const reb::ArtifactReceiveStatus status = receiver.ReceiveOne(input);
+    Check(status == reb::ArtifactReceiveStatus::kAccepted,
+          receiver.LastError().empty() ? "ArtifactReceiver accepted a complete Windows artifact"
+                                       : receiver.LastError().c_str());
+    Check(receiver.StreamPosition() == reb::ArtifactStreamPosition::kFrameBoundary,
+          "complete Windows artifact ends at a frame boundary");
+    Check(receiver.StoredBytes() == payload.size(),
+          "Windows artifact store accounts for the complete blob");
+    manifest_bytes = receiver.ManifestBytes();
+    Check(manifest_bytes > 0, "Windows artifact receiver wrote a non-empty manifest");
+    Check(receiver.SyncStore(true), "Windows artifact store completes a full durable sync");
+
+    std::size_t blob_count = 0;
+    std::uintmax_t blob_bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(store / "blobs")) {
+      ++blob_count;
+      blob_bytes += entry.file_size();
+    }
+    Check(blob_count == 1, "Windows artifact store published exactly one blob");
+    Check(blob_bytes == payload.size(), "published Windows blob has the exact payload size");
+    Check(std::filesystem::file_size(store / "manifest.jsonl") == manifest_bytes,
+          "manifest file size matches the receiver's durable byte count");
+  }
+
+  {
+    // Reopen the store through the production constructor: this validates
+    // the Windows ACL/lock path, manifest parser and blob inventory together.
+    reb::ArtifactReceiverLimits limits{};
+    limits.expected_session_id = 7;
+    limits.disk_reserve_bytes = 0;
+    reb::ArtifactReceiver recovered(store, limits);
+    Check(recovered.StoredBytes() == payload.size(),
+          "reopened Windows artifact store recovers the existing blob inventory");
+    Check(recovered.ManifestBytes() == manifest_bytes,
+          "reopened Windows artifact store recovers the manifest length");
+
+    std::istringstream duplicate(frame);
+    Check(recovered.ReceiveOne(duplicate) == reb::ArtifactReceiveStatus::kConflict,
+          "reopened Windows artifact store rejects a duplicate artifact identifier");
+    Check(recovered.StreamPosition() == reb::ArtifactStreamPosition::kFrameBoundary,
+          "duplicate artifact frame is fully consumed");
+    Check(recovered.ManifestBytes() == manifest_bytes,
+          "duplicate artifact does not append another manifest entry");
+  }
+
+  std::error_code cleanup_error;
+  static_cast<void>(std::filesystem::remove_all(store, cleanup_error));
+  Check(!cleanup_error && !std::filesystem::exists(store),
+        "private Windows artifact fixture is removed after all handles close");
+}
+
 void TestPortableStopRecordFile() {
   const std::wstring root = TestEvidenceDirectoryPath();
   const std::string running = R"({"status":"running","stats":{"accepted":1}})";
@@ -884,6 +962,7 @@ void TestAcceptTimeout() {
 int main() {
   TestSecureTokenFile();
   TestEvidenceGuardAndFiles();
+  TestArtifactReceiverStorage();
   TestPortableStopRecordFile();
   TestSharedLocalIpcApi();
   TestSharedLocalIpcPartialHelloResume();

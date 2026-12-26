@@ -70,6 +70,7 @@ target_compile_features(reb_windows_artifact_core PRIVATE cxx_std_20)
 target_compile_definitions(reb_windows_artifact_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(reb_windows_artifact_core PRIVATE /W4 /WX /permissive- /sdl)
 target_link_libraries(reb_windows_artifact_core PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)
+target_link_libraries(reb_windows_local_ipc_test PRIVATE reb_windows_artifact_core)
 
 # Compile the production artifact receiver against native Named Pipes and
 # the guarded Windows evidence backend. Runtime service tests are separate.
