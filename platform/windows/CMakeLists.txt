@@ -36,3 +36,18 @@ target_compile_options(reb_windows_local_ipc_test PRIVATE /W4 /WX /permissive- /
 target_link_libraries(reb_windows_local_ipc_test PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)
 
 add_test(NAME reb_windows_local_ipc COMMAND reb_windows_local_ipc_test)
+
+# Compile the production event broker against the native Windows transport and
+# evidence backends. This is a compile gate only; service-level runtime tests
+# remain separate acceptance criteria.
+add_executable(reb_windows_event_broker
+  ../../services/event-broker/main.cpp
+  ../../src/capture/event.cpp
+  ../../src/evidence/event_broker.cpp
+  ../../src/evidence/origin_trace.cpp
+  ../../src/evidence/request_signal_profile.cpp
+)
+target_compile_features(reb_windows_event_broker PRIVATE cxx_std_20)
+target_compile_definitions(reb_windows_event_broker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(reb_windows_event_broker PRIVATE /W4 /WX /permissive- /sdl)
+target_link_libraries(reb_windows_event_broker PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)
