@@ -12,7 +12,6 @@ use serde_json::Value;
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::Instant,
 };
@@ -145,7 +144,10 @@ pub enum Found {
     Values(Values),
 }
 
+#[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -154,6 +156,11 @@ fn open_file(path: &Path) -> std::io::Result<File> {
         return Err(std::io::Error::other("it is no regular file"));
     }
     Ok(file)
+}
+
+#[cfg(windows)]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_fs::open_regular_file(path)
 }
 
 fn damaged(what: impl std::fmt::Display) -> StreamError {
