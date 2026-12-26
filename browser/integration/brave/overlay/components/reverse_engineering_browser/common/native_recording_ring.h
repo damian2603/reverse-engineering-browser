@@ -31,8 +31,10 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
+#if !defined(_WIN32)
 #include <time.h>
 #include <unistd.h>
+#endif
 
 // Chromium treats raw pointer arithmetic as an error in brave/. The ring is a
 // mapped file, so its few offsets are bounded by `capacity` and checked once in
@@ -61,6 +63,25 @@
 #define REB_RING_RAW_PTR_EXCLUSION RAW_PTR_EXCLUSION
 #else
 #define REB_RING_RAW_PTR_EXCLUSION
+#endif
+
+#if defined(_WIN32)
+#include <chrono>
+
+extern "C" {
+// The compare-and-wait operations, declared rather than included: this
+// header compiles in the browser overlay, where <windows.h> is not
+// welcome, and in the recorder, where it is; the declarations match the
+// ones in synchapi.h (dllimport included, so MSVC sees no inconsistent
+// linkage), so either order compiles. They are in synchronization.lib,
+// which a target compiling this header must link on Windows (the
+// overlay's renderer_sink does).
+__declspec(dllimport) int __stdcall WaitOnAddress(volatile void* address,
+                                                  void* compare_address,
+                                                  std::size_t address_size,
+                                                  unsigned long milliseconds);
+__declspec(dllimport) void __stdcall WakeByAddressAll(void* address);
+}
 #endif
 
 #if defined(__APPLE__)
@@ -180,10 +201,21 @@ static_assert(offsetof(RingHeader, reserved_e) == 204);
 // -- Time ---------------------------------------------------------------------
 
 // The session's event clock: base::TimeTicks in nanoseconds, which is
-// CLOCK_UPTIME_RAW on macOS and CLOCK_MONOTONIC on Linux. The heartbeat and
-// every wait deadline use it, so a producer and the recorder agree on its age.
+// CLOCK_UPTIME_RAW on macOS, CLOCK_MONOTONIC on Linux and the performance
+// counter on Windows. The heartbeat and every wait deadline use it, so a
+// producer and the recorder agree on its age.
 [[nodiscard]] inline std::uint64_t RingClockNs() noexcept {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  // steady_clock is the performance counter on Windows, in both the MSVC
+  // and libc++ standard libraries, so the producer in the browser and the
+  // recorder read the same clock and agree on a heartbeat's age. Declaring
+  // QueryPerformanceCounter here instead would clash with the
+  // LARGE_INTEGER signature in <windows.h> in whichever order the two
+  // headers meet.
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
+#elif defined(__APPLE__)
   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
   timespec now{};
@@ -206,7 +238,22 @@ inline void WaitOnRingWord(std::atomic<std::uint32_t>* word,
   if (word->load(std::memory_order_acquire) != expected) {
     return;
   }
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  // WaitOnAddress takes whole milliseconds; a shorter slice still sleeps
+  // one, and the caller rechecks everything it waits for either way. The
+  // word lives in a file mapping shared with the recorder, and the wait is
+  // on the address in this process's view of it, as a futex is.
+  std::uint64_t milliseconds = (timeout_ns + 999'999U) / 1'000'000U;
+  if (milliseconds == 0) {
+    milliseconds = 1;
+  }
+  if (milliseconds > std::numeric_limits<unsigned long>::max()) {
+    milliseconds = std::numeric_limits<unsigned long>::max();
+  }
+  std::uint32_t compare = expected;
+  static_cast<void>(
+      WaitOnAddress(word, &compare, sizeof(compare), static_cast<unsigned long>(milliseconds)));
+#elif defined(__APPLE__)
   constexpr std::uint32_t kCompareAndWaitShared = 3;
   constexpr std::uint32_t kNoErrno = 0x01000000;
   std::uint64_t microseconds = timeout_ns / 1000U;
@@ -231,7 +278,9 @@ inline void WaitOnRingWord(std::atomic<std::uint32_t>* word,
 }
 
 inline void WakeRingWord(std::atomic<std::uint32_t>* word) noexcept {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  WakeByAddressAll(word);
+#elif defined(__APPLE__)
   constexpr std::uint32_t kCompareAndWaitShared = 3;
   constexpr std::uint32_t kWakeAll = 0x100;
   constexpr std::uint32_t kNoErrno = 0x01000000;

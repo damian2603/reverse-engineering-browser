@@ -1,19 +1,50 @@
 #include "reb/recording_ipc.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 #include "reb/local_ipc.hpp"
+#include "recorder_platform.hpp"
 
 namespace reb::recording {
 namespace {
 
+#if !defined(_WIN32)
 constexpr std::size_t kControlBytes = 256;
+#endif
+
+#if defined(_WIN32)
+// Closes a handle this process duplicated into the client's, best effort:
+// DuplicateHandle with DUPLICATE_CLOSE_SOURCE and no target closes the source
+// handle in the client. Only used before any reply byte is written, while
+// the client cannot yet have taken the handle for its own.
+void CloseDuplicatedInClient(const HANDLE client, const HANDLE duplicated) noexcept {
+  if (duplicated != nullptr && duplicated != INVALID_HANDLE_VALUE) {
+    static_cast<void>(
+        DuplicateHandle(client, duplicated, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+  }
+}
+#endif
 
 }  // namespace
 
@@ -21,10 +52,60 @@ bool SendReply(const int socket,
                const RecorderReply& reply,
                const std::vector<int>& descriptors,
                std::string& error) {
-  if (descriptors.size() > kMaxRingsPerGrant) {
+  if (descriptors.size() > kMaxRingsPerGrant || reply.ring_count != descriptors.size()) {
     error = "too many descriptors for one reply";
     return false;
   }
+#if defined(_WIN32)
+  // A named pipe has no ancillary data, so the rings travel as handle values
+  // duplicated into the client process, trailing the reply struct: first the
+  // reply, then ring_count uint64 values, each a handle valid in the client
+  // alone. The client wraps them as descriptors. Duplication needs the
+  // client's process id and PROCESS_DUP_HANDLE on it; a peer whose process
+  // cannot be named or opened is refused rather than answered without its
+  // rings. The peer was authenticated and proven the current user before
+  // this, as on POSIX.
+  std::vector<std::uint64_t> handles;
+  handles.reserve(descriptors.size());
+  if (!descriptors.empty()) {
+    const std::uint32_t client_pid = LocalIpcPeerProcessId(socket);
+    const HANDLE client =
+        client_pid == 0 ? nullptr : OpenProcess(PROCESS_DUP_HANDLE, FALSE, client_pid);
+    if (client == nullptr) {
+      error = "cannot duplicate ring handles into the client process (Windows error " +
+              std::to_string(GetLastError()) + ")";
+      return false;
+    }
+    for (const int descriptor : descriptors) {
+      const std::intptr_t raw = _get_osfhandle(descriptor);
+      HANDLE duplicated = nullptr;
+      if (raw == -1 || DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(raw), client,
+                                       &duplicated, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
+        error = "cannot duplicate a ring handle into the client process (Windows error " +
+                std::to_string(GetLastError()) + ")";
+        for (const std::uint64_t handle : handles) {
+          CloseDuplicatedInClient(client,
+                                  reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle)));
+        }
+        CloseHandle(client);
+        return false;
+      }
+      handles.push_back(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(duplicated)));
+    }
+    CloseHandle(client);
+  }
+  // From here the handles are the client's: a write that fails part way may
+  // still have delivered them, so they are not closed in the client. A
+  // client that cannot read the whole reply closes its connection and the
+  // handles it did not take leak until it exits, which is the safe side.
+  if (!WriteExact(socket, std::as_bytes(std::span(&reply, 1)), error)) {
+    return false;
+  }
+  if (!handles.empty() && !WriteExact(socket, std::as_bytes(std::span(handles)), error)) {
+    return false;
+  }
+  return true;
+#else
   iovec chunk{const_cast<RecorderReply*>(&reply), sizeof(reply)};
   alignas(cmsghdr) char control[kControlBytes] = {};
   msghdr message{};
@@ -52,12 +133,52 @@ bool SendReply(const int socket,
         sent < 0 ? std::string("send failed: ") + std::strerror(errno) : "a reply was sent in part";
     return false;
   }
+#endif
 }
 
 bool ReceiveReply(const int socket,
                   RecorderReply& reply,
                   std::vector<int>& descriptors,
                   std::string& error) {
+  descriptors.clear();
+#if defined(_WIN32)
+  if (!ReadExact(socket, std::as_writable_bytes(std::span(&reply, 1)), error)) {
+    return false;
+  }
+  if (reply.magic != kRecorderMagic || reply.version != kRecorderProtocolVersion ||
+      reply.ring_count > kMaxRingsPerGrant) {
+    // The trailing handle values of a reply this client does not understand
+    // cannot be counted, so they cannot be read or closed either: the
+    // connection is out of step and the caller closes it. Handles the
+    // recorder duplicated into this process leak until it exits.
+    error = "the reply is not one this client understands";
+    return false;
+  }
+  std::vector<std::uint64_t> handles(reply.ring_count);
+  if (!handles.empty() && !ReadExact(socket, std::as_writable_bytes(std::span(handles)), error)) {
+    return false;
+  }
+  for (const std::uint64_t handle : handles) {
+    const int descriptor =
+        _open_osfhandle(static_cast<std::intptr_t>(static_cast<std::uintptr_t>(handle)), _O_BINARY);
+    if (descriptor < 0) {
+      error = "cannot take a ring handle the recorder sent";
+      const std::size_t taken = descriptors.size();
+      for (const int descriptor_taken : descriptors) {
+        detail::CloseFile(descriptor_taken);
+      }
+      descriptors.clear();
+      // The handles not yet wrapped are this process's to close. The one
+      // that failed to wrap is among them: _open_osfhandle did not take it.
+      for (std::size_t index = taken; index < handles.size(); ++index) {
+        CloseHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handles[index])));
+      }
+      return false;
+    }
+    descriptors.push_back(descriptor);
+  }
+  return true;
+#else
   iovec chunk{&reply, sizeof(reply)};
   alignas(cmsghdr) char control[kControlBytes] = {};
   msghdr message{};
@@ -74,7 +195,6 @@ bool ReceiveReply(const int socket,
     break;
   }
   // Take whatever descriptors arrived first, so none is left open on a refusal.
-  descriptors.clear();
   for (cmsghdr* header = CMSG_FIRSTHDR(&message); header != nullptr;
        header = CMSG_NXTHDR(&message, header)) {
     if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
@@ -105,6 +225,7 @@ bool ReceiveReply(const int socket,
     return false;
   }
   return true;
+#endif
 }
 
 bool SendRequest(const int socket, const RecorderRequest& request, std::string& error) {
@@ -116,7 +237,9 @@ bool ReceiveRequest(const int socket, RecorderRequest& request, bool& closed, st
   auto* bytes = reinterpret_cast<std::byte*>(&request);
   std::size_t have = 0;
   while (have < sizeof(request)) {
-    const ssize_t count = read(socket, bytes + have, sizeof(request) - have);
+    std::string read_error;
+    const std::ptrdiff_t count =
+        ReadSomeLocalIpc(socket, std::span(bytes + have, sizeof(request) - have), read_error);
     if (count < 0 && errno == EINTR) {
       continue;
     }
@@ -125,7 +248,8 @@ bool ReceiveRequest(const int socket, RecorderRequest& request, bool& closed, st
       return false;
     }
     if (count <= 0) {
-      error = count < 0 ? std::string("read failed: ") + std::strerror(errno)
+      error = count < 0 ? (read_error.empty() ? std::string("read failed: ") + std::strerror(errno)
+                                              : read_error)
                         : "a request was cut short";
       return false;
     }
@@ -140,7 +264,7 @@ bool ReceiveRequest(const int socket, RecorderRequest& request, bool& closed, st
 
 RecorderClient::~RecorderClient() {
   if (socket_ >= 0) {
-    close(socket_);
+    CloseLocalIpc(socket_);
   }
 }
 

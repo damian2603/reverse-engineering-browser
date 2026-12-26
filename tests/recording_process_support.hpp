@@ -5,12 +5,14 @@
 // processes (this test binary run again with --child-producer), the recorder
 // service binary, and a reader of what a recording stored.
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -29,7 +31,9 @@
 #include "reb/recording_ipc.hpp"
 #include "recording_test_support.hpp"
 
+#if !defined(_WIN32)
 extern char** environ;
+#endif
 
 namespace reb::recording::test {
 
@@ -42,6 +46,20 @@ inline constexpr std::uint64_t kSessionId = 4242;
 class TempDirectory final {
  public:
   explicit TempDirectory(const std::string& name) {
+#if defined(_WIN32)
+    static std::atomic<unsigned> count{0};
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    for (;;) {
+      const std::filesystem::path candidate =
+          base / ("reb-" + name + "-" + std::to_string(detail::CurrentProcessId()) + "-" +
+                  std::to_string(count.fetch_add(1)));
+      std::error_code ignored;
+      if (std::filesystem::create_directory(candidate, ignored)) {
+        path_ = candidate.string();
+        return;
+      }
+    }
+#else
     const char* base = std::getenv("TMPDIR");
     std::string pattern = std::string(base != nullptr && *base != '\0' ? base : "/tmp");
     if (pattern.back() != '/') {
@@ -55,6 +73,7 @@ class TempDirectory final {
       std::exit(2);
     }
     path_ = buffer.data();
+#endif
   }
   TempDirectory(const TempDirectory&) = delete;
   TempDirectory& operator=(const TempDirectory&) = delete;
@@ -67,6 +86,12 @@ class TempDirectory final {
  private:
   std::string path_;
 };
+
+#if !defined(_WIN32)
+// The process-spawning half of this header (producer children, the recorder
+// as a process) is POSIX: the transport and hardening tests that use it run
+// under the Makefile gate. The verifier and IPC tests use the portable
+// parts below on Windows too, through CMake.
 
 // Shared between a producer process and the test: how far it got. `begun`
 // counts items started and `done` items finished, so a kill at any moment
@@ -81,13 +106,14 @@ struct Progress {
 class ProgressFile final {
  public:
   explicit ProgressFile(const std::string& path, const bool create) {
-    descriptor_ = open(path.c_str(), O_RDWR | (create ? O_CREAT : 0), 0600);
-    if (descriptor_ < 0 || (create && ftruncate(descriptor_, 4096) != 0)) {
+    descriptor_ = detail::OpenFile(
+        path, detail::OpenOptions{detail::FileAccess::kReadWrite, /*create=*/create});
+    if (descriptor_ < 0 || (create && !detail::TruncateFile(descriptor_, 4096))) {
       std::cerr << "cannot open progress file\n";
       std::exit(2);
     }
-    void* map = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor_, 0);
-    if (map == MAP_FAILED) {
+    void* map = detail::MapFile(descriptor_, 4096);
+    if (map == nullptr) {
       std::cerr << "cannot map progress file\n";
       std::exit(2);
     }
@@ -96,8 +122,8 @@ class ProgressFile final {
   ProgressFile(const ProgressFile&) = delete;
   ProgressFile& operator=(const ProgressFile&) = delete;
   ~ProgressFile() {
-    munmap(progress_, 4096);
-    close(descriptor_);
+    detail::UnmapFile(progress_, 4096);
+    detail::CloseFile(descriptor_);
   }
   [[nodiscard]] Progress& get() const { return *progress_; }
 
@@ -198,14 +224,11 @@ inline int Reap(const pid_t pid) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+#endif  // !_WIN32 (producer children)
+
 inline std::string DirectoryOf(const std::string& path) {
   const std::size_t slash = path.rfind('/');
   return slash == std::string::npos ? "." : path.substr(0, slash);
-}
-
-// A sibling program of this test in the build folder.
-inline std::string SiblingBinary(const std::string& name) {
-  return DirectoryOf(DirectoryOf(self_path)) + "/" + name;
 }
 
 // Every stored word of a stream, from its chunk files, in order. Reads what the
@@ -307,6 +330,9 @@ inline std::uint64_t NowMs() {
                                         .count());
 }
 
+inline std::string SiblingBinary(const std::string& name);
+
+#if !defined(_WIN32)
 // A recorder that is a separate process.
 class RecorderProcess final {
  public:
@@ -408,6 +434,24 @@ class RecorderProcess final {
   std::string token_;
   pid_t pid_ = -1;
 };
+
+#endif  // !_WIN32 (recorder process)
+
+// A sibling program of this test in the build folder: beside the test under
+// CMake (one output folder, .exe on Windows), one folder up under the
+// Makefile (build/tests/<test> beside build/<program>).
+inline std::string SiblingBinary(const std::string& name) {
+  const std::string folder = DirectoryOf(self_path);
+  for (const std::string& candidate :
+       {folder + "/" + name + ".exe", folder + "/" + name,
+        DirectoryOf(folder) + "/" + name + ".exe", DirectoryOf(folder) + "/" + name}) {
+    std::error_code ignored;
+    if (std::filesystem::exists(candidate, ignored)) {
+      return candidate;
+    }
+  }
+  return DirectoryOf(folder) + "/" + name;
+}
 
 // Waits until `condition()` or `timeout_ms` pass.
 template <typename Condition>

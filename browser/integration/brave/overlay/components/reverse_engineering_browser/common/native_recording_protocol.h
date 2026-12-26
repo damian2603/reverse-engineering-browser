@@ -11,8 +11,11 @@
 // else: trace words never cross it, and no page thread ever waits on it. After
 // the authenticated hello of include/reb/local_ipc.hpp the browser sends fixed
 // size requests and reads one fixed size reply to each, except a release, which
-// has none. A grant's reply carries one descriptor per ring, in SCM_RIGHTS
-// ancillary data of the same message.
+// has none. A grant's reply carries one descriptor per ring: on POSIX in
+// SCM_RIGHTS ancillary data of the same message, on Windows as handle values
+// the recorder duplicated into the browser process, trailing the reply struct
+// as `ring_count` uint64 values in ring order, each valid in the browser
+// process alone. The reply struct itself is the same on both.
 
 #include <cstddef>
 #include <cstdint>

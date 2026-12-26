@@ -11,6 +11,17 @@
 // touched it. Without a handler that ends the recorder, and with it the
 // recording of every other page.
 //
+// On Windows a mapped file cannot be truncated while a view of it exists, so
+// the same attack mostly fails in the page process instead. The guard is
+// still there, as a vectored exception handler: an in-page error or access
+// violation inside `Run` (a view whose backing file was cut by a route the
+// mapping did not block, a device error reading the ring) seals that one
+// stream as lost the same way, and a fault anywhere else continues the
+// search and ends the process as it would have. A genuine bug inside the
+// guarded copy is indistinguishable from a ring fault on either platform and
+// is treated as one; the guarded work is a bounded copy, so that trade is
+// the same one SIGSEGV already makes on POSIX.
+//
 // The recorder touches a ring only inside `FaultGuard::Run`. A fault in there
 // lands at the end of `Run`, which returns false, and the recorder seals that one
 // stream as lost with the reason. The work that was running is abandoned where
@@ -30,7 +41,19 @@
 // Not for sanitizer builds, which own SIGSEGV and SIGBUS themselves.
 
 #include <setjmp.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
+#else
 #include <signal.h>
+#endif
 
 // 1 where nothing else owns SIGSEGV and SIGBUS. A sanitizer does, and the guard
 // is then absent: its tests are skipped there and say so.
@@ -49,9 +72,15 @@ namespace reb::recording::detail {
 
 class FaultGuard final {
  public:
-  // Routes SIGBUS and SIGSEGV to the guard of the thread that faulted. Without
-  // one the fault is not ours: the default action runs, as before.
+  // Routes a fault on a mapped ring to the guard of the thread that faulted.
+  // Without one the fault is not ours: the default action runs, as before.
   static void Install() noexcept {
+#if defined(_WIN32)
+    static std::atomic<bool> installed{false};
+    if (!installed.exchange(true)) {
+      AddVectoredExceptionHandler(1, &FaultGuard::OnFault);
+    }
+#else
     struct sigaction action {};
     action.sa_sigaction = &FaultGuard::OnFault;
     // The handler never returns normally, so the signal must not stay blocked.
@@ -59,6 +88,7 @@ class FaultGuard final {
     sigemptyset(&action.sa_mask);
     sigaction(SIGBUS, &action, nullptr);
     sigaction(SIGSEGV, &action, nullptr);
+#endif
   }
 
   // Runs `work`. False when it was cut short by a fault on a mapped ring.
@@ -72,6 +102,18 @@ class FaultGuard final {
 #endif
   template <typename Work>
   static bool Run(Work&& work) noexcept {
+#if defined(_WIN32)
+    jmp_buf environment;
+    jmp_buf* const outer = active_;
+    if (setjmp(environment) == 0) {
+      active_ = &environment;
+      work();
+      active_ = outer;
+      return true;
+    }
+    active_ = outer;
+    return false;
+#else
     sigjmp_buf environment;
     sigjmp_buf* const outer = active_;
     if (sigsetjmp(environment, 1) == 0) {
@@ -82,12 +124,27 @@ class FaultGuard final {
     }
     active_ = outer;
     return false;
+#endif
   }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
 
  private:
+#if defined(_WIN32)
+  static LONG WINAPI OnFault(EXCEPTION_POINTERS* const pointers) noexcept {
+    const DWORD code = pointers->ExceptionRecord->ExceptionCode;
+    if (active_ != nullptr &&
+        (code == EXCEPTION_IN_PAGE_ERROR || code == EXCEPTION_ACCESS_VIOLATION)) {
+      longjmp(*active_, 1);
+    }
+    // Not inside a guard, or not a ring fault: the next handler, and the
+    // default action after it, decide as they would have without us.
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+
+  static inline thread_local jmp_buf* active_ = nullptr;
+#else
   static void OnFault(const int signal_number, siginfo_t*, void*) noexcept {
     if (active_ != nullptr) {
       siglongjmp(*active_, 1);
@@ -98,6 +155,7 @@ class FaultGuard final {
   }
 
   static inline thread_local sigjmp_buf* active_ = nullptr;
+#endif
 };
 
 }  // namespace reb::recording::detail

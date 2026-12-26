@@ -1,23 +1,10 @@
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
-#include <cstdio>
+#include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <string>
 #include <utility>
-
-#if defined(__APPLE__)
-#include <libproc.h>
-#endif
+#include <vector>
 
 #include "recorder_internal.hpp"
 
@@ -25,16 +12,15 @@ namespace reb::recording::detail {
 namespace {
 
 // A failure of either is found when the chunk is read back and judged, so
-// neither needs an answer here. GCC rejects a cast to void for a result marked
-// warn_unused_result, so the result is returned and the caller drops it.
-bool BestEffortTruncate(const int descriptor, const off_t size) {
-  return ftruncate(descriptor, size) == 0;
+// neither needs an answer here.
+bool BestEffortTruncate(const int descriptor, const std::uint64_t size) {
+  return TruncateFile(descriptor, size);
 }
 bool BestEffortWriteAt(const int descriptor,
                        const void* const data,
                        const std::size_t size,
-                       const off_t offset) {
-  return pwrite(descriptor, data, size, offset) == static_cast<ssize_t>(size);
+                       const std::uint64_t offset) {
+  return WriteAt(descriptor, data, size, offset) == static_cast<std::ptrdiff_t>(size);
 }
 
 constexpr std::size_t kReadBufferBytes = 1 << 20;
@@ -42,7 +28,7 @@ constexpr std::size_t kReadBufferBytes = 1 << 20;
 bool WriteAll(const int descriptor, const void* data, std::size_t size, int& error) {
   const auto* bytes = static_cast<const std::uint8_t*>(data);
   while (size > 0) {
-    const ssize_t written = write(descriptor, bytes, size);
+    const std::ptrdiff_t written = WriteSome(descriptor, bytes, size);
     if (written < 0) {
       if (errno == EINTR) {
         continue;
@@ -63,7 +49,7 @@ bool ReadRange(const int descriptor, std::uint64_t offset, std::uint64_t count, 
   while (count > 0) {
     const std::size_t want =
         static_cast<std::size_t>(std::min<std::uint64_t>(count, buffer.size()));
-    const ssize_t got = pread(descriptor, buffer.data(), want, static_cast<off_t>(offset));
+    const std::ptrdiff_t got = ReadAt(descriptor, buffer.data(), want, offset);
     if (got < 0 && errno == EINTR) {
       continue;
     }
@@ -95,75 +81,7 @@ ChunkHeader MakeChunkHeader(const std::uint64_t stream,
 }  // namespace
 
 SyncFile::~SyncFile() {
-  if (descriptor >= 0) {
-    close(descriptor);
-  }
-}
-
-int FullSync(const int descriptor, const bool full) noexcept {
-#if defined(__APPLE__)
-  if (full && fcntl(descriptor, F_FULLFSYNC) == 0) {
-    return 0;
-  }
-  // Some volumes cannot flush the drive's cache; fsync is the most they offer.
-#else
-  static_cast<void>(full);
-#endif
-  return fsync(descriptor) == 0 ? 0 : errno;
-}
-
-int Preallocate(const int descriptor, const std::uint64_t bytes) noexcept {
-#if defined(__APPLE__)
-  fstore_t request{};
-  request.fst_flags = F_ALLOCATEALL;
-  request.fst_posmode = F_PEOFPOSMODE;
-  request.fst_offset = 0;
-  request.fst_length = static_cast<off_t>(bytes);
-  if (fcntl(descriptor, F_PREALLOCATE, &request) != 0) {
-    return errno;
-  }
-  return ftruncate(descriptor, static_cast<off_t>(bytes)) == 0 ? 0 : errno;
-#else
-  const int error = posix_fallocate(descriptor, 0, static_cast<off_t>(bytes));
-  return error;
-#endif
-}
-
-bool ProcessGone(const std::uint32_t pid) noexcept {
-  if (pid == 0) {
-    return false;
-  }
-  if (kill(static_cast<pid_t>(pid), 0) != 0) {
-    return errno == ESRCH;
-  }
-  // A process that exited and was not yet reaped still answers kill, but it
-  // stores nothing more.
-#if defined(__APPLE__)
-  proc_bsdshortinfo info{};
-  const int size = proc_pidinfo(static_cast<int>(pid), PROC_PIDT_SHORTBSDINFO, 0, &info,
-                                static_cast<int>(sizeof(info)));
-  constexpr std::uint32_t kZombieStatus = 5;  // SZOMB in <sys/proc.h>
-  return size == static_cast<int>(sizeof(info)) && info.pbsi_status == kZombieStatus;
-#elif defined(__linux__)
-  std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
-  std::string line;
-  if (!std::getline(stat, line)) {
-    return false;
-  }
-  const std::size_t close_paren = line.rfind(')');
-  return close_paren != std::string::npos && close_paren + 2 < line.size() &&
-         (line[close_paren + 2] == 'Z' || line[close_paren + 2] == 'X');
-#else
-  return false;
-#endif
-}
-
-std::uint64_t FreeBytesOf(const std::string& path) {
-  struct statvfs volume {};
-  if (statvfs(path.c_str(), &volume) != 0) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(volume.f_bavail) * static_cast<std::uint64_t>(volume.f_frsize);
+  CloseFile(descriptor);
 }
 
 Stream::~Stream() {
@@ -172,18 +90,16 @@ Stream::~Stream() {
 
 void Stream::Unmap() {
   if (map != nullptr) {
-    munmap(map, map_bytes);
+    UnmapFile(map, map_bytes);
     map = nullptr;
   }
 }
 
 void Stream::KeepHeaderOnly() {
-  const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-  const std::size_t keep = (kRingHeaderBytes + page - 1) / page * page;
-  if (map != nullptr && map_bytes > keep) {
-    munmap(static_cast<char*>(map) + keep, map_bytes - keep);
-    // What stays is the one page; the rest of the range is not mapped any more.
-    map_bytes = keep;
+  if (map != nullptr) {
+    // What stays is the header page; on Windows the whole view stays (a view
+    // cannot be partly unmapped, see recorder_platform.hpp).
+    map_bytes = KeepMappingHeaderOnly(map, map_bytes, kRingHeaderBytes);
   }
 }
 
@@ -191,29 +107,28 @@ ChunkWriter::ChunkWriter(std::string directory, const std::uint64_t stream)
     : directory_(std::move(directory)), stream_(stream) {}
 
 ChunkWriter::~ChunkWriter() {
-  if (descriptor_ >= 0) {
-    close(descriptor_);
-  }
+  CloseFile(descriptor_);
 }
 
 int ChunkWriter::OpenChunk() {
   const std::string path = ChunkPath(directory_, stream_, chunk_number_);
-  const int descriptor = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  const int descriptor =
+      OpenFile(path, OpenOptions{FileAccess::kReadWrite, /*create=*/true, /*exclusive=*/true});
   if (descriptor < 0) {
     return errno;
   }
   const ChunkHeader header = MakeChunkHeader(stream_, chunk_number_, words_, 0);
   int error = 0;
   if (!WriteAll(descriptor, &header, sizeof(header), error)) {
-    close(descriptor);
-    unlink(path.c_str());
+    CloseFile(descriptor);
+    RemoveFile(path);
     return error;
   }
-  const int duplicate = dup(descriptor);
+  const int duplicate = DuplicateDescriptor(descriptor);
   if (duplicate < 0) {
     error = errno;
-    close(descriptor);
-    unlink(path.c_str());
+    CloseFile(descriptor);
+    RemoveFile(path);
     return error;
   }
   descriptor_ = descriptor;
@@ -227,7 +142,8 @@ int ChunkWriter::OpenChunk() {
 int ChunkWriter::CloseChunk() {
   int error = 0;
   ChunkHeader header = MakeChunkHeader(stream_, chunk_number_, words_ - chunk_words_, chunk_words_);
-  if (pwrite(descriptor_, &header, sizeof(header), 0) != static_cast<ssize_t>(sizeof(header))) {
+  if (WriteAt(descriptor_, &header, sizeof(header), 0) !=
+      static_cast<std::ptrdiff_t>(sizeof(header))) {
     error = errno;
   }
   ChunkRecord record;
@@ -237,7 +153,7 @@ int ChunkWriter::CloseChunk() {
   sync_file_->dirty.store(true, std::memory_order_release);
   sync_file_->finished.store(true, std::memory_order_release);
   sync_file_.reset();
-  close(descriptor_);
+  CloseFile(descriptor_);
   descriptor_ = -1;
   ++chunk_number_;
   chunk_words_ = 0;
@@ -257,7 +173,8 @@ int ChunkWriter::Append(const std::uint64_t* words, std::uint64_t count) {
     std::uint64_t remaining = take * 8U;
     std::uint64_t done = 0;
     while (remaining > 0) {
-      const ssize_t written = write(descriptor_, bytes + done, static_cast<std::size_t>(remaining));
+      const std::ptrdiff_t written =
+          WriteSome(descriptor_, bytes + done, static_cast<std::size_t>(remaining));
       if (written < 0) {
         if (errno == EINTR) {
           continue;
@@ -299,7 +216,7 @@ int ChunkWriter::Finish() {
   if (descriptor_ < 0) {
     return 0;
   }
-  const off_t exact = static_cast<off_t>(kChunkHeaderBytes + chunk_words_ * 8U);
+  const std::uint64_t exact = kChunkHeaderBytes + chunk_words_ * 8U;
   static_cast<void>(BestEffortTruncate(descriptor_, exact));
   if (dirty_digest_) {
     digest_ = reb::artifact_detail::Sha256();
@@ -328,16 +245,15 @@ std::vector<ChunkRecord> ChunkWriter::Chunks(const bool include_open) const {
 std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRecord>& listed) {
   const std::string stream_directory = StreamDirectoryPath(directory_, stream_);
   std::vector<std::uint64_t> numbers;
-  if (DIR* directory = opendir(stream_directory.c_str())) {
-    while (const dirent* entry = readdir(directory)) {
-      const std::string name = entry->d_name;
+  std::vector<std::string> names;
+  if (ListDirectory(stream_directory, names)) {
+    for (const std::string& name : names) {
       if (name.size() > 5 && name.ends_with(".rebr") &&
           std::all_of(name.begin(), name.end() - 5,
                       [](const char c) { return c >= '0' && c <= '9'; })) {
         numbers.push_back(std::stoull(name.substr(0, name.size() - 5)));
       }
     }
-    closedir(directory);
   }
   std::sort(numbers.begin(), numbers.end());
   for (std::size_t index = 0; index < numbers.size(); ++index) {
@@ -347,35 +263,36 @@ std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRe
       return words_;
     }
     const std::string path = ChunkPath(directory_, stream_, index);
-    const int descriptor = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    const int descriptor = OpenFile(path, OpenOptions{FileAccess::kReadWrite});
     ChunkHeader header{};
-    struct stat info {};
+    FileInfo info;
     // A recorder killed between making a chunk file and writing its header
     // leaves a file that holds no word. Every word it was made for is still in
     // the ring, because the ring counts a word as stored only after the write,
     // so the file goes and the chunk is made again.
-    if (last && descriptor >= 0 && fstat(descriptor, &info) == 0 &&
-        info.st_size < static_cast<off_t>(kChunkHeaderBytes) && unlink(path.c_str()) == 0) {
-      close(descriptor);
+    if (last && descriptor >= 0 && StatDescriptor(descriptor, info) &&
+        info.size < kChunkHeaderBytes && RemoveFile(path)) {
+      CloseFile(descriptor);
       break;
     }
-    if (descriptor < 0 || fstat(descriptor, &info) != 0 ||
-        pread(descriptor, &header, sizeof(header), 0) != static_cast<ssize_t>(sizeof(header)) ||
+    if (descriptor < 0 || !StatDescriptor(descriptor, info) ||
+        ReadAt(descriptor, &header, sizeof(header), 0) !=
+            static_cast<std::ptrdiff_t>(sizeof(header)) ||
         std::memcmp(header.magic, kChunkMagic, sizeof(kChunkMagic)) != 0 ||
         header.version != kChunkVersion || header.stream != stream_ || header.chunk != index ||
         header.first_word != words_) {
       damage = "chunk " + std::to_string(index) + " has a damaged header";
       if (descriptor >= 0) {
-        close(descriptor);
+        CloseFile(descriptor);
       }
       return words_;
     }
-    const std::uint64_t size = static_cast<std::uint64_t>(info.st_size);
+    const std::uint64_t size = info.size;
     const std::uint64_t in_file = size < kChunkHeaderBytes ? 0 : (size - kChunkHeaderBytes) / 8U;
     if (in_file > kChunkWords || (!last && in_file != kChunkWords)) {
       damage = "chunk " + std::to_string(index) + " holds " + std::to_string(in_file) +
                " words where " + std::to_string(kChunkWords) + " belong";
-      close(descriptor);
+      CloseFile(descriptor);
       words_ += std::min(in_file, kChunkWords);
       return words_;
     }
@@ -391,7 +308,7 @@ std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRe
     if (was_listed && listed[index].words != in_file) {
       damage = "chunk " + std::to_string(index) + " holds " + std::to_string(in_file) +
                " words and the manifest sealed it with " + std::to_string(listed[index].words);
-      close(descriptor);
+      CloseFile(descriptor);
       return words_;
     }
     const bool trusted = was_listed;
@@ -401,7 +318,7 @@ std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRe
                                  digest.Update(data, bytes);
                                })) {
       damage = "chunk " + std::to_string(index) + " cannot be read";
-      close(descriptor);
+      CloseFile(descriptor);
       return words_;
     }
     if (full) {
@@ -413,18 +330,17 @@ std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRe
         const ChunkHeader finished = MakeChunkHeader(stream_, index, words_, in_file);
         static_cast<void>(BestEffortWriteAt(descriptor, &finished, sizeof(finished), 0));
       }
-      close(descriptor);
+      CloseFile(descriptor);
       words_ += in_file;
       chunk_number_ = index + 1;
       continue;
     }
     // The chunk an earlier recorder was still writing. A torn word at its end
     // was never counted as stored, so it goes.
-    static_cast<void>(
-        BestEffortTruncate(descriptor, static_cast<off_t>(kChunkHeaderBytes + in_file * 8U)));
+    static_cast<void>(BestEffortTruncate(descriptor, kChunkHeaderBytes + in_file * 8U));
     // Appends continue at the end, and the header says the chunk is being
     // written again.
-    static_cast<void>(lseek(descriptor, 0, SEEK_END));
+    static_cast<void>(SeekToEnd(descriptor));
     if (header.words != 0) {
       const ChunkHeader reopened = MakeChunkHeader(stream_, index, words_, 0);
       static_cast<void>(BestEffortWriteAt(descriptor, &reopened, sizeof(reopened), 0));
@@ -433,7 +349,7 @@ std::uint64_t ChunkWriter::Resume(std::string& damage, const std::vector<ChunkRe
     chunk_number_ = index;
     chunk_words_ = in_file;
     digest_ = digest;
-    const int duplicate = dup(descriptor);
+    const int duplicate = DuplicateDescriptor(descriptor);
     if (duplicate >= 0) {
       sync_file_ = std::make_shared<SyncFile>(duplicate, path);
       new_sync_files_.push_back(sync_file_);

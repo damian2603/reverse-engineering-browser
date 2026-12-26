@@ -1,8 +1,8 @@
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 #include "fault_guard.hpp"
@@ -39,7 +39,7 @@ void Recorder::DrainLoop() {
     // Nothing waits: back off, but never so far that a ring would fill first.
     sleep_us =
         sleep_us == 0 ? 50 : std::min<std::uint64_t>(sleep_us * 2, options_.idle_sleep_max_us);
-    usleep(static_cast<useconds_t>(sleep_us));
+    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<std::int64_t>(sleep_us)));
   }
 }
 

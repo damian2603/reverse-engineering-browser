@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """End-to-end check of the native Windows services.
 
-Starts the event broker and the artifact receiver on their local IPC
-endpoints (named pipes on Windows, Unix-domain sockets on POSIX, so the
-same script also runs against a POSIX CMake build), drives them with the
-producer programs, and checks the evidence they stored and the stop
-records they wrote. The receiver is stopped the way a console user stops
-it: Ctrl+Break on Windows, SIGTERM on POSIX. On Windows the broker's
+Starts the event broker, the artifact receiver and the recorder on their
+local IPC endpoints (named pipes on Windows, Unix-domain sockets on POSIX,
+so the same script also runs against a POSIX CMake build), drives the
+broker and receiver with the producer programs, and checks the evidence
+they stored and the stop records they wrote. The receiver and the
+recorder are stopped the way a console user stops them: Ctrl+Break on
+Windows, SIGTERM on POSIX. The recorder scenario checks a listening
+recorder stopped with no producer (a closed manifest that says nothing
+was recorded, which the verifier refuses) and --recover-only over an
+empty folder; a grant over the control connection is proven by
+tests/recording_ipc_test.cpp, which ctest runs. On Windows the broker's
 capture-stop named event is also exercised: a pre-created event refuses
 startup, and signaling the event stops a listening broker cleanly.
 
@@ -176,6 +181,84 @@ def check_capture_stop(broker: Path, root: Path, token: Path) -> None:
     check(record["clean"] is True, "capture-stop stop record is clean")
 
 
+def check_recorder(recorder: Path, verify: Path, root: Path, token: Path) -> None:
+    """A listening recorder stopped cleanly, and --recover-only."""
+    recording = root / "recording"
+    log = root / "recorder.log"
+    process = start(
+        [
+            str(recorder),
+            "--directory",
+            str(recording),
+            "--session-id",
+            SESSION,
+            "--socket",
+            str(root / "recorder.sock"),
+            "--token-file",
+            str(token),
+            "--main-ring-words",
+            "4096",
+            "--worker-ring-words",
+            "4096",
+            "--disk-reserve-bytes",
+            "1",
+            "--end-grace-ms",
+            "2000",
+        ],
+        log,
+    )
+    try:
+        wait_for_log(log, "Recorder listening", process)
+    except BaseException:
+        process.kill()
+        print(log.read_text(errors="replace"), file=sys.stderr)
+        raise
+    stop(process, log)
+    check(True, "recorder stopped cleanly on the console stop signal")
+    manifest = json.loads((recording / "manifest.json").read_text())
+    check(manifest["closed"] is True, "the recorder closed its manifest")
+    check(manifest["streams"] == [], "no producer claimed a ring, so no stream")
+    check(
+        any(
+            "no page thread claimed a ring" in reason
+            for reason in manifest["incomplete"]
+        ),
+        "the manifest says nothing was recorded",
+    )
+    result = subprocess.run(
+        [str(verify), str(recording)], capture_output=True, text=True, timeout=60
+    )
+    check(
+        result.returncode == 1 and "NOT COMPLETE" in result.stdout,
+        "the verifier refuses an empty recording",
+    )
+
+    recovered = root / "recovered-recording"
+    result = subprocess.run(
+        [
+            str(recorder),
+            "--directory",
+            str(recovered),
+            "--session-id",
+            SESSION,
+            "--recover-only",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    check(
+        result.returncode == 0,
+        f"--recover-only over an empty folder exits 0 ({result.returncode})\n"
+        f"{result.stdout}\n{result.stderr}",
+    )
+    manifest = json.loads((recovered / "manifest.json").read_text())
+    check(
+        manifest["closed"] is True and manifest["streams"] == [],
+        "--recover-only sealed an empty, closed manifest",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -185,6 +268,8 @@ def main() -> int:
     event_producer = executable(build_dir, "reb-event-producer")
     receiver = executable(build_dir, "reb-artifact-receiver")
     artifact_producer = executable(build_dir, "reb-artifact-producer")
+    recorder = executable(build_dir, "reb-recorder")
+    verify = executable(build_dir, "reb-recording-verify")
 
     with tempfile.TemporaryDirectory(prefix="reb-windows-e2e-") as temporary:
         root = Path(temporary)
@@ -291,6 +376,8 @@ def main() -> int:
             )
         record = json.loads((artifacts / "receiver-stop-v1.json").read_text())
         check(record["clean"] is True, "receiver stop record is clean")
+
+        check_recorder(recorder, verify, root, token)
 
     print("windows e2e checks passed")
     return 0

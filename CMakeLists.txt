@@ -4,10 +4,13 @@
 # POSIX, where the Makefile remains the full gate. It builds what has a
 # native Windows implementation today: the event/evidence/artifact core,
 # local IPC (Unix-domain sockets on POSIX, named pipes on Windows), the
-# event broker, the artifact receiver and their producers. The recorder,
-# the Rust backend, the Origin Trace host and the Brave overlay are not
-# part of it yet; docs/development/windows-linux-build.md says exactly
-# where that boundary sits.
+# event broker, the artifact receiver and their producers, and the
+# recorder with its verifier (ring files are file mappings on Windows,
+# granted as handles duplicated into the client process). The Rust
+# backend, the Origin Trace host, the launcher and the Brave overlay
+# transport are not part of it yet;
+# docs/development/windows-linux-build.md says exactly where that
+# boundary sits.
 #
 #   cmake -S . -B build-windows -A x64
 #   cmake --build build-windows --config Release
@@ -95,6 +98,35 @@ add_executable(reb-artifact-receiver services/artifact-receiver/main.cpp)
 target_link_libraries(reb-artifact-receiver PRIVATE reb_core)
 reb_compile_options(reb-artifact-receiver)
 
+# The recorder and its verifier. The ring header they share with the
+# renderer is the overlay's own header, so the overlay include root is
+# public: recorder.hpp and recording_ipc.hpp name its protocol header.
+add_library(reb_recording STATIC
+  src/recording/recorder.cpp
+  src/recording/recorder_drain.cpp
+  src/recording/recorder_files.cpp
+  src/recording/recorder_ipc.cpp
+  src/recording/recorder_platform.cpp
+  src/recording/recording_format.cpp
+  src/recording/recording_inputs.cpp
+  src/recording/recording_verify.cpp)
+target_include_directories(reb_recording PUBLIC
+  include browser/integration/brave/overlay)
+target_link_libraries(reb_recording PUBLIC reb_core)
+reb_compile_options(reb_recording)
+if(WIN32)
+  # WaitOnAddress/WakeByAddressAll, which the ring header waits with.
+  target_link_libraries(reb_recording PUBLIC synchronization)
+endif()
+
+add_executable(reb-recorder services/recorder/main.cpp)
+target_link_libraries(reb-recorder PRIVATE reb_recording)
+reb_compile_options(reb-recorder)
+
+add_executable(reb-recording-verify apps/reb-recording-verify/main.cpp)
+target_link_libraries(reb-recording-verify PRIVATE reb_recording)
+reb_compile_options(reb-recording-verify)
+
 if(REB_BUILD_DECODER)
   find_package(ZLIB REQUIRED)
   add_library(reb_decoder STATIC
@@ -115,9 +147,11 @@ endif()
 if(REB_BUILD_TESTS)
   enable_testing()
   # The portable test suite: every test whose subject has a Windows
-  # implementation or needs none. Recording tests wait for the recorder
-  # port. Several tests read protocol fixtures relative to the repository
-  # root, so they run from there.
+  # implementation or needs none. The recording transport and hardening
+  # tests spawn producers and signal processes the POSIX way, so they stay
+  # with the Makefile gate; the ring, verifier and recorder-IPC tests run
+  # here on both platforms. Several tests read protocol fixtures relative
+  # to the repository root, so they run from there.
   set(reb_tests
     artifact_test
     debugger_observation_test
@@ -135,6 +169,13 @@ if(REB_BUILD_TESTS)
     add_executable(${test} tests/${test}.cpp)
     target_link_libraries(${test} PRIVATE reb_core)
     target_include_directories(${test} PRIVATE browser/integration/brave/overlay)
+    reb_compile_options(${test})
+    add_test(NAME ${test} COMMAND ${test}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endforeach()
+  foreach(test recording_ring_test recording_verify_test recording_ipc_test)
+    add_executable(${test} tests/${test}.cpp)
+    target_link_libraries(${test} PRIVATE reb_recording)
     reb_compile_options(${test})
     add_test(NAME ${test} COMMAND ${test}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

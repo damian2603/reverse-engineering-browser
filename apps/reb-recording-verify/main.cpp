@@ -1,14 +1,12 @@
 // reb-recording-verify: checks a recording's files against conditions 1 to 4 of
 // "Complete" in protocol/native-recording-stream-v1.md and says which one fails.
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <string_view>
 
+#include "../../src/recording/recorder_platform.hpp"
 #include "reb/recording_verify.hpp"
 
 namespace {
@@ -34,25 +32,32 @@ void PrintUsage(const char* program) {
 // The report's data for a program that reads it, written readable by the user
 // only like the recording it describes.
 bool WriteJsonFile(const std::string& path, const std::string& json) {
-  const int descriptor = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+  const int descriptor = reb::recording::detail::OpenFile(
+      path, reb::recording::detail::OpenOptions{reb::recording::detail::FileAccess::kWrite,
+                                                /*create=*/true, /*exclusive=*/false,
+                                                /*truncate=*/true});
   if (descriptor < 0) {
     std::cerr << "Cannot write " << path << ": " << std::strerror(errno) << '\n';
     return false;
   }
   std::size_t done = 0;
   while (done < json.size()) {
-    const ssize_t written = write(descriptor, json.data() + done, json.size() - done);
+    const std::ptrdiff_t written =
+        reb::recording::detail::WriteSome(descriptor, json.data() + done, json.size() - done);
     if (written < 0 && errno == EINTR) {
       continue;
     }
-    if (written < 0) {
+    if (written == 0) {
+      errno = EIO;
+    }
+    if (written <= 0) {
       std::cerr << "Cannot write " << path << ": " << std::strerror(errno) << '\n';
-      close(descriptor);
+      reb::recording::detail::CloseFile(descriptor);
       return false;
     }
     done += static_cast<std::size_t>(written);
   }
-  close(descriptor);
+  reb::recording::detail::CloseFile(descriptor);
   return true;
 }
 

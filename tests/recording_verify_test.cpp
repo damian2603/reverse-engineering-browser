@@ -3,9 +3,6 @@
 // to its files is found, by the condition it breaks, and never reported whole.
 // Conditions 3 and 4 are exercised with hand-built streams whose digests match,
 // so that only the records are wrong.
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -365,7 +362,7 @@ std::vector<std::uint64_t> LightBegin(const std::uint64_t coverage = 4,
   return words;
 }
 
-std::string RunVerifier(const std::string& arguments, int& status);
+std::string RunVerifier(const std::vector<std::string>& arguments, int& status);
 
 // What a light stream says it did not keep, and the place of it.
 void TestLightInputs() {
@@ -612,7 +609,7 @@ void TestLightRecordings() {
   const TempDirectory directory("verify-light-exit");
   WriteRecording(directory.path(), true, {}, {{1, StreamState::kEnded, ended}});
   int status = 0;
-  const std::string output = RunVerifier(directory.path(), status);
+  const std::string output = RunVerifier({directory.path()}, status);
   Check(status == 3,
         "the verifier's exit status for a light recording is 3, not " + std::to_string(status));
   Check(output.find("result: INPUTS ONLY") != std::string::npos, "and its result says so");
@@ -868,7 +865,7 @@ std::uint64_t ProduceInto(const GrantedRing& granted,
                           const std::uint64_t words) {
   MappedRing ring;
   Check(ring.Map(granted.descriptor), "the producer maps its ring");
-  Check(RingProducer::TryClaim(ring.view, static_cast<std::uint32_t>(getpid()), 1, kThreadMain),
+  Check(RingProducer::TryClaim(ring.view, detail::CurrentProcessId(), 1, kThreadMain),
         "the producer claims its ring");
   RingProducer producer;
   producer.Start(ring.view, WaitPolicy{});
@@ -909,8 +906,8 @@ Baseline MakeBaseline(const std::string& directory) {
   std::thread small([&] { ProduceInto(granted[1], 2, 5'000); });
   big.join();
   small.join();
-  close(granted[0].descriptor);
-  close(granted[1].descriptor);
+  detail::CloseFile(granted[0].descriptor);
+  detail::CloseFile(granted[1].descriptor);
   const RecorderResult result = recorder.Finish();
   Check(result.closed && result.streams == 2, "the baseline recorder closes with two streams");
   return baseline;
@@ -924,9 +921,17 @@ struct Damage {
 };
 
 // Runs the verifier program; its output and exit status.
-std::string RunVerifier(const std::string& arguments, int& status) {
-  const std::string command = SiblingBinary("reb-recording-verify") + " " + arguments + " 2>&1";
+std::string RunVerifier(const std::vector<std::string>& arguments, int& status) {
+  std::string command = "\"" + SiblingBinary("reb-recording-verify") + "\"";
+  for (const std::string& argument : arguments) {
+    command += " \"" + argument + "\"";
+  }
+  command += " 2>&1";
+#if defined(_WIN32)
+  FILE* pipe = _popen(command.c_str(), "r");
+#else
   FILE* pipe = popen(command.c_str(), "r");
+#endif
   std::string output;
   if (pipe == nullptr) {
     status = -1;
@@ -936,8 +941,12 @@ std::string RunVerifier(const std::string& arguments, int& status) {
   while (const std::size_t got = fread(buffer, 1, sizeof(buffer), pipe)) {
     output.append(buffer, got);
   }
+#if defined(_WIN32)
+  status = _pclose(pipe);
+#else
   const int raw = pclose(pipe);
   status = WIFEXITED(raw) ? WEXITSTATUS(raw) : -2;
+#endif
   return output;
 }
 
@@ -964,21 +973,22 @@ void TestDamageMatrix() {
   const std::string manifest = ReadFile(manifest_path);
   const std::string saved_chunk1_path = recording + "/chunk1.saved";
 
-  auto flip = [](const std::string& path, const off_t offset) {
-    const int descriptor = open(path.c_str(), O_RDWR);
+  auto flip = [](const std::string& path, const std::uint64_t offset) {
+    const int descriptor =
+        detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kReadWrite});
     std::uint8_t byte = 0;
-    if (pread(descriptor, &byte, 1, offset) != 1) {
+    if (detail::ReadAt(descriptor, &byte, 1, offset) != 1) {
       std::cerr << "cannot read " << path << '\n';
     }
     byte ^= 0x10;
-    if (pwrite(descriptor, &byte, 1, offset) != 1) {
+    if (detail::WriteAt(descriptor, &byte, 1, offset) != 1) {
       std::cerr << "cannot write " << path << '\n';
     }
-    close(descriptor);
+    detail::CloseFile(descriptor);
   };
-  auto truncate_by = [](const std::string& path, const off_t bytes) {
-    struct stat info {};
-    if (stat(path.c_str(), &info) != 0 || truncate(path.c_str(), info.st_size - bytes) != 0) {
+  auto truncate_by = [](const std::string& path, const std::uint64_t bytes) {
+    detail::FileInfo info;
+    if (!detail::StatPath(path, info) || !detail::TruncatePath(path, info.size - bytes)) {
       std::cerr << "cannot truncate " << path << '\n';
     }
   };
@@ -1002,14 +1012,14 @@ void TestDamageMatrix() {
        [&] { flip(chunk1, 64 + 8 * 100000 + 3); }},
       {"a bit flipped in the last word of the last chunk", 2,
        [&] {
-         struct stat info {};
-         stat(chunk2.c_str(), &info);
-         flip(chunk2, info.st_size - 1);
+         detail::FileInfo info;
+         static_cast<void>(detail::StatPath(chunk2, info));
+         flip(chunk2, info.size - 1);
        },
        [&] {
-         struct stat info {};
-         stat(chunk2.c_str(), &info);
-         flip(chunk2, info.st_size - 1);
+         detail::FileInfo info;
+         static_cast<void>(detail::StatPath(chunk2, info));
+         flip(chunk2, info.size - 1);
        }},
       {"a chunk cut by one word", 2,
        [&] {
@@ -1145,7 +1155,7 @@ void TestDamageMatrix() {
       }
     }
     int status = 0;
-    const std::string output = RunVerifier("'" + recording + "'", status);
+    const std::string output = RunVerifier({recording}, status);
     Check(status == 1 && output.find("NOT COMPLETE") != std::string::npos,
           damage.name + ": the program exits 1 and says NOT COMPLETE");
     damage.undo();
@@ -1156,35 +1166,37 @@ void TestDamageMatrix() {
   std::filesystem::remove(saved_chunk1_path);
 
   int status = 0;
-  std::string output = RunVerifier("'" + recording + "'", status);
+  std::string output = RunVerifier({recording}, status);
   Check(status == 0 && output.find("condition 5") != std::string::npos &&
             output.find("result: COMPLETE (conditions 1 to 4 hold; condition 5, the decoder, was "
                         "not run)") != std::string::npos,
         "the program exits 0 on a whole recording and its verdict says what was checked");
-  output = RunVerifier("--json '" + recording + "'", status);
+  output = RunVerifier({"--json", recording}, status);
   Check(status == 0 && output.find("\"complete\":true") != std::string::npos &&
             output.find("\"condition_5_checked\":false") != std::string::npos,
         "--json gives the same verdict as data");
   flip(chunk1, 64 + 800);
-  output = RunVerifier("--json '" + recording + "'", status);
+  output = RunVerifier({"--json", recording}, status);
   Check(status == 1 && output.find("\"complete\":false") != std::string::npos &&
             output.find("\"conditions\":[true,false") != std::string::npos,
         "--json names the condition that failed");
   flip(chunk1, 64 + 800);
-  output = RunVerifier("'" + directory.path() + "/missing'", status);
+  output = RunVerifier({directory.path() + "/missing"}, status);
   Check(status == 1 && output.find("cannot open") != std::string::npos,
         "a missing folder is reported");
-  output = RunVerifier("", status);
+  output = RunVerifier({}, status);
   Check(status == 2, "no folder is a usage error");
-  output = RunVerifier("--nonsense x", status);
+  output = RunVerifier({"--nonsense", "x"}, status);
   Check(status == 2, "an unknown option is a usage error");
 }
 
 }  // namespace
 
 int main(const int, char* argv[]) {
-  char resolved[4096];
-  self_path = realpath(argv[0], resolved) != nullptr ? resolved : argv[0];
+  std::error_code ignored;
+  self_path =
+      std::filesystem::weakly_canonical(std::filesystem::absolute(argv[0], ignored), ignored)
+          .string();
   const std::uint64_t started = NowMs();
   TestRecordRules();
   TestLightRecordings();

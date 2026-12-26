@@ -1,10 +1,5 @@
 #include "reb/recording_verify.hpp"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -12,9 +7,12 @@
 #include <cstring>
 #include <memory>
 #include <set>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "../evidence/artifact_sha256.hpp"
+#include "recorder_platform.hpp"
 
 namespace reb::recording {
 namespace {
@@ -275,11 +273,7 @@ class FileDescriptor final {
   explicit FileDescriptor(const int descriptor) : descriptor_(descriptor) {}
   FileDescriptor(const FileDescriptor&) = delete;
   FileDescriptor& operator=(const FileDescriptor&) = delete;
-  ~FileDescriptor() {
-    if (descriptor_ >= 0) {
-      close(descriptor_);
-    }
-  }
+  ~FileDescriptor() { detail::CloseFile(descriptor_); }
   [[nodiscard]] int get() const noexcept { return descriptor_; }
 
  private:
@@ -290,7 +284,7 @@ bool ReadAll(const int descriptor, void* buffer, const std::size_t size, std::si
   auto* bytes = static_cast<std::uint8_t*>(buffer);
   got = 0;
   while (got < size) {
-    const ssize_t count = read(descriptor, bytes + got, size - got);
+    const std::ptrdiff_t count = detail::ReadSome(descriptor, bytes + got, size - got);
     if (count < 0 && errno == EINTR) {
       continue;
     }
@@ -306,17 +300,17 @@ bool ReadAll(const int descriptor, void* buffer, const std::size_t size, std::si
 }
 
 std::string ReadWholeFile(const std::string& path, std::string& error) {
-  const FileDescriptor file(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  const FileDescriptor file(detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kRead}));
   if (file.get() < 0) {
     error = std::string("cannot open ") + path + ": " + std::strerror(errno);
     return {};
   }
-  struct stat info {};
-  if (fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size > (64 << 20)) {
+  detail::FileInfo info;
+  if (!detail::StatDescriptor(file.get(), info) || !info.regular || info.size > (64U << 20U)) {
     error = path + " is not a regular file of a size a manifest can have";
     return {};
   }
-  std::string text(static_cast<std::size_t>(info.st_size), '\0');
+  std::string text(static_cast<std::size_t>(info.size), '\0');
   std::size_t got = 0;
   if (!ReadAll(file.get(), text.data(), text.size(), got) || got != text.size()) {
     error = "cannot read " + path;
@@ -344,19 +338,16 @@ std::set<std::string> ListDirectory(const std::string& path,
                                     bool& found,
                                     bool (*const keep)(std::string_view)) {
   std::set<std::string> names;
-  found = false;
-  DIR* const directory = opendir(path.c_str());
-  if (directory == nullptr) {
+  std::vector<std::string> entries;
+  found = detail::ListDirectory(path, entries);
+  if (!found) {
     return names;
   }
-  found = true;
-  while (const dirent* entry = readdir(directory)) {
-    const std::string_view name(entry->d_name);
-    if (name != "." && name != ".." && keep(name)) {
+  for (const std::string& name : entries) {
+    if (keep(name)) {
       names.emplace(name);
     }
   }
-  closedir(directory);
   return names;
 }
 
@@ -380,13 +371,13 @@ bool CheckChunk(const std::string& directory,
                 RecordScanner& scanner) {
   const std::string path = ChunkPath(directory, stream.stream, number);
   const std::string label = "chunk " + std::to_string(number);
-  const FileDescriptor file(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  const FileDescriptor file(detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kRead}));
   if (file.get() < 0) {
     Fail(verdict, 2, label + " is listed and cannot be opened: " + std::strerror(errno));
     return false;
   }
-  struct stat info {};
-  if (fstat(file.get(), &info) != 0) {
+  detail::FileInfo info;
+  if (!detail::StatDescriptor(file.get(), info)) {
     Fail(verdict, 2, label + " cannot be examined");
     return false;
   }
@@ -423,10 +414,10 @@ bool CheckChunk(const std::string& directory,
              " words instead of " + std::to_string(kChunkWords));
   }
   const std::uint64_t expected_size = kChunkHeaderBytes + chunk.words * sizeof(std::uint64_t);
-  if (static_cast<std::uint64_t>(info.st_size) != expected_size) {
+  if (info.size != expected_size) {
     Fail(verdict, 2,
-         label + " is " + std::to_string(info.st_size) + " bytes and " +
-             std::to_string(chunk.words) + " words take " + std::to_string(expected_size));
+         label + " is " + std::to_string(info.size) + " bytes and " + std::to_string(chunk.words) +
+             " words take " + std::to_string(expected_size));
     return false;
   }
   artifact_detail::Sha256 digest;
@@ -623,8 +614,8 @@ namespace {
 // What the browser says went wrong, as reasons a person can read.
 std::vector<std::string> BrowserReasons(const std::string& path) {
   std::vector<std::string> reasons;
-  struct stat info {};
-  if (path.empty() || (stat(path.c_str(), &info) != 0 && errno == ENOENT)) {
+  detail::FileInfo info;
+  if (path.empty() || (!detail::StatPath(path, info) && errno == ENOENT)) {
     return reasons;
   }
   std::string error;

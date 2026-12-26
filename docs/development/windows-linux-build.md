@@ -3,9 +3,9 @@
 **The full Origin Trace + instrumented Brave application is currently a macOS
 product. Native Windows support for the whole product still requires a port,
 not just a different build command.** The standalone C++ core and services now
-have a native Windows build (CMake + MSVC, named-pipe local IPC, Windows CI);
-the Rust backend, the Origin Trace host, the recorder and the instrumented
-Brave do not. The C++ tools, Rust backend and browser-based development UI
+have a native Windows build (CMake + MSVC, named-pipe local IPC, Windows CI),
+including the recorder and its verifier; the Rust backend, the Origin Trace
+host and the instrumented Brave do not. The C++ tools, Rust backend and browser-based development UI
 already have Linux CI coverage. Windows users can also try that smaller
 development workflow inside WSL 2; it does not produce a Windows executable
 or the complete research browser.
@@ -14,7 +14,7 @@ This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineer
 The native Windows section describes the `windows-port-jaga` milestone. Its
 Windows workflow (`.github/workflows/windows.yml`) runs the commands below
 on `windows-latest`, where the MSVC build, the portable C++ tests and the
-broker/receiver end-to-end run pass; treat a green run on the branch, not
+broker/receiver/recorder end-to-end run pass; treat a green run on the branch, not
 this guide, as the proof for any given revision. WSL has **not** been build-tested for this
 guide: the WSL instructions are an adaptation of the Linux targets, not a
 verified Windows release. The implementation and CI links below identify the
@@ -27,7 +27,7 @@ supported boundaries.
 | Use the complete packaged product | [macOS release and setup](../../README.md#install) | Apple silicon app pair |
 | Develop native helpers, backend, or shared web UI on Linux | [Linux instructions below](#linux-and-wsl-2-development-workflow) | CI covers Linux tools/backend; rendered UI acceptance runs only in the macOS app |
 | Explore the same development UI from Windows 11 | WSL 2, then the Linux instructions | Linux processes inside WSL; this specific setup is unverified |
-| Build the standalone C++ core, broker and artifact receiver natively on Windows | [Native Windows workflow below](#native-windows-development-workflow-core-and-services) | No backend, Origin Trace host, recorder, or capture browser yet |
+| Build the standalone C++ core, broker, artifact receiver and recorder natively on Windows | [Native Windows workflow below](#native-windows-development-workflow-core-and-services) | No backend, Origin Trace host, or capture browser yet |
 | Run native Windows Origin Trace or capture from a Windows custom Brave | [Porting work below](#what-a-native-windows-port-needs) | No supported full build or installer yet |
 | Build the complete instrumented browser on Linux | [Browser porting notes](#building-the-instrumented-brave-browser) | Upstream Brave supports Linux; this project's full integrated path is not verified there |
 
@@ -48,9 +48,11 @@ python tests/windows_e2e.py build-windows/Release
 ```
 
 That builds `reb-event-broker.exe`, `reb-artifact-receiver.exe`,
-`reb-event-producer.exe` and `reb-artifact-producer.exe` with a static CRT,
-runs the portable C++ test suite, and drives the broker and receiver end to
-end over named pipes. The same commands are what the Windows workflow
+`reb-recorder.exe`, `reb-recording-verify.exe`, `reb-event-producer.exe`
+and `reb-artifact-producer.exe` with a static CRT, runs the portable C++
+test suite (including the recording ring, verifier and recorder-IPC
+tests), and drives the broker, receiver and recorder end to end over
+named pipes. The same commands are what the Windows workflow
 runs on `windows-latest`.
 
 What the port preserves from the POSIX services:
@@ -74,6 +76,26 @@ What the port preserves from the POSIX services:
   space available to the user, and file durability is `FlushFileBuffers`;
   Windows has no directory flush, so directory-entry durability rests on
   NTFS metadata journaling plus those file flushes.
+- **Recorder.** `reb-recorder.exe` serves the same recording contract on
+  the named pipe: ring files are fully allocated file mappings with a
+  protected user-only DACL, the producer waits on the ring wake word with
+  `WaitOnAddress` (`synchronization.lib`, which any target compiling the
+  ring header links) and reads the performance counter through
+  `steady_clock`, and a grant duplicates each ring handle into the client
+  process and sends the handle values as `uint64`s trailing the reply
+  struct. The folder lock is `LockFileEx`, chunk and manifest durability
+  is `FlushFileBuffers` with directory entries on NTFS journaling, the
+  ring-touch fault guard is a vectored exception handler, and the
+  descriptor limit is the CRT table. A mapped ring file cannot be cut or
+  deleted while a view exists, so a sealed ring's blocks return when the
+  recorder ends (or a later recorder removes the leftover) instead of at
+  seal time; the manifest reserve already excludes them. Ctrl+Break (and
+  Ctrl+C, unless `SIGINT` was inherited ignored) stops it, and it ends
+  the recording when the process that started it exits, refusing to serve
+  when that parent cannot be named or opened. The browser side of the
+  grant is not ported: the overlay's recorder client still speaks POSIX
+  descriptors. [The recorder README](../../services/recorder/README.md)
+  has the full list.
 - **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
   with the same drain and stop record as `SIGINT`/`SIGTERM`. The broker's
   capture-stop that leaves the browser running is a named event instead of
@@ -93,9 +115,9 @@ What the port preserves from the POSIX services:
   `CMAKE_PREFIX_PATH` and configure with `-DREB_BUILD_DECODER=ON` to build
   it.
 
-What does not run natively yet: the recorder (its ring is a shared-memory
-file with POSIX locking and signals), the Rust Origin Trace backend, the
-Origin Trace host and launcher, and the Brave overlay transport. A Windows
+What does not run natively yet: the Rust Origin Trace backend, the
+Origin Trace host and launcher, and the Brave overlay transport
+(including its recorder client). A Windows
 session therefore cannot capture from a browser today; the services are
 exercised by the producer programs and the test suite.
 
@@ -257,13 +279,10 @@ The standalone core and services above are ported. These blockers remain:
   exits on non-macOS hosts. The shell uses Swift/AppKit/WKWebView under
   [apps/research-ui/macos](../../apps/research-ui/macos/), `xcrun`, `.app`
   resources and `codesign`. It cannot be rebuilt unchanged as a Windows app.
-- **Recorder:** the recording service and its ring use `mmap`, `flock`,
-  POSIX signals and Unix socket peer credentials
-  ([recorder.cpp](../../src/recording/recorder.cpp),
-  [services/recorder](../../services/recorder/main.cpp)). Its IPC hello is
-  the same local IPC the broker uses, but the ring, drain and stop paths
-  have no Windows implementation yet, so complete/light recording cannot
-  run natively.
+- **Recorder client in the browser:** the recording service itself is
+  ported, but the overlay's recorder client still receives ring
+  descriptors the POSIX way and has no Windows implementation of the
+  duplicated-handle grant, so a page process cannot be handed a ring.
 - **Backend and safe saves:**
   [native_console.rs](../../apps/origin-trace-backend/src/native_console.rs)
   and its modules unconditionally import `std::os::unix`, and its
@@ -342,9 +361,9 @@ The evidence formats, shared web UI, much of the analysis code, the
 standalone services and the Chromium renderer/Mojo design can be reused.
 The remaining staged port:
 
-1. Port the recorder: a Windows ring file (file mapping with the same
-   bounded, fail-closed contract), its locking, drain and stop paths, on
-   the named-pipe IPC that already exists.
+1. Port the browser's recorder client to the duplicated-handle grant
+   (the recorder service, its ring, locking, drain and stop paths are
+   ported; see above).
 2. Port the Rust backend and Console boundaries: process supervision with
    descendant cleanup (job objects), cancellation, profile ownership,
    cooperative saves and safe evidence clearing with Windows ACL and

@@ -1,9 +1,19 @@
 // The recorder service: a process around reb::recording::Recorder with a
 // user-only control socket. See services/recorder/README.md.
-#include <sys/socket.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <tlhelp32.h>
+#else
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../src/recording/recorder_platform.hpp"
 #include "../local_resources.hpp"
 #include "../stop_signal.hpp"
 #include "reb/local_ipc.hpp"
@@ -57,7 +68,12 @@ struct Options final {
   // runs for as long as its session does and is stopped by it; one whose parent
   // is gone (the launcher was killed) has nobody left to stop it, and the
   // browser it records would wait for it for good. Zero: no parent to watch.
-  pid_t parent_pid = 0;
+  std::uint32_t parent_pid = 0;
+#if defined(_WIN32)
+  // A handle on the parent, waited on to learn it is gone: Windows has no
+  // reparenting to notice, and a pid alone could be reused.
+  HANDLE parent_handle = nullptr;
+#endif
 };
 
 void PrintUsage(const char* program) {
@@ -141,6 +157,19 @@ bool InstallSignalHandlers() noexcept {
   // the words the page threads still send while they close. The launcher starts
   // it with SIGINT ignored and only its SIGTERM ends it. An ignored SIGINT stays
   // ignored; a recorder run by hand, with the default, stops on it as before.
+#if defined(_WIN32)
+  // Ctrl+Break is the console stop a process group can be sent on Windows;
+  // it and SIGTERM always end the recorder. SIGINT joins them unless it was
+  // inherited ignored, which the CRT reports as the previous handler.
+  const auto inherited = std::signal(SIGINT, SIG_IGN);
+  if (inherited == SIG_IGN) {
+    return StopSignal::Install({SIGBREAK, SIGTERM});
+  }
+  if (inherited != SIG_ERR) {
+    std::signal(SIGINT, inherited);
+  }
+  return StopSignal::Install({SIGBREAK, SIGINT, SIGTERM});
+#else
   struct sigaction inherited {};
   const bool interrupt_ignored =
       sigaction(SIGINT, nullptr, &inherited) == 0 && inherited.sa_handler == SIG_IGN;
@@ -152,27 +181,67 @@ bool InstallSignalHandlers() noexcept {
   pipe_action.sa_handler = SIG_IGN;
   sigemptyset(&pipe_action.sa_mask);
   return sigaction(SIGPIPE, &pipe_action, nullptr) == 0;
+#endif
 }
 
-bool PeerIsCurrentUser(const int descriptor) noexcept {
-#if defined(__APPLE__)
-  uid_t user_id = 0;
-  gid_t group_id = 0;
-  return getpeereid(descriptor, &user_id, &group_id) == 0 && user_id == geteuid();
-#elif defined(__linux__)
-  struct ucred credentials {};
-  socklen_t size = sizeof(credentials);
-  return getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
-         size == sizeof(credentials) && credentials.uid == geteuid();
+#if defined(_WIN32)
+// The parent process, from a Toolhelp snapshot of the process table: the
+// entry for this process names the one that started it. A handle on the
+// parent is kept, so its exit is waited on rather than its pid re-asked
+// (a pid can be reused by an unrelated process). False when the parent
+// cannot be named or opened: a recorder that cannot watch its parent would
+// outlive its session with nobody to stop it, so it refuses to serve.
+bool WatchParent(Options& options, std::string& error) {
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    error = "cannot list processes to find the recorder's parent (Windows error " +
+            std::to_string(GetLastError()) + ")";
+    return false;
+  }
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  const DWORD own = GetCurrentProcessId();
+  DWORD parent = 0;
+  if (Process32FirstW(snapshot, &entry) != FALSE) {
+    do {
+      if (entry.th32ProcessID == own) {
+        parent = entry.th32ParentProcessID;
+        break;
+      }
+    } while (Process32NextW(snapshot, &entry) != FALSE);
+  }
+  CloseHandle(snapshot);
+  if (parent == 0) {
+    error = "cannot find the process that started the recorder";
+    return false;
+  }
+  options.parent_handle =
+      OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent);
+  if (options.parent_handle == nullptr) {
+    error = "cannot watch the process that started the recorder (Windows error " +
+            std::to_string(GetLastError()) + ")";
+    return false;
+  }
+  options.parent_pid = static_cast<std::uint32_t>(parent);
+  return true;
+}
+#endif
+
+bool ParentIsGone(const Options& options) noexcept {
+#if defined(_WIN32)
+  return options.parent_handle != nullptr &&
+         WaitForSingleObject(options.parent_handle, 0) == WAIT_OBJECT_0;
 #else
-  return false;
+  // A process that loses its parent is adopted by another (launchd, or a
+  // subreaper), so a changed parent is how it knows.
+  return options.parent_pid > 1 && static_cast<std::uint32_t>(getppid()) != options.parent_pid;
 #endif
 }
 
 bool Authenticate(const int descriptor,
                   const std::uint64_t session_id,
                   const reb::LocalIpcToken& expected_token) {
-  if (!PeerIsCurrentUser(descriptor)) {
+  if (!reb::LocalIpcPeerIsCurrentUser(descriptor)) {
     std::cerr << "Recorder connection peer is not the current user\n";
     return false;
   }
@@ -200,7 +269,7 @@ class DescriptorList final {
   DescriptorList& operator=(const DescriptorList&) = delete;
   ~DescriptorList() {
     for (const int descriptor : descriptors_) {
-      close(descriptor);
+      rec::detail::CloseFile(descriptor);
     }
   }
   void Add(const int descriptor) { descriptors_.push_back(descriptor); }
@@ -331,11 +400,10 @@ void AcceptConnections(const int listener,
   while (!StopSignal::Requested() && !recorder.disk_full()) {
     const StopSignal::Wait wait = StopSignal::Readable(listener, 500);
     ReapConnections(connections, false);
-    // A process that loses its parent is adopted by another (launchd, or a
-    // subreaper), so a changed parent is how it knows. It stops as a SIGTERM
-    // would stop it, sent to itself so that the connection threads, which wait on
-    // the same stop, end too: the streams are drained and the manifest closed.
-    if (options.parent_pid > 1 && getppid() != options.parent_pid) {
+    // It stops as a SIGTERM would stop it, sent to itself so that the
+    // connection threads, which wait on the same stop, end too: the streams
+    // are drained and the manifest closed.
+    if (ParentIsGone(options)) {
       std::cerr << "Recorder: the process that started it is gone, so it stops and closes the "
                    "recording\n";
       raise(SIGTERM);
@@ -347,23 +415,25 @@ void AcceptConnections(const int listener,
     if (wait != StopSignal::Wait::kReady) {
       continue;
     }
-    const int raw = accept(listener, nullptr, nullptr);
+    std::string accept_error;
+    const int raw = reb::AcceptLocalIpc(listener, accept_error);
     if (raw < 0) {
-      if (errno != EINTR && errno != EAGAIN) {
-        std::cerr << "Unable to accept a recorder connection: " << std::strerror(errno) << '\n';
+      // A peer that connected and went away before being accepted is a
+      // reason to wait for the next one, not to stop serving.
+      if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) {
+        std::cerr << "Unable to accept a recorder connection: " << accept_error << '\n';
       }
       continue;
     }
-    const timeval handshake{kHandshakeSeconds, 0};
-    static_cast<void>(setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &handshake, sizeof(handshake)));
+    std::string timeout_error;
+    static_cast<void>(reb::SetLocalIpcTimeouts(raw, kHandshakeSeconds * 1000, -1, timeout_error));
     if (connections.size() >= kMaxConnections ||
         !Authenticate(raw, options.recorder.session_id, token)) {
-      close(raw);
+      reb::CloseLocalIpc(raw);
       continue;
     }
     // A trusted connection stays idle for as long as no page process starts.
-    const timeval none{};
-    static_cast<void>(setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none)));
+    static_cast<void>(reb::SetLocalIpcTimeouts(raw, 0, -1, timeout_error));
     auto entry = std::make_unique<Connection>();
     Connection* const raw_entry = entry.get();
     // The thread owns the descriptor from here.
@@ -412,7 +482,9 @@ int Report(const rec::RecorderResult& result) {
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if !defined(_WIN32)
   umask(S_IRWXG | S_IRWXO);
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     PrintUsage(argv[0]);
@@ -425,7 +497,15 @@ int main(const int argc, char* argv[]) {
   if (options.recover_only) {
     options.recorder.end_grace_ms = 0;
   } else {
-    options.parent_pid = getppid();
+#if defined(_WIN32)
+    std::string parent_error;
+    if (!WatchParent(options, parent_error)) {
+      std::cerr << "Unable to start the recorder: " << parent_error << '\n';
+      return kExitError;
+    }
+#else
+    options.parent_pid = static_cast<std::uint32_t>(getppid());
+#endif
   }
 
   std::string error;

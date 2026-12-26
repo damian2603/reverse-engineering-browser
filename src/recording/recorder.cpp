@@ -1,26 +1,14 @@
 #include "reb/recorder.hpp"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#if defined(__APPLE__)
-#include <sys/syslimits.h>
-#endif
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cstdio>
+#include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <iostream>
-#include <iterator>
-#include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "fault_guard.hpp"
 #include "recorder_internal.hpp"
@@ -87,29 +75,26 @@ std::int64_t SteadyNowNs() noexcept {
       .count();
 }
 
-bool MakeDirectory(const std::string& path, std::string& error) {
-  if (mkdir(path.c_str(), 0700) == 0) {
-    return true;
-  }
-  struct stat info {};
-  if (errno == EEXIST && stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) {
-    // A folder someone else made, or an older one, is as private as the rest.
-    if (info.st_uid == geteuid() && (info.st_mode & 0077) != 0) {
-      static_cast<void>(chmod(path.c_str(), 0700));
-    }
-    return true;
-  }
-  error = "cannot create " + path + ": " + std::strerror(errno);
-  return false;
-}
-
 std::string ReadWholeFile(const std::string& path, bool& found) {
-  std::ifstream file(path, std::ios::binary);
-  found = file.good();
+  const int descriptor = detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kRead});
+  found = descriptor >= 0;
   if (!found) {
     return {};
   }
-  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  std::string text;
+  char buffer[8192];
+  for (;;) {
+    const std::ptrdiff_t count = detail::ReadSome(descriptor, buffer, sizeof(buffer));
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count <= 0) {
+      break;
+    }
+    text.append(buffer, static_cast<std::size_t>(count));
+  }
+  detail::CloseFile(descriptor);
+  return text;
 }
 
 // `<number>.ring` -> number.
@@ -135,10 +120,8 @@ Recorder::~Recorder() {
   struct CloseLock final {
     int& descriptor;
     ~CloseLock() {
-      if (descriptor >= 0) {
-        close(descriptor);
-        descriptor = -1;
-      }
+      detail::CloseFile(descriptor);
+      descriptor = -1;
     }
   } close_lock{lock_descriptor_};
   stop_drain_.store(true);
@@ -190,22 +173,25 @@ bool Recorder::Start(std::string& error) {
   detail::FaultGuard::Install();
 #endif
   rings_directory_ = options_.directory + "/rings";
-  if (!MakeDirectory(options_.directory, error) || !MakeDirectory(rings_directory_, error) ||
-      !MakeDirectory(options_.directory + "/streams", error)) {
+  if (!detail::MakeDirectoryUserOnly(options_.directory, error) ||
+      !detail::MakeDirectoryUserOnly(rings_directory_, error) ||
+      !detail::MakeDirectoryUserOnly(options_.directory + "/streams", error)) {
     return false;
   }
   // One recorder at a time over a recording. Two would drain the same rings.
-  lock_descriptor_ = open((options_.directory + "/" + kRecorderLockName).c_str(),
-                          O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+  lock_descriptor_ = detail::OpenFile(
+      options_.directory + "/" + kRecorderLockName,
+      detail::OpenOptions{detail::FileAccess::kReadWrite, /*create=*/true, /*exclusive=*/false,
+                          /*truncate=*/false, /*no_follow=*/true});
   if (lock_descriptor_ < 0) {
     error = std::string("cannot open the recorder lock: ") + std::strerror(errno);
     return false;
   }
-  if (flock(lock_descriptor_, LOCK_EX | LOCK_NB) != 0) {
-    error = errno == EWOULDBLOCK
+  if (const int locked = detail::LockFileExclusive(lock_descriptor_); locked != 0) {
+    error = locked == EWOULDBLOCK
                 ? "another recorder is storing into " + options_.directory
-                : std::string("cannot lock the recorder lock: ") + std::strerror(errno);
-    close(lock_descriptor_);
+                : std::string("cannot lock the recorder lock: ") + std::strerror(locked);
+    detail::CloseFile(lock_descriptor_);
     lock_descriptor_ = -1;
     return false;
   }
@@ -213,10 +199,11 @@ bool Recorder::Start(std::string& error) {
   // volume. Released only for that.
   {
     const std::string path = options_.directory + "/reserve.bin";
-    const int descriptor = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    const int descriptor = detail::OpenFile(
+        path, detail::OpenOptions{detail::FileAccess::kReadWrite, /*create=*/true});
     if (descriptor >= 0) {
       static_cast<void>(detail::Preallocate(descriptor, kReserveFileBytes));
-      close(descriptor);
+      detail::CloseFile(descriptor);
     }
   }
   // What an earlier recorder of this recording had already sealed.
@@ -248,14 +235,16 @@ bool Recorder::Start(std::string& error) {
       }
     }
   }
-  if (DIR* directory = opendir(rings_directory_.c_str())) {
-    while (const dirent* entry = readdir(directory)) {
-      std::uint64_t number = 0;
-      if (RingFileNumber(entry->d_name, number)) {
-        highest = std::max(highest, number);
+  {
+    std::vector<std::string> names;
+    if (detail::ListDirectory(rings_directory_, names)) {
+      for (const std::string& name : names) {
+        std::uint64_t number = 0;
+        if (RingFileNumber(name, number)) {
+          highest = std::max(highest, number);
+        }
       }
     }
-    closedir(directory);
   }
   next_stream_ = highest + 1;
   started_ = true;
@@ -269,18 +258,17 @@ bool Recorder::Start(std::string& error) {
 }
 
 void Recorder::AdoptRings() {
-  DIR* directory = opendir(rings_directory_.c_str());
-  if (directory == nullptr) {
+  std::vector<std::string> names;
+  if (!detail::ListDirectory(rings_directory_, names)) {
     return;
   }
   std::vector<std::uint64_t> numbers;
-  while (const dirent* entry = readdir(directory)) {
+  for (const std::string& name : names) {
     std::uint64_t number = 0;
-    if (RingFileNumber(entry->d_name, number)) {
+    if (RingFileNumber(name, number)) {
       numbers.push_back(number);
     }
   }
-  closedir(directory);
   std::sort(numbers.begin(), numbers.end());
   // Producers read the heartbeat and the state of their ring, and give up when
   // a recorder that died stays silent for 10 seconds. A recorder started again
@@ -295,28 +283,28 @@ void Recorder::AdoptRings() {
                     [number](const StreamRecord& record) { return record.stream == number; });
     if (sealed_before) {
       // Sealed and listed, but the recorder died before it removed the file.
-      unlink(path.c_str());
+      // On Windows the removal also fails while a producer still maps it;
+      // the file then stays for the next recorder to remove, and the sealed
+      // record in the manifest is what counts either way.
+      detail::RemoveFile(path);
       continue;
     }
-    const int descriptor = open(path.c_str(), O_RDWR | O_CLOEXEC);
-    struct stat info {};
-    if (descriptor < 0 || fstat(descriptor, &info) != 0) {
-      if (descriptor >= 0) {
-        close(descriptor);
-      }
+    const int descriptor =
+        detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kReadWrite});
+    detail::FileInfo info;
+    if (descriptor < 0 || !detail::StatDescriptor(descriptor, info)) {
+      detail::CloseFile(descriptor);
       AddReason("ring " + std::to_string(number) +
                 " could not be opened when the recorder started");
       continue;
     }
-    const auto bytes = static_cast<std::size_t>(info.st_size);
-    void* map = bytes >= kRingHeaderBytes
-                    ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0)
-                    : MAP_FAILED;
-    close(descriptor);
+    const auto bytes = static_cast<std::size_t>(info.size);
+    void* map = bytes >= kRingHeaderBytes ? detail::MapFile(descriptor, bytes) : nullptr;
+    detail::CloseFile(descriptor);
     auto stream = std::make_shared<Stream>();
     stream->number = number;
     stream->ring_path = path;
-    if (map == MAP_FAILED) {
+    if (map == nullptr) {
       AddReason("ring " + std::to_string(number) + " is too short to be a ring");
       continue;
     }
@@ -329,17 +317,39 @@ void Recorder::AdoptRings() {
       continue;
     }
     const RingConsumer consumer(stream->view);
+    std::uint32_t ring_process_id = 0;
+    std::uint64_t ring_finished = 0;
+    std::uint32_t ring_producer_state = kProducerFree;
     // A recorder that stopped said so in every ring it kept; this one stores.
     if (!detail::FaultGuard::Run([&] {
           const RingHeader& header = stream->view.header();
-          const std::uint32_t process_id = header.process_id.load(std::memory_order_acquire);
-          if (Claimed(process_id)) {
-            stream->NoteClaim(header, process_id);
+          ring_process_id = header.process_id.load(std::memory_order_acquire);
+          ring_finished = header.finished.load(std::memory_order_acquire);
+          ring_producer_state = header.producer_state.load(std::memory_order_acquire);
+          if (Claimed(ring_process_id)) {
+            stream->NoteClaim(header, ring_process_id);
           }
           consumer.SetRecorderState(kRecorderStoring);
           consumer.Beat(RingClockNs());
         })) {
       AddReason("ring " + std::to_string(number) + " could not be read when the recorder started");
+      continue;
+    }
+    if (ring_process_id == kProcessRetired) {
+      // A ring an earlier recorder retired unclaimed and could not remove
+      // (on Windows a producer still mapping it keeps the file). It holds no
+      // stream, so it goes now. One that holds words, or that the earlier
+      // manifest listed as writing, was claimed and then made to look
+      // retired: that is a stream nobody can vouch for, and it is named
+      // instead of silently dropped.
+      stream->Unmap();
+      if (ring_finished == 0 && ring_producer_state == kProducerFree &&
+          previous_chunks_.count(number) == 0) {
+        detail::RemoveFile(path);
+      } else {
+        AddReason("ring " + std::to_string(number) +
+                  " says no thread claimed it but holds words, so the stream it held is missing");
+      }
       continue;
     }
     {
@@ -397,7 +407,9 @@ std::shared_ptr<Stream> Recorder::CreateRing(const std::uint64_t owner,
   }
   const std::string path = rings_directory_ + "/" + std::to_string(number) + ".ring";
   const std::uint64_t bytes = RingView::FileBytes(capacity);
-  const int descriptor = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  const int descriptor =
+      detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kReadWrite, /*create=*/true,
+                                                 /*exclusive=*/true});
   if (descriptor < 0) {
     error = "cannot create " + path + ": " + std::strerror(errno);
     return nullptr;
@@ -408,19 +420,18 @@ std::shared_ptr<Stream> Recorder::CreateRing(const std::uint64_t owner,
   if (allocated != 0) {
     error = "cannot allocate " + std::to_string(bytes) + " bytes for " + path + ": " +
             std::strerror(allocated);
-    close(descriptor);
-    unlink(path.c_str());
+    detail::CloseFile(descriptor);
+    detail::RemoveFile(path);
     if (allocated == ENOSPC || allocated == EDQUOT) {
       error = "no space left: " + error;
     }
     return nullptr;
   }
-  void* map = mmap(nullptr, static_cast<std::size_t>(bytes), PROT_READ | PROT_WRITE, MAP_SHARED,
-                   descriptor, 0);
-  if (map == MAP_FAILED) {
+  void* map = detail::MapFile(descriptor, static_cast<std::size_t>(bytes));
+  if (map == nullptr) {
     error = "cannot map " + path + ": " + std::strerror(errno);
-    close(descriptor);
-    unlink(path.c_str());
+    detail::CloseFile(descriptor);
+    detail::RemoveFile(path);
     return nullptr;
   }
   RingView::Initialize(map, capacity, number, options_.session_id, RingClockNs());
@@ -433,15 +444,19 @@ std::shared_ptr<Stream> Recorder::CreateRing(const std::uint64_t owner,
   stream->map_bytes = static_cast<std::size_t>(bytes);
   if (!stream->view.Attach(map, static_cast<std::size_t>(bytes))) {
     error = "a ring this recorder just made does not validate";
-    close(descriptor);
-    unlink(path.c_str());
+    // Unmapped first: a mapped file cannot be removed on Windows.
+    stream->Unmap();
+    detail::CloseFile(descriptor);
+    detail::RemoveFile(path);
     return nullptr;
   }
   std::string directory_error;
-  if (!MakeDirectory(StreamDirectoryPath(options_.directory, number), directory_error)) {
+  if (!detail::MakeDirectoryUserOnly(StreamDirectoryPath(options_.directory, number),
+                                     directory_error)) {
     error = directory_error;
-    close(descriptor);
-    unlink(path.c_str());
+    stream->Unmap();
+    detail::CloseFile(descriptor);
+    detail::RemoveFile(path);
     return nullptr;
   }
   stream->writer = std::make_unique<ChunkWriter>(options_.directory, number);
@@ -667,16 +682,22 @@ void Recorder::Release(const std::uint64_t owner, const bool unused) {
                    streams_.end());
   }
   for (const auto& stream : dropped) {
-    unlink(stream->ring_path.c_str());
-    rmdir(StreamDirectoryPath(options_.directory, stream->number).c_str());
+    // Closed to claims by the compare-and-swap above, so the mapping is no
+    // longer needed; dropping it first is what lets the file go on Windows,
+    // where a mapped file cannot be removed. A producer still mapping it
+    // keeps the file, and a later recorder removes the retired ring then.
+    stream->Unmap();
+    detail::RemoveFile(stream->ring_path);
+    detail::RemoveDirectory(StreamDirectoryPath(options_.directory, stream->number));
   }
 }
 
 void Recorder::RetireUnclaimed(const std::vector<std::shared_ptr<Stream>>& streams) {
   for (const auto& stream : streams) {
     if (!stream->sealed.load() && RetireIfFree(*stream)) {
-      unlink(stream->ring_path.c_str());
-      rmdir(StreamDirectoryPath(options_.directory, stream->number).c_str());
+      stream->Unmap();
+      detail::RemoveFile(stream->ring_path);
+      detail::RemoveDirectory(StreamDirectoryPath(options_.directory, stream->number));
     }
   }
 }
@@ -737,37 +758,11 @@ bool Recorder::Touch(Stream& stream, const std::function<void()>& work) {
 }
 
 void Recorder::RaiseDescriptorLimit() {
-  // Two descriptors for each stream (the chunk being written and the copy the
-  // commit thread syncs) and the files of the recorder itself.
-  constexpr rlim_t kOwnDescriptors = 128;
-  const rlim_t wanted = rlim_t{options_.max_rings} * 2 + kOwnDescriptors;
-  struct rlimit limit {};
-  if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-    return;
+  const std::uint32_t allowed = detail::DescriptorLimitForRings(options_.max_rings, limit_note_);
+  if (allowed < options_.max_rings) {
+    options_.max_rings = allowed;
+    Log("limited to " + std::to_string(options_.max_rings) + " rings" + limit_note_);
   }
-  if (limit.rlim_cur < wanted) {
-    rlim_t ceiling = limit.rlim_max;
-#ifdef OPEN_MAX
-    // macOS refuses a soft limit above OPEN_MAX, whatever the hard limit says.
-    ceiling = std::min<rlim_t>(ceiling, OPEN_MAX);
-#endif
-    if (ceiling > limit.rlim_cur) {
-      struct rlimit raised = limit;
-      raised.rlim_cur = std::min(wanted, ceiling);
-      if (setrlimit(RLIMIT_NOFILE, &raised) == 0) {
-        limit = raised;
-      }
-    }
-  }
-  if (limit.rlim_cur >= wanted) {
-    return;
-  }
-  const rlim_t usable =
-      limit.rlim_cur > kOwnDescriptors + 2 ? (limit.rlim_cur - kOwnDescriptors) / 2 : 1;
-  limit_note_ = " (the limit of " + std::to_string(limit.rlim_cur) +
-                " open files lets the recorder keep " + std::to_string(usable) + ")";
-  options_.max_rings = static_cast<std::uint32_t>(std::min<rlim_t>(options_.max_rings, usable));
-  Log("limited to " + std::to_string(options_.max_rings) + " rings" + limit_note_);
 }
 
 Manifest Recorder::BuildManifest(const bool closed,
@@ -904,12 +899,15 @@ bool Recorder::WriteManifestFile(const Manifest& manifest, std::string& error) {
   const std::string temporary = final_path + ".tmp";
   bool released_reserve = false;
   for (;;) {
-    const int descriptor = open(temporary.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    const int descriptor =
+        detail::OpenFile(temporary, detail::OpenOptions{detail::FileAccess::kWrite, /*create=*/true,
+                                                        /*exclusive=*/false, /*truncate=*/true});
     int failure = descriptor < 0 ? errno : 0;
     if (descriptor >= 0) {
       std::size_t done = 0;
       while (done < text.size()) {
-        const ssize_t written = write(descriptor, text.data() + done, text.size() - done);
+        const std::ptrdiff_t written =
+            detail::WriteSome(descriptor, text.data() + done, text.size() - done);
         if (written < 0) {
           if (errno == EINTR) {
             continue;
@@ -917,19 +915,23 @@ bool Recorder::WriteManifestFile(const Manifest& manifest, std::string& error) {
           failure = errno;
           break;
         }
+        if (written == 0) {
+          failure = EIO;
+          break;
+        }
         done += static_cast<std::size_t>(written);
       }
       if (failure == 0) {
-        failure = detail::FullSync(descriptor, options_.full_sync);
+        failure = detail::SyncDescriptor(descriptor, options_.full_sync);
       }
-      close(descriptor);
+      detail::CloseFile(descriptor);
     }
     // The replace needs room too: a volume with a megabyte free can refuse it
     // after the temporary file was written. It is retried like a write.
     const char* failed_step = "cannot write the manifest: ";
     if (failure == 0) {
-      failure = (options_.rename ? options_.rename(temporary.c_str(), final_path.c_str())
-                                 : rename(temporary.c_str(), final_path.c_str())) == 0
+      failure = (options_.rename ? options_.rename(temporary.c_str(), final_path.c_str()) == 0
+                                 : detail::RenameReplace(temporary, final_path))
                     ? 0
                     : errno;
       failed_step = "cannot replace the manifest: ";
@@ -937,7 +939,7 @@ bool Recorder::WriteManifestFile(const Manifest& manifest, std::string& error) {
     if (failure == 0) {
       break;
     }
-    unlink(temporary.c_str());
+    detail::RemoveFile(temporary);
     if ((failure == ENOSPC || failure == EDQUOT) && !released_reserve) {
       // The one use of the space kept back for this: the manifest that says the
       // disk is full has to be written onto a full disk. Nothing else may take
@@ -958,7 +960,7 @@ bool Recorder::WriteManifestFile(const Manifest& manifest, std::string& error) {
         amended.incomplete.push_back(reason);
       }
       text = ManifestToJson(amended);
-      unlink((options_.directory + "/reserve.bin").c_str());
+      detail::RemoveFile(options_.directory + "/reserve.bin");
       Trace("reserve-released");
       continue;
     }
@@ -970,11 +972,7 @@ bool Recorder::WriteManifestFile(const Manifest& manifest, std::string& error) {
     error = std::string(failed_step) + std::strerror(failure);
     return false;
   }
-  const int directory = open(options_.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (directory >= 0) {
-    static_cast<void>(detail::FullSync(directory, options_.full_sync));
-    close(directory);
-  }
+  detail::SyncDirectory(options_.directory, options_.full_sync);
   return true;
 }
 
@@ -1005,12 +1003,13 @@ void Recorder::RetireStreams(const std::vector<std::shared_ptr<Stream>>& sealed)
     // last manifest needs.
     stream->KeepHeaderOnly();
     if (WordsAreFinal(*stream)) {
-      // Best effort: a ring that stays whole costs only the volume's blocks. The
-      // result is kept because GCC does not take a void cast of `truncate`.
-      [[maybe_unused]] const int cut =
-          truncate(stream->ring_path.c_str(), static_cast<off_t>(kRingHeaderBytes));
+      // Best effort: a ring that stays whole costs only the volume's blocks.
+      // On Windows the cut and the removal both fail while the ring is
+      // mapped (the whole view stays, see KeepHeaderOnly), so the blocks
+      // come back when the recorder ends; Finish removes what it can then.
+      static_cast<void>(detail::TruncatePath(stream->ring_path, kRingHeaderBytes));
     }
-    unlink(stream->ring_path.c_str());
+    detail::RemoveFile(stream->ring_path);
     Trace("ring-unlinked:" + std::to_string(stream->number));
   }
 }
@@ -1035,7 +1034,7 @@ void Recorder::SyncFiles() {
   }
   for (const auto& file : files) {
     if (file->dirty.exchange(false, std::memory_order_acq_rel)) {
-      const int error = detail::FullSync(file->descriptor, options_.full_sync);
+      const int error = detail::SyncDescriptor(file->descriptor, options_.full_sync);
       if (error != 0) {
         AddReason(std::string("a chunk file could not be synced to the drive: ") +
                   std::strerror(error));
@@ -1100,9 +1099,9 @@ void Recorder::HeartbeatLoop() {
       }
       // A page can shorten its own ring file; the ring is then no longer one the
       // recorder can read, and finding out here is cheaper than by the fault.
-      struct stat info {};
-      if (stat(stream->ring_path.c_str(), &info) == 0 &&
-          static_cast<std::size_t>(info.st_size) < stream->map_bytes) {
+      detail::FileInfo info;
+      if (detail::StatPath(stream->ring_path, info) &&
+          static_cast<std::size_t>(info.size) < stream->map_bytes) {
         if (!stream->faulted.exchange(true)) {
           AddReason("stream " + std::to_string(stream->number) +
                     ": its ring file was shortened, so the words after the last ones stored are "
@@ -1196,7 +1195,16 @@ RecorderResult Recorder::Finish() {
     Trace("manifest-durable");
     RetireStreams(sealed);
     result.closed = all_sealed;
-    unlink((options_.directory + "/reserve.bin").c_str());
+    detail::RemoveFile(options_.directory + "/reserve.bin");
+    // The manifest is final and `unserved_threads` has been counted into
+    // it, so the retired rings' mappings can go and their files with them.
+    // On POSIX they were unlinked when they retired; on Windows a mapped
+    // ring file could not be removed until now. One a producer still maps
+    // stays for a later recorder, which removes it as sealed or retired.
+    for (const auto& stream : retired_streams_) {
+      stream->Unmap();
+      detail::RemoveFile(stream->ring_path);
+    }
   } else {
     Log(error);
     manifest.closed = false;

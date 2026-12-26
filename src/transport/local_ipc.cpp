@@ -790,6 +790,37 @@ bool LocalIpcPeerIsCurrentUser(const int descriptor) noexcept {
 #endif
 }
 
+std::uint32_t LocalIpcPeerProcessId(const int descriptor) noexcept {
+#if defined(_WIN32)
+  PipeConnection* const connection = FindConnection(descriptor);
+  ULONG process_id = 0;
+  if (connection == nullptr ||
+      GetNamedPipeClientProcessId(connection->handle, &process_id) == FALSE) {
+    return 0;
+  }
+  return static_cast<std::uint32_t>(process_id);
+#elif defined(__linux__)
+  struct ucred credentials {};
+  socklen_t size = sizeof(credentials);
+  if (getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 ||
+      size != sizeof(credentials) || credentials.pid <= 0) {
+    return 0;
+  }
+  return static_cast<std::uint32_t>(credentials.pid);
+#elif defined(LOCAL_PEERPID)
+  pid_t process_id = 0;
+  socklen_t size = sizeof(process_id);
+  if (getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &process_id, &size) != 0 ||
+      size != sizeof(process_id) || process_id <= 0) {
+    return 0;
+  }
+  return static_cast<std::uint32_t>(process_id);
+#else
+  static_cast<void>(descriptor);
+  return 0;
+#endif
+}
+
 bool LocalIpcReadableNow(const int descriptor, bool& failed) noexcept {
   failed = false;
 #if defined(_WIN32)

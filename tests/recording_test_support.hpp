@@ -10,10 +10,6 @@
 // is stored before `finished` counts it, and the new in-progress word holds
 // `kEmptyBits` before it is published.
 
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -26,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/recording/recorder_platform.hpp"
 #include "components/reverse_engineering_browser/common/native_recording_ring.h"
 
 namespace reb::recording::test {
@@ -347,19 +344,18 @@ struct MappedRing {
   ~MappedRing() { Unmap(); }
   void Unmap() {
     if (base != nullptr) {
-      munmap(base, bytes);
+      detail::UnmapFile(base, bytes);
       base = nullptr;
     }
   }
   [[nodiscard]] bool Map(const int descriptor) {
-    struct stat info {};
-    if (fstat(descriptor, &info) != 0) {
+    detail::FileInfo info;
+    if (!detail::StatDescriptor(descriptor, info)) {
       return false;
     }
-    bytes = static_cast<std::size_t>(info.st_size);
-    base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
-    if (base == MAP_FAILED) {
-      base = nullptr;
+    bytes = static_cast<std::size_t>(info.size);
+    base = detail::MapFile(descriptor, bytes);
+    if (base == nullptr) {
       return false;
     }
     return view.Attach(base, bytes);

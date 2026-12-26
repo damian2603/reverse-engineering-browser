@@ -74,6 +74,13 @@ static_assert(alignof(LocalIpcHello) == 8);
 // cannot prove it, so an unverifiable peer is refused, never assumed.
 [[nodiscard]] bool LocalIpcPeerIsCurrentUser(int descriptor) noexcept;
 
+// The process id of the connected peer, or 0 when the platform cannot prove
+// it. The recorder needs it on Windows to duplicate ring handles into the
+// browser process (there is no SCM_RIGHTS on a named pipe); on POSIX it is
+// the peer credential's pid where the platform gives one. A pid is a name,
+// not a proof: callers still authenticate the peer and check its user.
+[[nodiscard]] std::uint32_t LocalIpcPeerProcessId(int descriptor) noexcept;
+
 // Whether a connection has bytes (or end of stream) to read, or a listener
 // has a connection to accept, without waiting. `failed` distinguishes a
 // broken endpoint from a merely quiet one.

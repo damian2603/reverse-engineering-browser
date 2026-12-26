@@ -67,7 +67,9 @@ therefore ends with that shell.
   `main_rings` large and `worker_rings` small ring files for a page process. The
   recorder creates them, preallocates every byte so that a page storing into one
   can never fault for want of disk, and sends the descriptors with `SCM_RIGHTS`
-  (up to 16 per request, [protocol header](../../browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_recording_protocol.h)).
+  (up to 16 per request, [protocol header](../../browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_recording_protocol.h);
+  on Windows as handle values duplicated into the browser process, trailing
+  the reply).
   A thread claims a ring with one compare-and-swap in the ring itself, so no
   message is sent when a worker starts. Rings no thread claimed are removed when
   their process is released or the recording ends. A release is sent and not
@@ -169,6 +171,61 @@ ring that could not be created, a thread that found no free ring (counted in the
 ring header), a stream still running when the recorder stopped, a damaged chunk
 file.
 
+## On Windows
+
+The recorder and the verifier build with the CMake route
+(`reb-recorder.exe`, `reb-recording-verify.exe`; see
+[the Windows build guide](../../docs/development/windows-linux-build.md)).
+The contract above is unchanged; the mechanisms differ where Windows does:
+
+- `--socket` names a named pipe derived from the path, as the broker's
+  does; no socket file appears, so whoever starts the recorder waits for
+  its listening line. The peer must still prove it is the current user
+  (named-pipe impersonation) and carry the token hello.
+- A grant duplicates each ring handle into the browser process
+  (`DuplicateHandle`, which needs the client's process id from the pipe)
+  and sends the handle values, valid in the browser alone, as `uint64`s
+  trailing the reply struct. A peer whose process cannot be opened for
+  duplication is refused rather than answered without its rings.
+- Ring files are file mappings (`CreateFileMappingW`/`MapViewOfFile`),
+  created with a protected user-only DACL and fully allocated before they
+  are handed out. The producer waits on the ring's wake word with
+  `WaitOnAddress` (a target compiling the ring header links
+  `synchronization.lib`) and the heartbeat clock is the performance
+  counter both sides read through `steady_clock`.
+- A mapped file cannot be truncated or deleted while a view of it exists,
+  so the page-truncates-its-ring attack mostly fails in the page. The
+  fault guard is still installed, as a vectored exception handler for an
+  in-page error or access violation inside a ring touch. The other side
+  of the same rule: a sealed ring's file cannot be cut or removed while
+  the recorder keeps its header mapped for `unserved_threads` (a view
+  cannot be partly unmapped, so the whole ring stays mapped), and its
+  blocks come back when the recorder ends. `Finish` unmaps and removes
+  what it can; a ring a producer still maps stays for a later recorder,
+  which removes it as sealed or retired. The disk reserve is measured
+  against free space that already excludes those blocks, so the manifest
+  reserve is not spent by them.
+- The folder lock is a `LockFileEx` lock on `recorder.lock`; chunk and
+  manifest durability is `FlushFileBuffers`, and the directory entry of a
+  replaced manifest rests on NTFS journaling, as there is no directory
+  flush. The descriptor limit is the CRT table (`_setmaxstdio`, at most
+  8192), raised to what `--max-rings` needs and clamping it the same way.
+- Ctrl+Break and `SIGTERM` end the recorder; Ctrl+C does too unless
+  `SIGINT` was inherited ignored, which stays ignored as on POSIX. The
+  parent watch holds a handle on the process that started it (found from
+  a Toolhelp snapshot) and ends the recording when that process exits; a
+  recorder that cannot name or open its parent refuses to serve rather
+  than outlive its session. `--recover-only` watches no parent.
+- A recording folder that already exists is used only when nobody but the
+  current user (and SYSTEM/Administrators) can write it; a wider folder
+  is refused instead of tightened.
+
+The browser side of this is not ported yet: the overlay's recorder client
+still speaks POSIX descriptors, so a Windows session cannot capture until
+it learns the duplicated-handle reply. The recorder itself is exercised
+by `tests/recording_ipc_test.cpp` and `tests/windows_e2e.py` in Windows
+CI.
+
 ## Check a recording
 
 ```sh
@@ -191,7 +248,10 @@ say, are in
 
 ## Tests
 
-`make check` and `make sanitize` run four programs:
+`make check` and `make sanitize` run five programs (the ring, verifier
+and recorder-IPC tests also run under CMake on Windows; the transport
+and hardening tests spawn and signal processes the POSIX way and stay
+with the Makefile gate):
 
 - `tests/recording_ring_test.cpp`: ring layout offsets, claims, wrap, waiting
   and giving up (silent heartbeat, 10 second bound, recorder stopped, no
@@ -211,6 +271,10 @@ say, are in
   progress, coverage and record shapes; what is not complete (no stream, an
   ended stream without its `stream_end`, a short chunk before the last, a
   stream listed twice) and which stray names are ignored.
+- `tests/recording_ipc_test.cpp`: a grant over the control connection in
+  one process (descriptors by `SCM_RIGHTS` on POSIX, duplicated handles on
+  Windows), producers writing through the granted rings, and a finished
+  recording the verifier finds whole.
 - `tests/recording_hardening_test.cpp`: a hostile or unlucky page and a hostile
   host. No page claims a ring; a ring claimed after the recorder gave it up;
   `unserved_threads` of rings already sealed; counters that run backward or

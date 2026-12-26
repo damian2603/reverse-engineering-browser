@@ -4,8 +4,6 @@
 // Types the recorder's sources share: the open chunk of a stream, the files the
 // commit thread syncs, and one stream's state. Not part of the public interface.
 
-#include <sys/types.h>
-
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -18,6 +16,7 @@
 #include "components/reverse_engineering_browser/common/native_recording_ring.h"
 #include "reb/recorder.hpp"
 #include "reb/recording_format.hpp"
+#include "recorder_platform.hpp"
 
 namespace reb::recording::detail {
 
@@ -41,16 +40,6 @@ struct SyncFile final {
 [[nodiscard]] inline bool Claimed(const std::uint32_t process_id) noexcept {
   return process_id != 0 && process_id != kProcessRetired;
 }
-
-// Flushes a file to the drive: F_FULLFSYNC on macOS, which fsync does not do,
-// and fsync elsewhere. Returns an errno value or 0.
-[[nodiscard]] int FullSync(int descriptor, bool full) noexcept;
-// Reserves `bytes` for a file so that storing into it later cannot fail for
-// want of space. Returns an errno value or 0.
-[[nodiscard]] int Preallocate(int descriptor, std::uint64_t bytes) noexcept;
-// Whether the process behind `pid` has exited, a zombie included.
-[[nodiscard]] bool ProcessGone(std::uint32_t pid) noexcept;
-[[nodiscard]] std::uint64_t FreeBytesOf(const std::string& path);
 
 // The chunk files of one stream, written in order. One thread uses it.
 class ChunkWriter final {

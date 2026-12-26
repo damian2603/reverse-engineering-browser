@@ -13,7 +13,11 @@
 
 namespace reb::recording {
 
-// Sends a reply with `descriptors` as SCM_RIGHTS in the same message.
+// Sends a reply with one descriptor per ring in it. On POSIX the descriptors
+// travel as SCM_RIGHTS ancillary data of the same message. On Windows a named
+// pipe has no ancillary data, so each ring handle is duplicated into the
+// client process and its value, valid in the client alone, trails the reply
+// struct as a uint64; `reply.ring_count` of them follow, in ring order.
 [[nodiscard]] bool SendReply(int socket,
                              const RecorderReply& reply,
                              const std::vector<int>& descriptors,

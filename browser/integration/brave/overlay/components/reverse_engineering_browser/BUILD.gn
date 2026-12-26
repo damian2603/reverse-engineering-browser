@@ -186,6 +186,12 @@ component("renderer_sink") {
     "//crypto",
     "//v8",
   ]
+
+  if (is_win) {
+    # native_recording_ring.h waits on a ring word with WaitOnAddress and
+    # wakes it with WakeByAddressAll, which live in synchronization.lib.
+    libs = [ "synchronization.lib" ]
+  }
 }
 
 # Linked by content (Chromium patches 0025, 0034, 0078 and 0084) and by the

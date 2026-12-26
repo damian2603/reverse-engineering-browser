@@ -45,7 +45,8 @@ RECORDING_RING_TEST := $(BUILD_DIR)/tests/recording-ring-test
 RECORDING_TRANSPORT_TEST := $(BUILD_DIR)/tests/recording-transport-test
 RECORDING_VERIFY_TEST := $(BUILD_DIR)/tests/recording-verify-test
 RECORDING_HARDENING_TEST := $(BUILD_DIR)/tests/recording-hardening-test
-NATIVE_TEST_BINARIES := $(LOCAL_IPC_TEST_BINARY) $(RECORDING_RING_TEST) $(RECORDING_TRANSPORT_TEST) $(RECORDING_VERIFY_TEST) $(RECORDING_HARDENING_TEST) $(ARTIFACT_TEST_BINARY) $(EVENT_TEST_BINARY) $(EVENT_BROKER_TEST_BINARY) $(VM_DISPATCH_TEST_BINARY) $(OWNED_REGISTER_SAMPLER_TEST) $(PAGE_GUEST_SAMPLER_TEST) $(NATIVE_GUEST_TEST) $(JS_DISPATCH_TEST) $(NETWORK_REQUEST_TEST) $(NETWORK_SCOPE_TEST) $(TAB_LINK_TEST) $(WEBSOCKET_TEST) $(JS_INVOCATION_TEST) $(REQUEST_STACK_TEST) $(DEBUGGER_OBSERVATION_TEST) $(DEBUGGER_PAUSE_WIRE_TEST) $(NATIVE_CONSOLE_DOCUMENT_START_TEST) $(NATIVE_CONSOLE_TURN_TEST)
+RECORDING_IPC_TEST := $(BUILD_DIR)/tests/recording-ipc-test
+NATIVE_TEST_BINARIES := $(LOCAL_IPC_TEST_BINARY) $(RECORDING_RING_TEST) $(RECORDING_TRANSPORT_TEST) $(RECORDING_VERIFY_TEST) $(RECORDING_HARDENING_TEST) $(RECORDING_IPC_TEST) $(ARTIFACT_TEST_BINARY) $(EVENT_TEST_BINARY) $(EVENT_BROKER_TEST_BINARY) $(VM_DISPATCH_TEST_BINARY) $(OWNED_REGISTER_SAMPLER_TEST) $(PAGE_GUEST_SAMPLER_TEST) $(NATIVE_GUEST_TEST) $(JS_DISPATCH_TEST) $(NETWORK_REQUEST_TEST) $(NETWORK_SCOPE_TEST) $(TAB_LINK_TEST) $(WEBSOCKET_TEST) $(JS_INVOCATION_TEST) $(REQUEST_STACK_TEST) $(DEBUGGER_OBSERVATION_TEST) $(DEBUGGER_PAUSE_WIRE_TEST) $(NATIVE_CONSOLE_DOCUMENT_START_TEST) $(NATIVE_CONSOLE_TURN_TEST)
 ORIGIN_TRACE_BACKEND := apps/origin-trace-backend/target/debug/origin-trace-backend
 VM_ANALYZER := apps/origin-trace-backend/target/debug/origin-trace-vm
 
@@ -118,11 +119,13 @@ RECORDING_OBJECTS := $(BUILD_DIR)/src/recording/recording_format.o \
 	$(BUILD_DIR)/src/recording/recorder_drain.o \
 	$(BUILD_DIR)/src/recording/recorder_files.o \
 	$(BUILD_DIR)/src/recording/recorder_ipc.o \
+	$(BUILD_DIR)/src/recording/recorder_platform.o \
 	$(BUILD_DIR)/src/recording/recording_verify.o \
 	$(BUILD_DIR)/src/recording/recording_inputs.o
 $(RECORDING_OBJECTS) $(BUILD_DIR)/services/recorder/main.o: CPPFLAGS += -Ibrowser/integration/brave/overlay
 $(BUILD_DIR)/tests/recording_ring_test.o: CPPFLAGS += -Ibrowser/integration/brave/overlay
-$(RECORDING_RING_TEST): $(BUILD_DIR)/tests/recording_ring_test.o
+$(RECORDING_RING_TEST): $(BUILD_DIR)/tests/recording_ring_test.o \
+	$(BUILD_DIR)/src/recording/recorder_platform.o
 # The transport test runs the recorder and verifier programs, so it needs them built.
 $(BUILD_DIR)/tests/recording_transport_test.o: CPPFLAGS += -Ibrowser/integration/brave/overlay
 $(BUILD_DIR)/tests/recording_verify_test.o: CPPFLAGS += -Ibrowser/integration/brave/overlay
@@ -144,7 +147,13 @@ $(RECORDER_BINARY): $(BUILD_DIR)/services/recorder/main.o $(RECORDING_OBJECTS) \
 	$(BUILD_DIR)/src/transport/local_ipc.o
 $(RECORDING_VERIFY_BINARY): $(BUILD_DIR)/apps/reb-recording-verify/main.o $(BUILD_DIR)/src/recording/recording_verify.o \
 	$(BUILD_DIR)/src/recording/recording_inputs.o \
-	$(BUILD_DIR)/src/recording/recording_format.o
+	$(BUILD_DIR)/src/recording/recording_format.o \
+	$(BUILD_DIR)/src/recording/recorder_platform.o
+# The portable recorder-IPC test: a grant over the control connection, in
+# process, on both platforms (CMake runs it on Windows too).
+$(BUILD_DIR)/tests/recording_ipc_test.o: CPPFLAGS += -Ibrowser/integration/brave/overlay
+$(RECORDING_IPC_TEST): $(BUILD_DIR)/tests/recording_ipc_test.o $(RECORDING_OBJECTS) \
+	$(BUILD_DIR)/src/transport/local_ipc.o
 DECODER_OBJECTS := $(BUILD_DIR)/src/analysis/decoder.o \
 	$(BUILD_DIR)/src/analysis/decoder_codecs.o \
 	$(BUILD_DIR)/src/analysis/decoder_inspect.o \

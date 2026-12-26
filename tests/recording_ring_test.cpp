@@ -2,9 +2,11 @@
 // (components/reverse_engineering_browser/common/native_recording_ring.h):
 // claims, wrap, waiting and giving up, and what the recorder takes of a word
 // in progress. The layout itself is held by static_asserts in the header.
+#if !defined(_WIN32)
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -25,12 +27,12 @@ using namespace reb::recording::test;
 
 struct AnonymousRing {
   explicit AnonymousRing(const std::uint64_t capacity) : bytes(RingView::FileBytes(capacity)) {
-    base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
-    Check(base != MAP_FAILED, "anonymous ring maps");
+    base = detail::MapAnonymous(static_cast<std::size_t>(bytes));
+    Check(base != nullptr, "anonymous ring maps");
     RingView::Initialize(base, capacity, 7, 42, RingClockNs());
-    Check(view.Attach(base, bytes), "a fresh ring attaches");
+    Check(view.Attach(base, static_cast<std::size_t>(bytes)), "a fresh ring attaches");
   }
-  ~AnonymousRing() { munmap(base, bytes); }
+  ~AnonymousRing() { detail::UnmapFile(base, static_cast<std::size_t>(bytes)); }
   void* base = nullptr;
   std::uint64_t bytes;
   RingView view;
@@ -227,7 +229,7 @@ void TestObserveSeesFinalCountWithFinalState() {
   }
 }
 
-#if REB_FAULT_GUARD_ENABLED
+#if REB_FAULT_GUARD_ENABLED && !defined(_WIN32)
 // Which field a page's first store goes to. The page holding the header is made
 // read-only, the first store faults, and the handler notes the address it
 // stored to and lets the store through.
@@ -751,8 +753,11 @@ int main() {
   TestClaimRace();
   TestObserveSeesFinalCountWithFinalState();
   TestStallBudgetRestartsOnProgress();
-#if REB_FAULT_GUARD_ENABLED
+#if REB_FAULT_GUARD_ENABLED && !defined(_WIN32)
   TestGiveUpStoresCountBeforeState();
+#elif defined(_WIN32)
+  std::cout << "  SKIP the give-up order test: it faults a store with mprotect and a signal "
+               "handler, which Windows does not have\n";
 #else
   std::cout << "  SKIP the give-up order test: a sanitizer owns SIGSEGV and SIGBUS\n";
 #endif
