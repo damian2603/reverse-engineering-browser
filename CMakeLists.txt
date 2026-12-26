@@ -16,6 +16,9 @@
 #   cmake -S . -B build-windows -A x64
 #   cmake --build build-windows --config Release
 #   ctest --test-dir build-windows -C Release --output-on-failure
+#
+# The Windows launcher smoke test (scripts/windows/test_launcher_smoke.py)
+# is not wired into CI yet; that needs a workflow step and path filters.
 
 cmake_minimum_required(VERSION 3.24)
 project(reverse-engineering-browser CXX)

@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_live_session as launcher  # noqa: E402
+import test_launcher_smoke as smoke  # noqa: E402
 
 
 class CaptureStopNameTest(unittest.TestCase):
@@ -106,6 +107,35 @@ class TokenTest(unittest.TestCase):
         self.assertTrue(launcher.validate_token_text(token + "\n"))
         self.assertFalse(launcher.validate_token_text("xyz"))
         self.assertFalse(launcher.validate_token_text(token.upper()))
+
+
+class LauncherSmokePlanTest(unittest.TestCase):
+    def test_plan_children_and_event(self):
+        plan = smoke.smoke_plan(Path("/build"), Path("/sessions/42"), 42)
+        self.assertEqual(
+            sorted(plan["children"]),
+            ["artifact-receiver", "broker", "recorder"],
+        )
+        for name, command in plan["children"].items():
+            self.assertTrue(command[0].endswith(".exe"), name)
+            self.assertIn("--socket", command)
+            self.assertIn("--token-file", command)
+        self.assertEqual(
+            plan["capture_stop_event"],
+            launcher.capture_stop_event_name(plan["broker_socket"]),
+        )
+        self.assertEqual(
+            plan["listening_lines"]["broker"], "Broker listening on ")
+
+    def test_smoke_options_start_receiver_and_recorder(self):
+        options = smoke.smoke_options()
+        self.assertTrue(options.category_mask & (512 | 1024))
+        self.assertEqual(options.recording_mode, "light")
+        options.validate()
+
+    def test_missing_binaries_reported(self):
+        with self.assertRaises(smoke.SmokeError):
+            smoke.resolve_binaries(Path("/nonexistent-build-dir"))
 
 
 if __name__ == "__main__":

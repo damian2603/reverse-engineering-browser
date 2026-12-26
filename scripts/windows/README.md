@@ -23,3 +23,27 @@ Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`. The Win32 layer
 (DACL, Job Object, event) is unexercised until it runs on Windows CI or a
 Windows machine; do not claim otherwise.
+
+## Launcher smoke test
+
+`test_launcher_smoke.py` starts broker + artifact receiver + recorder
+through the launcher logic above (no backend, no Brave), waits for each
+listening line, signals capture-stop, and asserts the broker exits 0 and
+every child stops with its listening line in the log. It skips cleanly
+off Windows:
+
+```sh
+python scripts/windows/test_launcher_smoke.py build-windows/Release
+python scripts/windows/test_launcher_smoke.py build-windows/Release --check-plan
+```
+
+To wire it into Windows CI, add this step to
+`.github/workflows/windows.yml` after the existing end-to-end step
+(workflow edits are Damian/Gemini's; Jaga's GitHub app gets 403 there).
+Also add `scripts/windows/**` to the push `paths:` filters so launcher
+changes trigger the workflow:
+
+```yaml
+      - name: Run the Windows launcher smoke test
+        run: python scripts/windows/test_launcher_smoke.py build-windows/Release
+```
