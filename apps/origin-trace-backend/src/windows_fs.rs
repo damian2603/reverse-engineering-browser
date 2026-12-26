@@ -500,11 +500,15 @@ pub(crate) fn remove_private_file(path: &Path) -> io::Result<()> {
     if info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
         || info.number_of_links != 1
     {
-        return Err(io::Error::other("refusing to delete a reparse point, directory or linked file"));
+        return Err(io::Error::other(
+            "refusing to delete a reparse point, directory or linked file",
+        ));
     }
     let current = current_sid()?;
     if !has_private_acl(handle.get(), current.sid, false)? {
-        return Err(io::Error::other("refusing to delete a file outside the private user ACL"));
+        return Err(io::Error::other(
+            "refusing to delete a file outside the private user ACL",
+        ));
     }
     mark_for_deletion(handle.get())
 }
@@ -527,11 +531,15 @@ pub(crate) fn remove_private_directory(path: &Path) -> io::Result<()> {
     if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || info.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
     {
-        return Err(io::Error::other("refusing to delete a reparse point or non-directory"));
+        return Err(io::Error::other(
+            "refusing to delete a reparse point or non-directory",
+        ));
     }
     let current = current_sid()?;
     if !has_private_acl(handle.get(), current.sid, true)? {
-        return Err(io::Error::other("refusing to delete a directory outside the private user ACL"));
+        return Err(io::Error::other(
+            "refusing to delete a directory outside the private user ACL",
+        ));
     }
     mark_for_deletion(handle.get())
 }
