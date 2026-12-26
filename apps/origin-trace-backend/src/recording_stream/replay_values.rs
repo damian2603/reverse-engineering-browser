@@ -10,7 +10,7 @@ use super::error::{Reason, Result, StreamError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
     time::Instant,
@@ -146,7 +146,7 @@ pub enum Found {
 
 #[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
     let file = OpenOptions::new()
         .read(true)
