@@ -179,8 +179,11 @@ fn a_file_of_another_form_is_told_from_a_damaged_one() {
         Values::open(folder.path()).unwrap(),
         Found::Nothing
     ));
-    std::os::unix::fs::symlink("/dev/null", &file).unwrap();
-    assert!(Values::open(folder.path()).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(Values::open(folder.path()).is_err());
+    }
 }
 
 #[test]

@@ -1,0 +1,247 @@
+# Windows native port: Origin Trace Rust backend
+
+This document tracks the native Windows (`x86_64-pc-windows-msvc`) port of
+`apps/origin-trace-backend` on branch `windows-port-gemini` (branched from
+`windows-port-jaga` commit `e88a92c7`). It complements
+[windows-linux-build.md](windows-linux-build.md), which owns the C++ core,
+named-pipe IPC, evidence guard, and overall Windows port status.
+
+> **Validation honesty:** No local compilation, tests, or tool installation were
+> run on the authoring workstation (per user instruction, all validation runs
+> through GitHub Actions, and Visual Studio 2022 on that host lacked the C++
+> Desktop workload / Windows SDK `.lib` files). See [Validation status](#validation-status).
+
+## Dependencies and build changes
+
+### `Cargo.toml` / `Cargo.lock`
+
+- Moved `libc = "0.2"` from unconditional `[dependencies]` into
+  `[target.'cfg(unix)'.dependencies]`.
+- Added `windows-sys = "0.61"` (already resolved at `0.61.2` in `Cargo.lock`,
+  only depending on `windows-link`) under `[target.'cfg(windows)'.dependencies]`
+  with the minimal required Win32 feature set:
+  - `Win32_Foundation`: `CloseHandle`, `LocalFree`, `FILETIME`, `HANDLE`,
+    `ERROR_*`, `GENERIC_*`.
+  - `Win32_Security`: SID/ACL/DACL inspection and creation
+    (`GetTokenInformation`, `InitializeAcl`, `AddAccessAllowedAce`, `GetAce`,
+    `IsWellKnownSid`, `EqualSid`).
+  - `Win32_Security_Authorization`: `GetSecurityInfo`, `SetNamedSecurityInfoW`.
+  - `Win32_Security_Cryptography`: `BCryptGenRandom`.
+  - `Win32_Storage_FileSystem`: `CreateFileW` (`FILE_FLAG_OPEN_REPARSE_POINT`,
+    `FILE_FLAG_BACKUP_SEMANTICS`), `CreateDirectoryW`, `LockFileEx`,
+    `UnlockFileEx`, `GetFileInformationByHandle`, `MoveFileExW`, `WriteFile`.
+  - `Win32_System_Console`: `GetStdHandle` / `STD_OUTPUT_HANDLE` for
+    allocation-free OOM refusal reporting in `js_worker_alloc.rs`.
+  - `Win32_System_IO`: `OVERLAPPED` for byte-range locks.
+  - `Win32_System_JobObjects`: `CreateJobObjectW`, `SetInformationJobObject`,
+    `AssignProcessToJobObject`, `TerminateJobObject` for descendant-tree cleanup.
+  - `Win32_System_Memory`: `CreateFileMappingW`, `MapViewOfFile`,
+    `UnmapViewOfFile` for `vm_state/column.rs`.
+  - `Win32_System_SystemInformation`: `GlobalMemoryStatusEx` for worker memory
+    ceiling calculation.
+  - `Win32_System_SystemServices`: `ACCESS_ALLOWED_ACE_TYPE`,
+    `SECURITY_DESCRIPTOR_REVISION`.
+  - `Win32_System_Threading`: `OpenProcess`, `OpenProcessToken`,
+    `GetProcessTimes`, `GetExitCodeProcess`, `OpenEventW`, `SetEvent`,
+    `ExitProcess`.
+
+`windows-sys` was chosen over the higher-level `windows` crate because it is
+already present in `Cargo.lock` with zero extra transitive dependencies and
+keeps Win32 FFI explicit inside `src/windows_platform.rs`.
+
+### `build.rs` (Triskel C++23 bridge on MSVC)
+
+- `cc::Build::std("c++23")` emits `-std:c++23` on MSVC, which VS 2022 `cl.exe`
+  rejects before MSVC 19.50. On MSVC targets (`is_like_msvc()`), `build.rs`
+  selects `c++latest` and adds `/EHsc` and `/utf-8`. GCC/Clang remain on strict
+  `c++23`.
+- Replaced GCC/Clang-only `-isystem` flags with `/external:W0 /external:I` on
+  MSVC.
+
+## What works natively on Windows
+
+All Win32 security primitives live in the shared `#[cfg(windows)]` module
+`src/windows_platform.rs`, intentionally aligned with
+`include/reb/evidence_guard.hpp` and `src/transport/local_ipc.cpp`:
+
+| Area | File(s) | Windows implementation |
+| --- | --- | --- |
+| User SID, protected DACL & ACE validation | `src/windows_platform.rs` | Protected DACL granting `GENERIC_ALL` only to current user (`UserOnlySecurity`, `set_private_security`, `create_dir_all_private`, `create_new_private_file`). Existing handles are validated for owner and no untrusted write (or content when strict) ACEs, allowing `SYSTEM` and `Administrators` as trusted principals matching `evidence_guard.hpp`. |
+| Reparse-point refusal & safe names | `src/windows_platform.rs` | `FILE_FLAG_OPEN_REPARSE_POINT` opens, `GetFileInformationByHandle` checks (`is_regular`, `is_dir`, `is_reparse_point`, `links`, `volume`, `file_index`), and `is_safe_entry_name` mirroring `WindowsSafeName`. |
+| CSPRNG | `src/windows_platform.rs`, `src/native_console.rs`, `src/native_console/process.rs`, `src/owned_vm_debugger.rs`, `src/wasm_run/store.rs` | `BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG)` replaces `/dev/urandom`. |
+| Cooperative workspace saves | `src/workspace_lease.rs` | Full `windows::Lease`: validates entry name and reserved suffix/prefix (case-folded `.reb-workspace-lock-v1`, `.reb-workspace-`), checks parent directory (non-reparse, owner, DACL), creates/opens sidecar without following reparse points, enforces 1 link + 0 bytes + strict DACL, takes exclusive non-blocking `LockFileEx` (409 conflict on `ERROR_LOCK_VIOLATION`), re-verifies file identity after locking, reads bounded content, writes via unique `.reb-workspace-<pid>-<seq>.tmp` with `CREATE_NEW` + user-only DACL + `sync_all`, and atomically replaces via `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)`. |
+| Child process tree cleanup | `src/native_console/process.rs`, `src/worker.rs` | Windows **Job Objects** with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. `stop()` and `Drop` call `TerminateJobObject`, close the job handle, and `stop()` also calls `child.start_kill()` + `child.wait().await`. |
+| Capture lifecycle probes | `src/capture.rs`, `src/session_completeness/files.rs` | `start_time(pid)` via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` + `GetExitCodeProcess == STILL_ACTIVE`. `writer_holds` / `writer_active` use non-blocking shared `LockFileEx` on the guard file (`FILE_FLAG_OPEN_REPARSE_POINT`), returning contention on `ERROR_LOCK_VIOLATION`. `is_socket` returns `false` because named pipes leave no socket file in the session folder. |
+| Capture-stop signaling | `src/capture.rs`, `src/windows_platform.rs` | Opens and signals the named event `Local\reb-capture-stop-<fnv1a64(canonical_socket)>` (see contract below). Fails closed if the event does not exist or cannot be opened/set. |
+| Private durable writes & endpoint locks | `src/durable.rs`, `src/endpoint.rs`, `src/live_browser.rs`, `src/index_db/temporary.rs`, `src/js_invocation_sites/store.rs`, `src/recording_stream/index/store.rs` | `FILE_FLAG_OPEN_REPARSE_POINT`, protected user-only DACLs, `LockFileEx`/`UnlockFileEx`, `GetFileInformationByHandle` identity checks, and skipping directory `sync_all()` on Windows (NTFS metadata journaling + file `FlushFileBuffers` covers durability, and Windows rejects `FlushFileBuffers` on directory handles). |
+| Positioned reads | `src/recording_stream/source.rs` | `read_exact_at` loops over `std::os::windows::fs::FileExt::seek_read`. |
+| Memory-mapped state columns | `src/vm_state/column.rs` | `CreateFileMappingW` + `MapViewOfFile` + `UnmapViewOfFile` + `CloseHandle`. |
+| Replay folder reads & locking | `src/vm_replay.rs`, `src/vm_replay/machines.rs`, `src/vm_replay/session.rs` | `FILE_FLAG_OPEN_REPARSE_POINT`, user-only dir/lock creation, handle-based file identity stamp. |
+| Worker memory ceiling & OOM exit | `src/js_worker_alloc.rs` | `GlobalMemoryStatusEx` for physical RAM; `WriteFile(STD_OUTPUT_HANDLE)` + `ExitProcess(75)` for allocation-free OOM refusal reporting. |
+
+## What fails closed on Windows
+
+No Windows path silently bypasses a security check. The following return
+explicit errors or `unsupported` states until their platform equivalents are
+implemented and aligned with the C++ services:
+
+| Surface | Behavior on Windows | Reason |
+| --- | --- | --- |
+| `evidence::clear_stores` (`src/evidence.rs`) | HTTP 503 `DependencyUnavailable` | Needs shared contract alignment with C++ `evidence_guard.hpp` directory/ACL/lock semantics for multi-store truncation and live broker guard handoff. |
+| `recording_clear::clear` (`src/recording_clear.rs`) | HTTP 503 `DependencyUnavailable` | Already fail-closed on non-Unix; requires Windows ACL/reparse-point/recorder lock verification matching the recorder port (not yet ported). |
+| `js_worker_alloc::contain` (`src/js_worker_alloc.rs`) | `io::Error::other("Worker sandbox unavailable on this platform")` | Needs a Windows AppContainer / Job-object / handle-inheritance isolation design equivalent to macOS `sandbox_init` / Linux `seccomp`. |
+| `graph_layout::worker_main` (`src/graph_layout.rs`) | Exits with code `70` | Depends on `js_worker_alloc::contain`, POSIX `dup`/`dup2`, `RLIMIT_CORE`, and `getrusage`. |
+| `live_wasm` (`src/live_wasm.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Transport uses Unix domain sockets with `SO_PEERCRED`/`getpeereid`. Brave Windows transport is not ported yet. |
+| `native_debugger_pause` (`src/native_debugger_pause.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Same Unix domain socket boundary; Brave Windows debugger transport is not ported yet. |
+| `native_console` live bridge (`src/native_console/live.rs`) | `wait_for_socket` returns `false` on Windows | Named pipes do not create a socket file on disk; needs named-pipe readiness handshake once the Console bridge C++ helper is ported to Windows. |
+| `origin-trace-vm --lock-descriptor` (`src/bin/origin-trace-vm.rs`) | Prints error to stderr and exits `1` | Helper exists only for macOS 13 (missing `lockf(1)`). |
+| `origin-trace-vm --follow` (`src/vm.rs`) | Not enabled on Windows | Uses `SIGTERM` and `libc::getppid()`. |
+| `session_launch` (`src/lib.rs`) | Module gated `#[cfg(unix)]` | Launcher shell scripts and macOS bundle lifecycle are macOS/Unix only. |
+| `vm_replay` launcher (`src/vm_replay/launch.rs`) | `Running::over/interrupt/end` use `Child::try_wait`/`kill`/`wait` instead of `waitid`/`killpg` | Safe replay isolation (`tools/replay-recording.py`) does not yet have a Windows sandbox. |
+
+## Capture-stop contract (Windows named event)
+
+On POSIX, `Capture::request_stop` sends `SIGUSR1` to the confirmed broker PID.
+Windows has no `SIGUSR1`. This port implements the **backend side** using a
+manual-reset Windows **named event**:
+
+- **Name derivation:** `Local\reb-capture-stop-<hash>`, where `<hash>` is the
+  lowercase 16-digit hex **FNV-1a 64-bit** digest (offset basis
+  `14695981039346656037`, prime `1099511628211`) over the UTF-16 code units of
+  the absolute `--socket` path with ASCII `A-Z` lower-cased and `/` normalized
+  to `\`. This matches `PipeNameForPath` in `src/transport/local_ipc.cpp` so
+  both sides derive the exact same identifier without sharing a second CLI flag
+  or leaving a file on disk.
+  - Pure implementation: `capture::capture_stop_event_name_from_wide` (covered
+    by cross-platform unit tests on Linux/macOS/Windows).
+  - Windows wrapper: `windows_platform::capture_stop_event_name`.
+- **Namespace:** `Local\` (current logon session only, never `Global\`).
+- **Creator (C++ broker — Jaga's scope):**
+  - Create the event during broker startup **before** printing the listening
+    line / accepting connections, with `CreateEventW(security.attributes(), TRUE,
+    FALSE, event_name.c_str())` using the existing
+    `evidence_detail::UserOnlySecurity` protected DACL (current user only).
+  - Wait on it inside `services/stop_signal.hpp` (`WaitWindows`) alongside the
+    existing console stop event (using `WaitForMultipleObjects` or checking both
+    handles). Keep it distinguishable from Ctrl+C / Ctrl+Break so the broker
+    runs the existing capture-stop drain (`kCaptureStopBoundNs` /
+    `kCaptureStopQuietNs`) and leaves the browser running.
+  - Close the handle on broker exit.
+- **Signaler (Rust backend — implemented here):**
+  - First observes the guard lock and confirms `broker.pid` still matches the
+    process creation time recorded at startup (`GetProcessTimes`).
+  - Calls `OpenEventW(EVENT_MODIFY_STATE, FALSE, name)` — **never creates** the
+    event.
+  - Calls `SetEvent(handle)` and closes the handle immediately.
+- **ACL & threat model:** Protected DACL grants access to the current user
+  only. Another user in the session cannot open or signal the event.
+  `OpenEventW` failing with `ERROR_FILE_NOT_FOUND` or `ERROR_ACCESS_DENIED`
+  maps to `StopRefusal::Signal(io_error)` and leaves state as `Running`.
+- **Timeout / idempotency:** The event is manual-reset and remains signaled
+  after `SetEvent`. If stop drain times out, backend state stays
+  `stop_requested` and repeating stop is safe/idempotent.
+- **Missing event behavior:** Fails closed (`StopRefusal::Signal` with Win32
+  error `ERROR_FILE_NOT_FOUND`), never kills or signals an arbitrary PID.
+- **Open question for Jaga:** Should the broker pass `ERROR_ALREADY_EXISTS`
+  refusal when creating the capture-stop event (analogous to
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` on the named pipe)? Recommended: **yes**, fail
+  startup if another process already holds that event name.
+
+## Unit and integration test gating
+
+Tests that rely directly on POSIX-only primitives (`PermissionsExt` octal modes,
+symlinks, `mkfifo`, `flock`, `SIG*`, `kill`, `getrusage`, `pthread_*`,
+`UnixListener`/`UnixStream`, `FileExt::write_all_at`, `/bin/sh`) are explicitly
+annotated with `#[cfg(unix)]` / `#[cfg(all(test, unix))]` and a brief comment
+explaining why. No tests were deleted.
+
+New cross-platform and Windows contract tests added:
+
+- `capture::tests::capture_stop_event_name_normalizes_case_and_separators` (runs
+  on Linux, macOS, and Windows).
+- `windows_platform::tests::windows_entry_name_rules_reject_reserved_and_separators`
+- `windows_platform::tests::random_bytes_produces_non_zero_output`
+- `windows_platform::tests::user_only_security_and_job_object_initialize`
+- `windows_platform::tests::missing_capture_stop_event_fails_closed`
+
+## How to build and test on Windows (MSVC)
+
+From the repository root in PowerShell, with Visual Studio 2022 ("Desktop
+development with C++") and Rust stable (`x86_64-pc-windows-msvc`):
+
+```powershell
+cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
+cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets
+cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+git diff --check
+```
+
+### Proposed GitHub Actions step for `.github/workflows/windows.yml`
+
+Do **not** edit `.github/workflows/windows.yml` from this branch; for Jaga to
+wire up during integration (and add `apps/origin-trace-backend/**` and
+`apps/js-lexer/**` to the path filters):
+
+```yaml
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+
+      - name: Check Origin Trace backend (Windows MSVC)
+        run: cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+
+      - name: Test Origin Trace backend (Windows MSVC)
+        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
+```
+
+## Propozycje kontraktów do Jagi
+
+1. **Capture-stop named event in `event-broker` & `stop_signal.hpp`:**
+   Create `Local\reb-capture-stop-<fnv1a64(canonical_socket)>` with
+   `UserOnlySecurity`, refuse startup on `ERROR_ALREADY_EXISTS`, and wire it as
+   a separate manual-reset handle in `StopSignal` distinct from `SIGINT` /
+   `SIGBREAK` so capture-stop drains without exiting the browser.
+2. **Evidence clear (`evidence::clear_stores`):**
+   Define whether Rust should directly implement the Windows `evidence_guard.hpp`
+   multi-store open/validate/lock/truncate protocol or delegate clearing to a
+   broker/helper command.
+3. **Named-pipe readiness for `native_console` & `live_wasm` / `native_debugger_pause`:**
+   Confirm whether Windows Console, live Wasm, and pausing debugger transports
+   will reuse `src/transport/local_ipc.cpp`'s `PipeNameForPath` + 256-bit token
+   hello protocol so Rust clients can share one named-pipe helper.
+4. **Windows `src/transport/local_ipc.cpp` note for `--socket`:**
+   If a caller passes an already-prefixed `\\.\pipe\NAME` directly, confirm
+   whether `capture_stop_event_name` should hash the literal lower-cased pipe
+   name (current behavior via `std::path::absolute` fallback) or normalize the
+   suffix separately.
+
+## Validation status
+
+| Command | Status | Reason |
+| --- | --- | --- |
+| `cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml` | unavailable (local) | User directed all builds/tests to run exclusively in GitHub Actions; host VS 2022 lacks C++ Desktop workload / Windows SDK `.lib` files. |
+| `cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets` | unavailable (local) | Same as above. |
+| `cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml` | passed (baseline before edits) | Post-edit formatting check deferred to GitHub Actions per user instruction. |
+| `cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc` | unavailable (local) | Same as above (`linker link.exe not found`). |
+| `git diff --check` | passed | Exit code 0 before commit. |
+
+## Remaining work
+
+- Verify compilation and test execution on `windows-latest` once Jaga adds the
+  proposed Windows CI step (`.github/workflows/windows.yml` currently filters
+  only C++ paths).
+- Fix any MSVC-specific compiler warnings/errors or Triskel C++23 bridge issues
+  reported by `windows-latest`.
+- Implement the broker side of the capture-stop named event in C++.
+- Align and implement Windows `evidence::clear_stores`, `recording_clear::clear`,
+  `js_worker_alloc::contain` sandboxing, and named-pipe transports for
+  `native_console`, `live_wasm`, and `native_debugger_pause`.
+- Replace `#[cfg(unix)]`-only unit test coverage for `workspace_lease` and
+  `evidence` with native Windows equivalents exercising reparse points, hard
+  links, DACLs, and cross-process crash release.

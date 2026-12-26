@@ -1,6 +1,8 @@
 //! Module diff tests, grouped by topic in the child files, with the report
 //! helpers and modules they share, the checked-in fixture test and the
 //! fixture writer `make wasm-diff-fixtures` runs.
+// Uses POSIX pthread_getcpuclockid / Mach thread_info for CPU-time budgeting.
+#[cfg(unix)]
 mod budget;
 mod contract;
 mod fuzz;

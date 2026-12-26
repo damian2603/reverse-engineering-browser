@@ -144,7 +144,6 @@ fn saved(index: u32) -> Saved {
 
 #[test]
 fn the_saved_set_is_unique_private_and_exact_past_the_old_256() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("app/js-invocation-sites-v1.json");
     let store = Store::new(path.clone());
@@ -163,10 +162,14 @@ fn the_saved_set_is_unique_private_and_exact_past_the_old_256() {
         ),
         (409, true)
     );
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&path), 0o600);
-    assert_eq!(mode(&labels_path(&path)), 0o600);
-    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&labels_path(&path)), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
     let text = std::fs::read_to_string(&path).unwrap();
     let sites = parse_sites_file(&text).expect("the browser's exact format");
     assert_eq!(sites.len(), 300);

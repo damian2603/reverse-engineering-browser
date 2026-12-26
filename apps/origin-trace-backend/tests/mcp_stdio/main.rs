@@ -8,6 +8,8 @@ mod calls_in_flight;
 mod content_boundary;
 mod cookbook;
 mod debugger_observations;
+// Uses a POSIX /bin/sh worker script with mode 0700.
+#[cfg(unix)]
 mod large_session;
 mod live_endpoint;
 mod native_debugger;

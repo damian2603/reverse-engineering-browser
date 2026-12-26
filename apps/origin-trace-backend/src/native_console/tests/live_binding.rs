@@ -342,7 +342,10 @@ async fn the_first_browser_answer_waits_in_the_handshake_and_a_failed_one_is_rep
 #[tokio::test]
 async fn arming_in_a_reused_directory_leaves_exactly_one_marker() {
     let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    crate::windows_platform::set_private_security(directory.path()).unwrap();
     std::fs::write(
         directory.path().join("binding"),
         "1\n/tmp/earlier/console.sock\n/tmp/earlier/token\n",

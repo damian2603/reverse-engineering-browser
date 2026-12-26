@@ -40,10 +40,14 @@ mod request_har;
 mod requests;
 mod retired_cdp;
 mod session;
+// Uses Unix flock / FileExt::write_all_at.
+#[cfg(unix)]
 mod session_completeness;
 mod session_summary;
 mod source_facts;
 mod source_format;
+// Uses std::os::unix::fs::FileExt::write_all_at.
+#[cfg(unix)]
 mod stored_files;
 mod support;
 mod transport;
