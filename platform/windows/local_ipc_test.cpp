@@ -13,6 +13,7 @@
 #include <sddl.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -333,6 +335,11 @@ void TestEvidenceGuardAndFiles() {
     std::array<std::byte, 6> live_bytes{};
     Check(live_reader.ReadAt(live_bytes, 0) && live_bytes == payload,
           "live EvidenceFile reader sees committed writer bytes");
+    std::array<std::byte, 6> sequential_bytes{};
+    live_reader.read(reinterpret_cast<char*>(sequential_bytes.data()),
+                     static_cast<std::streamsize>(sequential_bytes.size()));
+    Check(static_cast<bool>(live_reader) && sequential_bytes == payload,
+          "EvidenceFile ReadAt preserves the sequential file position");
     live_reader.close();
 
     output.close();
@@ -369,6 +376,77 @@ void TestEvidenceGuardAndFiles() {
     Check(blobs.Descriptor() != INVALID_HANDLE_VALUE,
           "EvidenceDirectory pins the child directory handle");
     blobs_created = true;
+
+    HANDLE temporary_handle = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "artifact.tmp", reb::EvidenceOpenMode::kWriteCreateExclusive);
+    Check(temporary_handle != INVALID_HANDLE_VALUE,
+          "EvidenceGuard creates a new artifact file exclusively");
+    reb::EvidenceFile temporary;
+    temporary.Open(temporary_handle, true);
+    temporary << "artifact";
+    temporary.flush();
+    Check(static_cast<bool>(temporary) && temporary.Flush(true),
+          "temporary artifact bytes are durably flushed");
+    temporary.close();
+    Check(static_cast<bool>(temporary), "temporary artifact file closes successfully");
+
+    reb::EvidenceFileInfo artifact_info;
+    Check(reb::EvidenceGuard::InspectFile(guard.Directory(), "artifact.tmp", artifact_info),
+          "EvidenceGuard inspects a stored artifact");
+    Check(artifact_info.size == 8 && artifact_info.link_count == 1,
+          "artifact metadata reports exact size and one link");
+
+    std::vector<std::string> root_entries;
+    Check(reb::EvidenceGuard::EnumerateFiles(guard.Directory(), root_entries),
+          "EvidenceGuard enumerates the private evidence directory");
+    Check(std::find(root_entries.begin(), root_entries.end(), "artifact.tmp") !=
+              root_entries.end(),
+          "evidence directory enumeration includes the temporary artifact");
+
+    std::uint64_t available_bytes = 0;
+    Check(reb::EvidenceGuard::AvailableBytes(guard.Directory(), available_bytes),
+          "EvidenceGuard reads the volume's available byte count");
+
+    Check(reb::EvidenceGuard::PublishFileNoReplace(
+              guard.Directory(), "artifact.tmp", blobs.Descriptor(), "published.bin"),
+          "EvidenceGuard publishes an artifact without replacing a destination");
+    Check(!reb::EvidenceGuard::InspectFile(guard.Directory(), "artifact.tmp", artifact_info) &&
+              errno == ENOENT,
+          "atomic publication retires the temporary source name");
+    Check(reb::EvidenceGuard::InspectFile(blobs.Descriptor(), "published.bin", artifact_info) &&
+              artifact_info.size == 8 && artifact_info.link_count == 1,
+          "published artifact is present with the expected metadata");
+
+    HANDLE duplicate_handle = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "duplicate.tmp", reb::EvidenceOpenMode::kWriteCreateExclusive);
+    Check(duplicate_handle != INVALID_HANDLE_VALUE,
+          "EvidenceGuard creates a second temporary artifact");
+    reb::EvidenceFile duplicate;
+    duplicate.Open(duplicate_handle, true);
+    duplicate << "duplicate";
+    duplicate.flush();
+    Check(static_cast<bool>(duplicate) && duplicate.Flush(true),
+          "second temporary artifact is durably flushed");
+    duplicate.close();
+    Check(static_cast<bool>(duplicate), "second temporary artifact closes successfully");
+
+    errno = 0;
+    Check(!reb::EvidenceGuard::PublishFileNoReplace(
+              guard.Directory(), "duplicate.tmp", blobs.Descriptor(), "published.bin") &&
+              errno == EEXIST,
+          "publication refuses to overwrite an existing artifact");
+    Check(reb::EvidenceGuard::InspectFile(guard.Directory(), "duplicate.tmp", artifact_info) &&
+              artifact_info.size == 9,
+          "failed publication keeps its temporary source intact");
+
+    Check(reb::EvidenceGuard::RemoveFile(guard.Directory(), "duplicate.tmp"),
+          "EvidenceGuard safely removes an unpublished temporary artifact");
+    Check(reb::EvidenceGuard::RemoveFile(blobs.Descriptor(), "published.bin"),
+          "EvidenceGuard safely removes a published artifact");
+    errno = 0;
+    Check(!reb::EvidenceGuard::InspectFile(blobs.Descriptor(), "published.bin", artifact_info) &&
+              errno == ENOENT,
+          "removed artifact is no longer visible");
   }
 
   if (hardlink_created) {
