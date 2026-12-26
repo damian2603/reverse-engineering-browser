@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Temporary diagnostic: compile every CMake translation unit with cl.exe
+"""Manual diagnostic: compile every CMake translation unit with cl.exe
 and surface the compiler output as GitHub Actions annotations.
 
-The Muse GitHub app cannot read Actions job logs (403), so a failing
-windows-latest build is otherwise blind. This runs as a build dependency,
-always exits 0, and is removed once the MSVC build is green.
+For maintainers whose automation cannot read Actions job logs (the
+Muse GitHub app gets 403 there): wire this into CMake configure
+temporarily, or run it by hand on a Windows machine, to see which
+translation units MSVC rejects. Always exits 0.
 """
 
 import glob
@@ -93,9 +94,7 @@ def find_cl():
 
 def include_args(cl):
     # .../VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
-    msvc_dir = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(cl)))
-    )
+    msvc_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(cl))))
     args = ["/I" + os.path.join(msvc_dir, "include")]
     kits = os.path.join(
         os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),

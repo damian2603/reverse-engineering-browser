@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Temporary diagnostic: run every portable test executable and surface
+"""Manual diagnostic: run every portable test executable and surface
 the output of the failing ones as GitHub Actions annotations.
 
-The Muse GitHub app cannot read Actions job logs (403), so a failing
-ctest step is otherwise blind. Always exits 0; removed once the
-windows-latest run is green.
+For maintainers whose automation cannot read Actions job logs (the
+Muse GitHub app gets 403 there): add this as a CTest test
+temporarily, or run it by hand against a build directory, to name
+the failing tests. Exits nonzero when any test fails.
 """
 
 import os

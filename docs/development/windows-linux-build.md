@@ -13,9 +13,9 @@ or the complete research browser.
 This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineering-browser/issues/53).
 The native Windows section describes the `windows-port-jaga` milestone. Its
 Windows workflow (`.github/workflows/windows.yml`) runs the commands below
-on `windows-latest`; the first runs of that workflow are what is bringing
-the MSVC build up, so treat a green run on the branch, not this guide, as
-the proof for any given revision. WSL has **not** been build-tested for this
+on `windows-latest`, where the MSVC build, the portable C++ tests and the
+broker/receiver end-to-end run pass; treat a green run on the branch, not
+this guide, as the proof for any given revision. WSL has **not** been build-tested for this
 guide: the WSL instructions are an adaptation of the Linux targets, not a
 verified Windows release. The implementation and CI links below identify the
 supported boundaries.
@@ -37,7 +37,7 @@ Windows browser does not turn that browser into the capture target.
 
 ## Native Windows development workflow (core and services)
 
-With Visual Studio 2022 (Desktop development with C++) and CMake 3.24 or
+With Visual Studio 2022 or newer (Desktop development with C++) and CMake 3.24 or
 newer, from the repository root in PowerShell:
 
 ```powershell
