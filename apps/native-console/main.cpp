@@ -34,6 +34,115 @@
 #include "components/reverse_engineering_browser/common/native_console_protocol.h"
 #include "components/reverse_engineering_browser/common/native_probe_ipc.h"
 
+#if defined(_WIN32)
+namespace reb {
+namespace {
+
+std::uint32_t TimeoutMilliseconds(const NativeConsoleDeadline deadline) noexcept {
+  if (deadline == NativeConsoleDeadline::max()) {
+    return UINT32_MAX;
+  }
+  const auto remaining = deadline - std::chrono::steady_clock::now();
+  if (remaining <= decltype(remaining)::zero()) {
+    return 0;
+  }
+  const auto millis = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+  return static_cast<std::uint32_t>(
+      std::min<std::int64_t>(millis, std::numeric_limits<std::uint32_t>::max() - 1ULL));
+}
+
+}  // namespace
+
+bool NativeConsoleRead(LocalIpcConnection& connection,
+                       std::span<std::byte> bytes,
+                       const NativeConsoleDeadline deadline) noexcept {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    std::string error;
+    std::size_t received = 0;
+    const auto result =
+        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
+    if (result != LocalIpcIoResult::kComplete || received == 0) {
+      return false;
+    }
+    offset += received;
+  }
+  return true;
+}
+
+bool NativeConsoleRead(LocalIpcConnection& connection,
+                       std::span<std::byte> bytes,
+                       const std::chrono::milliseconds stall) noexcept {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto deadline = std::chrono::steady_clock::now() + stall;
+    std::string error;
+    std::size_t received = 0;
+    const auto result =
+        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
+    if (result != LocalIpcIoResult::kComplete || received == 0) {
+      return false;
+    }
+    offset += received;
+  }
+  return true;
+}
+
+bool NativeConsoleWrite(LocalIpcConnection& connection,
+                        std::span<const std::byte> bytes,
+                        const std::chrono::milliseconds stall) noexcept {
+  constexpr std::size_t kChunkBytes = 64U * 1024U;
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
+    std::string error;
+    if (!connection.WriteExact(chunk, static_cast<std::uint32_t>(stall.count()), error)) {
+      return false;
+    }
+    offset += chunk.size();
+  }
+  return true;
+}
+
+bool NativeConsoleWrite(LocalIpcConnection& connection,
+                        std::span<const std::byte> bytes,
+                        const NativeConsoleDeadline deadline) noexcept {
+  constexpr std::size_t kChunkBytes = 64U * 1024U;
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
+    std::string error;
+    if (!connection.WriteExact(chunk, TimeoutMilliseconds(deadline), error)) {
+      return false;
+    }
+    offset += chunk.size();
+  }
+  return true;
+}
+
+void NativeConsoleWidenBuffers(LocalIpcConnection&) noexcept {}
+
+bool NativeConsoleReadPayload(LocalIpcConnection& connection,
+                              const std::size_t bytes,
+                              const std::chrono::milliseconds stall,
+                              std::string& out) {
+  constexpr std::size_t kFirstStep = 1U << 20;
+  out.clear();
+  while (out.size() < bytes) {
+    const std::size_t offset = out.size();
+    out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
+    if (!NativeConsoleRead(connection,
+                           std::as_writable_bytes(std::span(out).subspan(offset)), stall)) {
+      out.clear();
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace reb
+#endif
+
 namespace {
 
 #if !defined(_WIN32)
@@ -54,109 +163,10 @@ class Descriptor final {
 using ConsoleConnection = int;
 #else
 using ConsoleConnection = reb::LocalIpcConnection;
-
-std::uint32_t TimeoutMilliseconds(const reb::NativeConsoleDeadline deadline) noexcept {
-  if (deadline == reb::NativeConsoleDeadline::max()) {
-    return UINT32_MAX;
-  }
-  const auto remaining = deadline - std::chrono::steady_clock::now();
-  if (remaining <= decltype(remaining)::zero()) {
-    return 0;
-  }
-  const auto millis = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
-  return static_cast<std::uint32_t>(
-      std::min<std::int64_t>(millis, std::numeric_limits<std::uint32_t>::max() - 1ULL));
-}
-
-bool NativeConsoleRead(ConsoleConnection& connection,
-                       std::span<std::byte> bytes,
-                       const reb::NativeConsoleDeadline deadline) noexcept {
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    std::string error;
-    std::size_t received = 0;
-    const auto result =
-        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
-    if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
-      return false;
-    }
-    offset += received;
-  }
-  return true;
-}
-
-bool NativeConsoleRead(ConsoleConnection& connection,
-                       std::span<std::byte> bytes,
-                       const std::chrono::milliseconds stall) noexcept {
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const auto deadline = std::chrono::steady_clock::now() + stall;
-    std::string error;
-    std::size_t received = 0;
-    const auto result =
-        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
-    if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
-      return false;
-    }
-    offset += received;
-  }
-  return true;
-}
-
-bool NativeConsoleWrite(ConsoleConnection& connection,
-                        std::span<const std::byte> bytes,
-                        const std::chrono::milliseconds stall) noexcept {
-  // Bound each transfer chunk independently: a large record may take longer
-  // than the stall interval overall, but every chunk must make progress.
-  constexpr std::size_t kChunkBytes = 64U * 1024U;
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
-    std::string error;
-    if (!connection.WriteExact(chunk, static_cast<std::uint32_t>(stall.count()), error)) {
-      return false;
-    }
-    offset += chunk.size();
-  }
-  return true;
-}
-
-bool NativeConsoleWrite(ConsoleConnection& connection,
-                        std::span<const std::byte> bytes,
-                        const reb::NativeConsoleDeadline deadline) noexcept {
-  constexpr std::size_t kChunkBytes = 64U * 1024U;
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
-    std::string error;
-    if (!connection.WriteExact(chunk, TimeoutMilliseconds(deadline), error)) {
-      return false;
-    }
-    offset += chunk.size();
-  }
-  return true;
-}
-
-void NativeConsoleWidenBuffers(ConsoleConnection&) noexcept {}
-
-bool NativeConsoleReadPayload(ConsoleConnection& connection,
-                              const std::size_t bytes,
-                              const std::chrono::milliseconds stall,
-                              std::string& out) {
-  constexpr std::size_t kFirstStep = 1U << 20;
-  out.clear();
-  while (out.size() < bytes) {
-    const std::size_t offset = out.size();
-    out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
-    if (!NativeConsoleRead(connection, std::as_writable_bytes(std::span(out).subspan(offset)),
-                           stall)) {
-      out.clear();
-      return false;
-    }
-  }
-  return true;
-}
-#endif
+using reb::NativeConsoleRead;
+using reb::NativeConsoleReadPayload;
+using reb::NativeConsoleWidenBuffers;
+using reb::NativeConsoleWrite;
 
 std::string Quote(std::string_view value) {
   std::string result = "\"";
