@@ -1,6 +1,8 @@
 //! VM analysis: malformed input, per-artifact results, runtime identity and
 //! frame context, and the exact request projection.
-use crate::support::vm::{assert_vm_document, vm_artifact, vm_event};
+use crate::support::vm::vm_event;
+#[cfg(unix)]
+use crate::support::vm::{assert_vm_document, vm_artifact};
 use crate::support::{Server, assert_contract_response, jsonl};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -24,6 +26,7 @@ fn vm_reports_malformed_input_and_preserves_valid_evidence() {
     assert!(Path::new(&root.path().join("analysis/vm-analysis-v1.json")).is_file());
 }
 
+#[cfg(unix)]
 fn analyze_vm(root: &Path, events: &[Value]) -> Value {
     let path = root.join("events.jsonl");
     std::fs::write(&path, jsonl(events)).unwrap();
@@ -32,6 +35,8 @@ fn analyze_vm(root: &Path, events: &[Value]) -> Value {
     document
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_identical_bytes_give_each_artifact_its_own_result() {
     // The pass analyzes a content once; each artifact must still read as if
@@ -71,6 +76,8 @@ fn vm_identical_bytes_give_each_artifact_its_own_result() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_runtime_audio_is_bounded_relevance_not_vm_structure_or_value_capture() {
     for source in [
@@ -160,6 +167,8 @@ fn vm_runtime_audio_is_bounded_relevance_not_vm_structure_or_value_capture() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_runtime_identity_disambiguates_processes_and_rejects_conflicts() {
     let root = tempfile::tempdir().unwrap();
@@ -224,6 +233,8 @@ fn vm_runtime_identity_disambiguates_processes_and_rejects_conflicts() {
     assert!(!ids.contains("event:1:10:3"));
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_native_gap_markers_preserve_preceding_signal_identity() {
     let root = tempfile::tempdir().unwrap();
@@ -251,6 +262,8 @@ fn vm_native_gap_markers_preserve_preceding_signal_identity() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_runtime_unknown_frames_do_not_invent_shared_context() {
     let root = tempfile::tempdir().unwrap();
@@ -281,6 +294,8 @@ fn vm_runtime_unknown_frames_do_not_invent_shared_context() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn vm_runtime_frame_context_is_counted_and_keeps_the_attributed_representative() {
     let root = tempfile::tempdir().unwrap();
@@ -316,6 +331,8 @@ fn vm_runtime_frame_context_is_counted_and_keeps_the_attributed_representative()
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_exact_request_projection_requires_acknowledged_creator_chain_and_full_selector() {
     let server = Server::start().await;
@@ -488,6 +505,7 @@ async fn vm_exact_request_projection_requires_acknowledged_creator_chain_and_ful
     assert_eq!(document["results"], json!([]));
 }
 
+#[cfg(unix)]
 fn response_event_for_vm_test(root: &Value) -> Value {
     let mut response = root.clone();
     response["sequence_number"] = json!("12");
@@ -498,6 +516,8 @@ fn response_event_for_vm_test(root: &Value) -> Value {
 /// A caller whose wait runs out is told how far the analysis is. The analysis
 /// belongs to the backend, so it goes on without that caller and the next one
 /// gets its answer, which says when the stores have changed since it read them.
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_bounded_wait_reports_progress_and_the_next_one_collects_the_analysis() {
     let server = Server::start().await;

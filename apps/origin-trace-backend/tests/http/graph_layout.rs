@@ -1,8 +1,13 @@
 //! The graph layout route: ordered layouts and refused bodies.
+#[cfg(unix)]
 use crate::support::{Server, assert_contract_response};
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::process::Command;
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn graph_layout_lays_out_in_order_and_refuses_bad_bodies() {
     const ROUTE: &str = "/api/graph-layout";

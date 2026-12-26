@@ -389,11 +389,14 @@ async fn nothing_runs_before_it_is_confirmed_and_can() {
             409,
         )
         .await;
+    let error = refused["error"].as_str().unwrap();
+    let expected = if cfg!(windows) {
+        r"\nowhere\reb-replay"
+    } else {
+        "/nowhere/reb-replay"
+    };
     assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("there is no /nowhere/reb-replay"),
+        error.contains("there is no ") && error.ends_with(expected),
         "{refused}"
     );
     let stopped = ask.act(json!({"action": "stop"}), 200).await;

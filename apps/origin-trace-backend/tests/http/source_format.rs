@@ -1,10 +1,16 @@
 //! Source formatting of verified JavaScript and of JSON and JavaScript
 //! bodies.
+#[cfg(unix)]
 use crate::support::source_facts::put_source_facts_artifact;
+#[cfg(unix)]
 use crate::support::{Server, assert_contract_response};
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn source_format_lays_out_verified_javascript_with_whitespace_only_changes() {
     let server = Server::start().await;
@@ -68,6 +74,7 @@ async fn source_format_lays_out_verified_javascript_with_whitespace_only_changes
     assert_contract_response(server.get(path).await, "get", route, 400).await;
 }
 
+#[cfg(unix)]
 fn put_body_artifact(server: &Server, bytes: &[u8], kind: &str, mime: &str) {
     let hash = hex::encode(Sha256::digest(bytes));
     let artifact = json!({
@@ -86,6 +93,8 @@ fn put_body_artifact(server: &Server, bytes: &[u8], kind: &str, mime: &str) {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn source_format_lays_out_json_and_javascript_bodies_with_anchors() {
     let server = Server::start().await;

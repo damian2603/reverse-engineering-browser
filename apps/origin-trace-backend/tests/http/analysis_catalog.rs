@@ -1,6 +1,9 @@
 //! The analysis catalog: bounded read-only discovery and generated rules.
+#[cfg(unix)]
+use crate::support::jsonl;
+#[cfg(unix)]
 use crate::support::vm::{assert_vm_document, vm_artifact, vm_event};
-use crate::support::{Server, assert_contract_response, assert_schema, jsonl, specification};
+use crate::support::{Server, assert_contract_response, assert_schema, specification};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::process::Command;
@@ -189,6 +192,8 @@ async fn analysis_catalog_is_bounded_read_only_and_discoverable_offline() {
     assert_contract_response(forbidden, "get", "/api/analysis/catalog", 403).await;
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn analysis_catalog_resolves_every_generated_rule_and_preserves_profile_identity() {
     use std::collections::{BTreeMap, BTreeSet};

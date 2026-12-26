@@ -1,9 +1,15 @@
 //! The VM opcode workspace over HTTP: ETags, ranked candidates, full reads,
 //! host links, capture mode and refreshes that agree with the CLI.
-use crate::support::vm::{assert_vm_document, vm_artifact, vm_event};
-use crate::support::{Server, assert_contract_response, assert_schema, jsonl, specification};
+#[cfg(unix)]
+use crate::support::vm::vm_event;
+use crate::support::vm::{assert_vm_document, vm_artifact};
+#[cfg(unix)]
+use crate::support::{assert_schema, specification};
+use crate::support::{Server, assert_contract_response, jsonl};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::process::Command;
 
 #[tokio::test]
@@ -110,6 +116,8 @@ async fn vm_ranked_static_candidate_workspace_roundtrips_http_and_schema() {
     .await;
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_full_read_streams_every_result_and_findings_view_counts_the_rest() {
     let server = Server::start().await;
@@ -247,6 +255,8 @@ async fn vm_full_read_streams_every_result_and_findings_view_counts_the_rest() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_host_links_are_digest_bound_payload_free_and_failure_isolated() {
     let server = Server::start().await;
@@ -324,6 +334,8 @@ async fn vm_host_links_are_digest_bound_payload_free_and_failure_isolated() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_capture_mode_is_persisted_digest_bound_and_refreshes_with_provenance() {
     let server = Server::start().await;
@@ -414,6 +426,8 @@ async fn vm_capture_mode_is_persisted_digest_bound_and_refreshes_with_provenance
     assert_eq!(server.get("/api/analysis/vm").await.status(), 400);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_http_refreshes_event_only_changes_and_agrees_with_cli() {
     let server = Server::start().await;

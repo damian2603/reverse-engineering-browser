@@ -5,8 +5,11 @@ use crate::request_har::{Store, archive, entries, reasons};
 use crate::support::evidence_packages::{
     EXPORT_PACKAGE_ROUTE, assert_untrusted_package_result, guard_stores, validate_package_http,
 };
+#[cfg(unix)]
+use crate::support::jsonl;
+#[cfg(unix)]
 use crate::support::vm::{assert_vm_document, vm_artifact};
-use crate::support::{Server, assert_contract_response, jsonl};
+use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
 
 async fn read(server: &Server, query: &str) -> Value {
@@ -211,6 +214,8 @@ async fn half_a_script_says_so_wherever_it_is_read() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn an_analysis_of_half_a_script_is_partial() {
     let machine = "function run(code) { let pc=0, stack=[]; while (pc<code.length) { switch(code[pc++]) { case 1: stack.push(1); break; default: return; } } }";

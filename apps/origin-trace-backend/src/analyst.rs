@@ -168,14 +168,15 @@ impl Analyst {
         let (executable, is_native) = if worker::executable(&native) {
             (Some(native), true)
         } else {
+            let node_name = if cfg!(windows) { "node.exe" } else { "node" };
             let node = std::env::var_os("PATH").and_then(|paths| {
                 std::env::split_paths(&paths)
-                    .map(|directory| directory.join("node"))
+                    .map(|directory| directory.join(node_name))
                     .find(|path| worker::executable(path))
             });
             let available = tokio::time::timeout(
                 Duration::from_secs(2),
-                Command::new(node.as_deref().unwrap_or(std::path::Path::new("node")))
+                Command::new(node.as_deref().unwrap_or(std::path::Path::new(node_name)))
                     .arg("--version")
                     .output(),
             )
@@ -300,6 +301,10 @@ impl Analyst {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("TZ", "UTC");
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
         #[cfg(unix)]
         {
             command.process_group(0);

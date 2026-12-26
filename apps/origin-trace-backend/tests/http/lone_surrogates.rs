@@ -102,6 +102,8 @@ async fn text_pages_and_search_show_a_replacement_and_say_so() {
     assert!(none["coverage"].get("lone_surrogates_note").is_none());
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn source_format_shows_the_replacement_and_names_the_count() {
     let server = Server::start().await;
