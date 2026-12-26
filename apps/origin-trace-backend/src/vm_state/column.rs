@@ -93,9 +93,9 @@ impl<T: Plain> Column<T> {
     }
 
     fn map(file: &File, len: usize) -> io::Result<Self> {
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mapping length overflow"))?;
+        let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mapping length overflow")
+        })?;
         #[cfg(unix)]
         let at = {
             // SAFETY: `len` items were written to a file nobody else can name.
@@ -159,9 +159,8 @@ impl<T: Plain> Column<T> {
             if mapping.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let view = unsafe {
-                MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, bytes)
-            };
+            let view =
+                unsafe { MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, bytes) };
             let error = if view.is_null() {
                 Some(unsafe { GetLastError() })
             } else {

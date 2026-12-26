@@ -75,12 +75,8 @@ fn stamp(metadata: &std::fs::Metadata, file: &File) -> io::Result<Stamp> {
     }
 
     let mut information = ByHandleFileInformation::default();
-    if unsafe {
-        GetFileInformationByHandle(
-            file.as_raw_handle() as *mut c_void,
-            &mut information,
-        )
-    } == 0
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut information) }
+        == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -90,9 +86,8 @@ fn stamp(metadata: &std::fs::Metadata, file: &File) -> io::Result<Stamp> {
     // FILETIME detect content changes between cached reads.
     let index =
         (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low);
-    let last_write =
-        (u64::from(information.last_write_time.high) << 32)
-            | u64::from(information.last_write_time.low);
+    let last_write = (u64::from(information.last_write_time.high) << 32)
+        | u64::from(information.last_write_time.low);
     Ok((
         u64::from(information.volume_serial_number),
         index,
