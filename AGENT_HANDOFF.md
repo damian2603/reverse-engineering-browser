@@ -147,3 +147,27 @@ This section supersedes the earlier next-action list where it still says the Win
 4. Continue the Windows Rust process lifecycle and workspace lease port, then Brave clients/build, launcher, real E2E, host and packaging.
 
 Keep all prior safety rules: inspect local `git status` before touching a local clone, no destructive Git commands, no handle-to-int casts, no commits of browser worktree/builds/tokens/recordings, and no TESTED/VERIFIED claim without the exact corresponding evidence.
+
+
+---
+
+## Current continuation handoff — 2026-12-26 17:4x CET
+
+This section supersedes every earlier HEAD, phase, and next-task statement above.
+
+- Current branch: `windows-port`.
+- Audited code HEAD: `f097dab426cfb89e9f1358135982e518ccc6fd6e`.
+- Branch compare at audit: 111 commits ahead / 0 behind `main`.
+- Progress ledger refreshed in commit `fc572ade81e79c21c207079fa807a9febdef2ad5`; read `PROGRESS.md` before proceeding.
+- Production Event Broker and Artifact Receiver have typed IPC integration and Windows MSVC compile targets.
+- EvidenceGuard/EvidenceFile and artifact storage have Windows implementations; prior native Windows workflow #51959025225 passed C++ build and CTest component coverage.
+- Native Console C++ helper now has a Windows Named Pipe/Win32 stdio path in `apps/native-console/main.cpp`.
+- Latest Windows run [#51975452771](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51975452771) on `f097dab`: configure PASS, MSVC Release build PASS, CTest PASS, Rust backend cargo check FAIL. Do not call the branch green.
+- The latest Rust check failure is in `Check the Origin Trace backend with MSVC`; GitHub metadata exposed the failed step but not compiler stderr. Retrieve the actual Actions job log before editing. Do not infer the diagnostic.
+- `apps/origin-trace-backend/src/native_console/process.rs` remains explicitly Unix-only: `std::os::unix::fs::OpenOptionsExt`, `/dev/urandom`, `Command::process_group`, `libc::kill` and filesystem socket paths. `native_console.rs` also imports Unix `PermissionsExt` and uses `/tmp`. This is a known Windows compile/port boundary, but verify the first actual diagnostic before deciding whether it is the current first failure.
+- Native Console Rust process/session ownership is not ported. Required design: Windows Job Object process-tree ownership, secure per-session NTFS directory/token, Named Pipe endpoint naming, cancellation-safe child cleanup and parity with POSIX lifecycle.
+- Do not solve Rust compile failures by cfg-disabling Native Console or returning unavailable stubs; it is a product feature and must be ported.
+- Keep the capture-stop vs session-end distinction. Current Windows service stop wrapper's SIGTERM mapping remains a semantic blocker.
+- Next sequence: (1) retrieve and fix actual Rust compiler diagnostic; (2) port Native Console Rust process/session boundary; (3) Windows workspace lease and safe persistence; (4) service-level pipe/ACK/stop-drain integration; (5) Brave local IPC/probe/artifact clients; (6) pinned Brave build and capture-to-evidence E2E; (7) native host and packaging.
+- `PROGRESS.md` is the authoritative task/status ledger. Update it after every milestone and record exact run URLs, commit SHA, toolchain and pass/fail evidence.
+- Never mark product parity complete from C++ compile or isolated CTest. Real instrumented Brave capture through the backend/evidence store remains the acceptance gate.
