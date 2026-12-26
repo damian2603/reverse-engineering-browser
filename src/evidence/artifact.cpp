@@ -1,7 +1,6 @@
 #include "reb/artifact.hpp"
 
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -421,7 +420,7 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
     return RejectFrame(stream, 0, header.content_size, ArtifactReceiveStatus::kIoError,
                        "Unable to create safe temporary artifact file");
   }
-  const auto remove_temporary = [&] { return unlinkat(directory, temporary_name.c_str(), 0) == 0; };
+  const auto remove_temporary = [&] { return RemoveEvidenceEntry(directory, temporary_name); };
   if (open) {
     stream_position_ = ArtifactStreamPosition::kFrameBoundary;
     temporary.close();
@@ -470,7 +469,7 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
   // starts here.
   stream_position_ = ArtifactStreamPosition::kFrameBoundary;
   temporary.flush();
-  if (!temporary || fsync(temporary.Descriptor()) != 0) {
+  if (!temporary || !SyncEvidenceDescriptor(temporary.Descriptor())) {
     temporary.close();
     remove_temporary();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably flush artifact content");
@@ -517,13 +516,13 @@ bool ArtifactReceiver::SyncStore(const bool full) noexcept {
     }
 #endif
     static_cast<void>(full);
-    return fsync(descriptor) == 0;
+    return SyncEvidenceDescriptor(descriptor);
   };
   const int manifest =
       EvidenceGuard::OpenFile(evidence_guard_.Directory(), "manifest.jsonl", O_RDONLY);
   bool synced = manifest < 0 ? errno == ENOENT : sync(manifest);
   if (manifest >= 0) {
-    close(manifest);
+    static_cast<void>(CloseEvidenceDescriptor(manifest));
   }
   synced = sync(evidence_guard_.Directory()) && synced;
   return sync(blob_directory_.Descriptor()) && synced;

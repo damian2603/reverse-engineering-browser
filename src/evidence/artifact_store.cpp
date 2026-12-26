@@ -1,9 +1,6 @@
 #include "reb/artifact.hpp"
 
-#include <dirent.h>
 #include <fcntl.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
 
 #include <array>
 #include <cerrno>
@@ -113,51 +110,37 @@ ArtifactReceiver::ArtifactReceiver(std::filesystem::path store_directory,
   if (!blob_directory_.Open(directory, "blobs")) {
     throw std::runtime_error("Unable to open safe artifact blob directory");
   }
-  const int iterator_descriptor = dup(blob_directory_.Descriptor());
-  DIR* const entries = iterator_descriptor < 0 ? nullptr : fdopendir(iterator_descriptor);
-  if (!entries) {
-    if (iterator_descriptor >= 0) {
-      close(iterator_descriptor);
-    }
+  std::vector<std::string> blob_names;
+  if (!ListEvidenceDirectory(blob_directory_.Descriptor(), blob_names)) {
     throw std::runtime_error("Unable to inspect artifact blob directory");
   }
   bool valid_blobs = true;
-  while (true) {
-    errno = 0;
-    const auto* entry = readdir(entries);
-    if (!entry) {
-      valid_blobs = errno == 0;
-      break;
-    }
-    const std::string name(entry->d_name);
+  for (const std::string& name : blob_names) {
     if (!name.ends_with(".bin")) {
       continue;
     }
-    struct stat metadata {};
-    if (fstatat(blob_directory_.Descriptor(), name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !EvidenceGuard::SafeFile(metadata) || metadata.st_size < 0 ||
-        static_cast<std::uint64_t>(metadata.st_size) >
-            std::numeric_limits<std::uint64_t>::max() - stored_bytes_) {
+    EvidenceEntryInfo metadata;
+    if (!StatEvidenceEntry(blob_directory_.Descriptor(), name, metadata) || !metadata.safe ||
+        metadata.size > std::numeric_limits<std::uint64_t>::max() - stored_bytes_) {
       valid_blobs = false;
       break;
     }
-    stored_bytes_ += static_cast<std::uint64_t>(metadata.st_size);
+    stored_bytes_ += metadata.size;
   }
-  closedir(entries);
   if (!valid_blobs) {
     throw std::runtime_error("Existing artifact blobs are unsafe");
   }
-  struct stat metadata {};
-  if (fstatat(directory, "manifest.jsonl", &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+  EvidenceEntryInfo metadata;
+  if (!StatEvidenceEntry(directory, "manifest.jsonl", metadata)) {
     if (errno == ENOENT) {
       return;
     }
     throw std::runtime_error("Unable to inspect artifact manifest");
   }
-  if (!EvidenceGuard::SafeFile(metadata) || metadata.st_size < 0) {
+  if (!metadata.safe) {
     throw std::runtime_error("Existing artifact manifest is unsafe");
   }
-  manifest_bytes_ = static_cast<std::uint64_t>(metadata.st_size);
+  manifest_bytes_ = metadata.size;
   EvidenceFile manifest;
   manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", O_RDONLY), false);
   if (!manifest) {
@@ -202,7 +185,7 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
                                                 const std::array<std::uint8_t, 32>& digest,
                                                 const ArtifactCompletion completion) {
   const int directory = evidence_guard_.Directory();
-  const auto remove_temporary = [&] { return unlinkat(directory, temporary_name.c_str(), 0) == 0; };
+  const auto remove_temporary = [&] { return RemoveEvidenceEntry(directory, temporary_name); };
   if (store_state_ == StoreState::kFailed) {
     remove_temporary();
     return Reject(ArtifactReceiveStatus::kIoError,
@@ -211,8 +194,8 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   const std::string digest_hex = DigestHex(digest);
   const std::string blob_name = digest_hex + ".bin";
   bool blob_created = false;
-  if (linkat(directory, temporary_name.c_str(), blob_directory_.Descriptor(), blob_name.c_str(),
-             0) != 0) {
+  if (LinkEvidenceEntry(directory, temporary_name, blob_directory_.Descriptor(), blob_name) !=
+      EvidenceLinkResult::kLinked) {
     if (errno != EEXIST) {
       remove_temporary();
       return Reject(ArtifactReceiveStatus::kIoError, "Unable to commit artifact blob");
@@ -222,7 +205,7 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
       remove_temporary();
       return Reject(ArtifactReceiveStatus::kIoError, "Existing artifact blob is unsafe");
     }
-    close(existing);
+    static_cast<void>(CloseEvidenceDescriptor(existing));
   } else {
     // The blob is on disk from here, so it counts until it is retired again.
     blob_created = true;
@@ -231,16 +214,16 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   // Removes a blob this frame created while no manifest record names it. A
   // blob that cannot be removed stays counted, as a restart would count it.
   const auto retire_blob = [&] {
-    if (blob_created && unlinkat(blob_directory_.Descriptor(), blob_name.c_str(), 0) == 0) {
+    if (blob_created && RemoveEvidenceEntry(blob_directory_.Descriptor(), blob_name)) {
       stored_bytes_ -= header.content_size;
-      static_cast<void>(fsync(blob_directory_.Descriptor()));
+      static_cast<void>(SyncEvidenceDescriptor(blob_directory_.Descriptor()));
     }
   };
   if (!remove_temporary()) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to retire temporary artifact link");
   }
-  if (fsync(blob_directory_.Descriptor()) != 0 || fsync(directory) != 0) {
+  if (!SyncEvidenceDescriptor(blob_directory_.Descriptor()) || !SyncEvidenceDescriptor(directory)) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably commit artifact directories");
   }
@@ -272,9 +255,9 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to open safe artifact manifest");
   }
-  struct stat manifest_metadata {};
-  if (fstat(manifest.Descriptor(), &manifest_metadata) != 0 ||
-      static_cast<std::uint64_t>(manifest_metadata.st_size) != manifest_bytes_) {
+  std::uint64_t manifest_size = 0;
+  if (!EvidenceDescriptorSize(manifest.Descriptor(), manifest_size) ||
+      manifest_size != manifest_bytes_) {
     // Appending after bytes this receiver did not write would hide them behind
     // an acknowledged record.
     manifest.close();
@@ -285,9 +268,9 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   }
   manifest << manifest_line;
   manifest.flush();
-  bool durable = static_cast<bool>(manifest) && fsync(manifest.Descriptor()) == 0;
+  bool durable = static_cast<bool>(manifest) && SyncEvidenceDescriptor(manifest.Descriptor());
   manifest.close();
-  durable = durable && static_cast<bool>(manifest) && fsync(directory) == 0;
+  durable = durable && static_cast<bool>(manifest) && SyncEvidenceDescriptor(directory);
   if (!durable) {
     // Nothing is acknowledged yet, so remove whatever part of the record
     // reached the file. Only then may the blob it names be retired.
@@ -311,20 +294,16 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
 
 const char* ArtifactReceiver::DiskReserveRefusal(const std::uint64_t bytes,
                                                  ArtifactReceiveStatus& status) const noexcept {
-  // Read at every admission rather than cached: fstatvfs costs well under a
-  // microsecond, about 1% of hashing and writing one 64 KiB frame, and each
-  // reading also counts what other writers on the volume used since the last.
-  struct statvfs volume {};
-  if (fstatvfs(evidence_guard_.Directory(), &volume) != 0) {
+  // Read at every admission rather than cached: the volume query costs well
+  // under a microsecond, about 1% of hashing and writing one 64 KiB frame,
+  // and each reading also counts what other writers on the volume used since
+  // the last. The count is what is available to this user, so a root-only
+  // reserve never counts as space evidence may use.
+  std::uint64_t available = 0;
+  if (!AvailableEvidenceBytes(evidence_guard_.Directory(), available)) {
     status = ArtifactReceiveStatus::kIoError;
     return "Unable to read the free space of the artifact store's volume";
   }
-  // Blocks available to this user, so a root-only reserve never counts.
-  const std::uint64_t blocks = volume.f_bavail;
-  const std::uint64_t block_size = volume.f_frsize;
-  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
-  const std::uint64_t available =
-      block_size != 0 && blocks > kMax / block_size ? kMax : blocks * block_size;
   if (available >= limits_.disk_reserve_bytes && bytes <= available - limits_.disk_reserve_bytes) {
     return nullptr;
   }

@@ -1,13 +1,13 @@
 #include "artifact_internal.hpp"
 
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <system_error>
 
@@ -239,8 +239,8 @@ std::uint64_t CompleteManifestBytes(const int descriptor, const std::uint64_t si
   while (end > 0) {
     const std::uint64_t begin = end > buffer.size() ? end - buffer.size() : 0;
     const auto count = static_cast<std::size_t>(end - begin);
-    if (pread(descriptor, buffer.data(), count, static_cast<off_t>(begin)) !=
-        static_cast<ssize_t>(count)) {
+    if (!ReadEvidenceAt(descriptor, std::as_writable_bytes(std::span(buffer).first(count)),
+                        begin)) {
       return kUnreadableManifest;
     }
     for (std::size_t index = count; index > 0; --index) {
@@ -261,8 +261,8 @@ bool TruncateManifest(const int directory, const std::uint64_t size) noexcept {
     return false;
   }
   const bool truncated =
-      ftruncate(descriptor, static_cast<off_t>(size)) == 0 && fsync(descriptor) == 0;
-  return close(descriptor) == 0 && truncated;
+      TruncateEvidenceDescriptor(descriptor, size) && SyncEvidenceDescriptor(descriptor);
+  return CloseEvidenceDescriptor(descriptor) && truncated;
 }
 
 }  // namespace artifact_detail

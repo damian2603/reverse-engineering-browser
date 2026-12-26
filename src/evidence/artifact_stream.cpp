@@ -1,8 +1,6 @@
 #include "reb/artifact.hpp"
 
-#include <dirent.h>
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -48,38 +46,20 @@ namespace {
 // manifest and the byte limit, and a request or response body is sensitive, so
 // they must not outlive the session that wrote them.
 [[nodiscard]] bool RemoveAbandonedStreamFiles(const int directory, std::uint64_t& removed) {
-  const int iterator_descriptor = dup(directory);
-  DIR* const entries = iterator_descriptor < 0 ? nullptr : fdopendir(iterator_descriptor);
-  if (!entries) {
-    if (iterator_descriptor >= 0) {
-      close(iterator_descriptor);
-    }
+  std::vector<std::string> entries;
+  if (!ListEvidenceDirectory(directory, entries)) {
     return false;
   }
-  rewinddir(entries);
-  std::vector<std::string> names;
-  bool valid = true;
-  while (true) {
-    errno = 0;
-    const auto* entry = readdir(entries);
-    if (!entry) {
-      valid = errno == 0;
-      break;
+  for (const std::string& name : entries) {
+    if (!IsStreamFileName(name)) {
+      continue;
     }
-    if (IsStreamFileName(entry->d_name)) {
-      names.emplace_back(entry->d_name);
-    }
-  }
-  rewinddir(entries);
-  closedir(entries);
-  for (const std::string& name : names) {
-    if (unlinkat(directory, name.c_str(), 0) != 0) {
-      valid = false;
-      break;
+    if (!RemoveEvidenceEntry(directory, name)) {
+      return false;
     }
     ++removed;
   }
-  return valid;
+  return true;
 }
 
 }  // namespace artifact_detail
@@ -162,13 +142,14 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveStreamFrame(std::istream& stream,
                                                  O_WRONLY | O_APPEND);
   std::size_t written = 0;
   while (descriptor >= 0 && written < frame.data_size) {
-    const ssize_t count = write(descriptor, buffer.data() + written, frame.data_size - written);
+    const std::ptrdiff_t count =
+        WriteEvidenceDescriptor(descriptor, buffer.data() + written, frame.data_size - written);
     if (count <= 0 && errno != EINTR) {
       break;
     }
     written += count > 0 ? static_cast<std::size_t>(count) : 0;
   }
-  if (descriptor < 0 || close(descriptor) != 0 || written != frame.data_size) {
+  if (descriptor < 0 || !CloseEvidenceDescriptor(descriptor) || written != frame.data_size) {
     DropStream(frame.artifact_id);
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to write artifact stream data");
   }
@@ -215,11 +196,11 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
     remaining -= static_cast<std::uint64_t>(requested);
   }
   copy.flush();
-  copied = copied && static_cast<bool>(copy) && fsync(copy.Descriptor()) == 0;
+  copied = copied && static_cast<bool>(copy) && SyncEvidenceDescriptor(copy.Descriptor());
   copy.close();
   source.close();
   if (!copied || !copy) {
-    static_cast<void>(unlinkat(directory, snapshot_name.c_str(), 0));
+    static_cast<void>(RemoveEvidenceEntry(directory, snapshot_name));
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to copy artifact checkpoint");
   }
   ArtifactHeader header = open.header;
@@ -254,9 +235,9 @@ ArtifactReceiveStatus ArtifactReceiver::End(const std::uint64_t artifact_id,
   }
   const int directory = evidence_guard_.Directory();
   const int descriptor = EvidenceGuard::OpenFile(directory, open.temporary_name, O_RDONLY);
-  const bool durable = descriptor >= 0 && fsync(descriptor) == 0;
+  const bool durable = descriptor >= 0 && SyncEvidenceDescriptor(descriptor);
   if (descriptor >= 0) {
-    close(descriptor);
+    static_cast<void>(CloseEvidenceDescriptor(descriptor));
   }
   if (!durable) {
     DropStream(artifact_id);
@@ -278,7 +259,7 @@ void ArtifactReceiver::DropStream(const std::uint64_t artifact_id) noexcept {
     return;
   }
   static_cast<void>(
-      unlinkat(evidence_guard_.Directory(), found->second->temporary_name.c_str(), 0));
+      RemoveEvidenceEntry(evidence_guard_.Directory(), found->second->temporary_name));
   streams_.erase(found);
 }
 
@@ -296,7 +277,7 @@ void ArtifactReceiver::AbortStream(const std::uint64_t artifact_id,
                                              DigestHex(bytes.Final()) + ".bin", O_RDONLY);
     stored = blob >= 0;
     if (stored) {
-      close(blob);
+      static_cast<void>(CloseEvidenceDescriptor(blob));
     }
   }
   if (stored) {
