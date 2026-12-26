@@ -1,3 +1,5 @@
+// Local IPC transport: POSIX sockets, and named pipes plus the
+// capture-stop named event on Windows.
 #include "reb/local_ipc.hpp"
 
 #if defined(_WIN32)
