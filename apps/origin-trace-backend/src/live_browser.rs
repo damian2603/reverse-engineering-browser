@@ -12,7 +12,6 @@ use crate::{
 use base64::Engine;
 use serde_json::{Value, json};
 use std::{
-    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -67,6 +66,7 @@ pub struct LiveBrowser {
     binary: Option<PathBuf>,
     profile: Option<PathBuf>,
     launcher_pid: Option<i32>,
+    capture_session_id: Option<u64>,
     store: PathBuf,
     wasm_budget_reset_file: Option<PathBuf>,
     /// The browser held its profile once, so without it now it was closed.
@@ -89,6 +89,7 @@ impl LiveBrowser {
             binary: options.brave_binary.clone(),
             profile: options.brave_profile.clone(),
             launcher_pid: options.launcher_pid,
+            capture_session_id: options.capture_session_id,
             store: options.store.clone(),
             wasm_budget_reset_file: options.wasm_budget_reset_file.clone(),
             seen: AtomicBool::new(false),
@@ -108,9 +109,10 @@ impl LiveBrowser {
         }
     }
 
-    /// The process that holds the profile's singleton lock, when it is alive.
-    /// Chromium's lock is a symlink whose target is `<host>-<pid>`.
+    /// The process that holds this exact profile's Chromium singleton.
+    #[cfg(unix)]
     fn holder(profile: &Path) -> Option<i32> {
+        // On Unix Chromium encodes the owner PID in SingletonLock's symlink.
         let target = std::fs::read_link(profile.join("SingletonLock")).ok()?;
         let pid = target
             .to_str()?
@@ -120,6 +122,85 @@ impl LiveBrowser {
             .ok()
             .filter(|pid| *pid > 0)?;
         alive(pid).then_some(pid)
+    }
+
+    /// Windows Chromium holds a message-only window whose class is
+    /// Chrome_MessageWindow and whose title is the user-data directory. Match
+    /// that title to this session's profile instead of searching for a
+    /// process named brave.exe, which could belong to another profile.
+    #[cfg(windows)]
+    fn holder(profile: &Path) -> Option<i32> {
+        use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+
+        type Hwnd = *mut c_void;
+        const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+        const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn FindWindowExW(
+                parent: Hwnd,
+                child_after: Hwnd,
+                class_name: *const u16,
+                window_name: *const u16,
+            ) -> Hwnd;
+            fn GetWindowTextLengthW(window: Hwnd) -> i32;
+            fn GetWindowTextW(window: Hwnd, text: *mut u16, max_count: i32) -> i32;
+            fn GetWindowThreadProcessId(window: Hwnd, process_id: *mut u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Hwnd;
+            fn WaitForSingleObject(handle: Hwnd, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: Hwnd) -> i32;
+        }
+
+        let profile = std::fs::canonicalize(profile).ok()?;
+        let expected = profile.to_string_lossy().replace('/', "\\").to_lowercase();
+        let class: Vec<u16> = "Chrome_MessageWindow"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut after = std::ptr::null_mut();
+        loop {
+            let window = unsafe {
+                FindWindowExW(HWND_MESSAGE, after, class.as_ptr(), std::ptr::null())
+            };
+            if window.is_null() {
+                return None;
+            }
+            after = window;
+            let length = unsafe { GetWindowTextLengthW(window) };
+            if length <= 0 || length > 32_768 {
+                continue;
+            }
+            let mut title = vec![0u16; length as usize + 1];
+            let copied = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+            if copied <= 0 {
+                continue;
+            }
+            title.truncate(copied as usize);
+            let actual = String::from_utf16_lossy(&title)
+                .replace('/', "\\")
+                .to_lowercase();
+            if actual != expected {
+                continue;
+            }
+            let mut process_id = 0u32;
+            if unsafe { GetWindowThreadProcessId(window, &mut process_id) } == 0
+                || process_id == 0
+                || process_id > i32::MAX as u32
+            {
+                return None;
+            }
+            let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process_id) };
+            if process.is_null() {
+                return None;
+            }
+            let state = unsafe { WaitForSingleObject(process, 0) };
+            unsafe { CloseHandle(process) };
+            return (state == WAIT_TIMEOUT).then_some(process_id as i32);
+        }
     }
 
     /// `starting` until the browser first holds its profile, then `running`,
@@ -278,7 +359,8 @@ impl LiveBrowser {
                 .spawn()?;
             match tokio::time::timeout_at(deadline, relay.wait()).await {
                 Ok(Ok(status)) if status.success() => break,
-                Ok(Ok(status)) if status.signal().is_some() && launches < RELAY_LAUNCHES => {
+                #[cfg(unix)]
+                Ok(Ok(status)) if relay_was_signaled(&status) && launches < RELAY_LAUNCHES => {
                     launches += 1;
                 }
                 Ok(Ok(_)) | Ok(Err(_)) => {
@@ -755,22 +837,63 @@ impl LiveBrowser {
             )
             .with_code(Code::DependencyUnavailable));
         };
-        // The launcher is this process's parent. A different parent means the
-        // launcher is gone and the PID may now name an unrelated process.
         #[cfg(unix)]
-        if unsafe { libc::getppid() } != launcher {
-            return Err(Error::conflict(
-                "The live-session launcher is no longer running; nothing was stopped.",
-            )
-            .with_code(Code::TargetUnavailable));
-        }
-        tokio::spawn(async move {
-            tokio::time::sleep(END_GRACE).await;
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(launcher, libc::SIGTERM);
+        {
+            // The launcher is this process's parent. A different parent means
+            // the launcher is gone and the PID may now name an unrelated process.
+            if unsafe { libc::getppid() } != launcher {
+                return Err(Error::conflict(
+                    "The live-session launcher is no longer running; nothing was stopped.",
+                )
+                .with_code(Code::TargetUnavailable));
             }
-        });
+            tokio::spawn(async move {
+                tokio::time::sleep(END_GRACE).await;
+                // SAFETY: parent identity was checked immediately before scheduling.
+                unsafe { libc::kill(launcher, libc::SIGTERM) };
+            });
+        }
+        #[cfg(windows)]
+        {
+            use std::{
+                ffi::c_void,
+                os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            };
+            const EVENT_MODIFY_STATE: u32 = 0x0002;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+                fn SetEvent(event: *mut c_void) -> i32;
+            }
+            let session_id = self.capture_session_id.ok_or_else(|| {
+                Error::conflict(
+                    "This backend has no capture-session identity, so it cannot end its session safely.",
+                )
+                .with_code(Code::DependencyUnavailable)
+            })?;
+            let name: Vec<u16> = format!("Local\\REB.Stop.v1.{session_id}.session")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // The C++ broker creates this current-user-only event at startup.
+            // Opening it proves this process is addressing the correct session.
+            let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+            if raw.is_null() {
+                return Err(Error::conflict(
+                    "The named session-end event is unavailable; the live session was not stopped.",
+                )
+                .with_code(Code::TargetUnavailable));
+            }
+            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let _launcher_pid = launcher;
+            tokio::spawn(async move {
+                tokio::time::sleep(END_GRACE).await;
+                // SAFETY: the owned handle stays alive through SetEvent.
+                unsafe {
+                    let _ = SetEvent(event.as_raw_handle() as *mut c_void);
+                }
+            });
+        }
         let mut result = json!({"ok": true, "action": "end", "ending": true});
         if self.ending.swap(true, Ordering::Relaxed) {
             result["already_ending"] = json!(true);
@@ -784,6 +907,78 @@ impl LiveBrowser {
 fn describe(result: &mut Value, opened: native_input::Opened) {
     browser_page::note_opened(result, opened.kept, opened.state, opened.url.as_deref());
     browser_page::note_place(result, opened.place);
+}
+
+#[cfg(unix)]
+fn relay_was_signaled(status: &std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().is_some()
+}
+
+#[cfg(windows)]
+fn replace_wasm_budget_file(temporary: &Path, destination: &Path) -> Result<()> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+    let open_private = |path: &Path| -> Result<Option<std::fs::File>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+        {
+            Ok(file)
+                if crate::windows_fs::is_private_file(&file)
+                    && crate::windows_fs::same_file(&file, path).unwrap_or(false) =>
+            {
+                Ok(Some(file))
+            }
+            Ok(_) => Err(Error::conflict(
+                "The Wasm sample-budget reset file is not a private regular file.",
+            )
+            .with_code(Code::DependencyUnavailable)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::conflict(
+                "The Wasm sample-budget reset file could not be updated.",
+            )
+            .with_code(Code::DependencyUnavailable)),
+        }
+    };
+    let source = open_private(temporary)?.ok_or_else(|| {
+        Error::conflict("The Wasm sample-budget reset temporary file disappeared.")
+            .with_code(Code::DependencyUnavailable)
+    })?;
+    let destination_handle = open_private(destination)?;
+    // Keep both handles alive until the path-based atomic replacement returns.
+    let _source = source;
+    let _destination = destination_handle;
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let source_path = wide(temporary);
+    let destination_path = wide(destination);
+    if unsafe {
+        MoveFileExW(
+            source_path.as_ptr(),
+            destination_path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(Error::conflict(
+            "The Wasm sample-budget reset file could not be updated.",
+        )
+        .with_code(Code::DependencyUnavailable));
+    }
+    Ok(())
 }
 
 /// Network records stored after `cursor`, and where the read stopped. One
@@ -824,19 +1019,31 @@ fn counted_after(path: &Path, cursor: u64, counts: impl Fn(&Value) -> bool) -> R
 /// never observes a torn decimal.
 pub fn bump_wasm_budget_reset(path: &Path) -> Result<u64> {
     let lock_path = path.with_extension("lock");
-    let lock = {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|_| {
-                Error::conflict("The Wasm sample-budget reset file could not be updated.")
-                    .with_code(Code::DependencyUnavailable)
-            })?
-    };
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let lock = options.open(&lock_path).map_err(|_| {
+        Error::conflict("The Wasm sample-budget reset file could not be updated.")
+            .with_code(Code::DependencyUnavailable)
+    })?;
+    #[cfg(windows)]
+    if !crate::windows_fs::is_private_file(&lock)
+        || !crate::windows_fs::same_file(&lock, &lock_path).unwrap_or(false)
+    {
+        return Err(Error::conflict(
+            "The Wasm sample-budget reset lock is not a private regular file.",
+        )
+        .with_code(Code::DependencyUnavailable));
+    }
     lock_wasm_budget_reset(&lock)?;
     let result = bump_wasm_budget_reset_locked(path);
     unlock_wasm_budget_reset(&lock);
@@ -859,17 +1066,31 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
     let temporary = path.with_extension("tmp");
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|_| {
-                Error::conflict("The Wasm sample-budget reset file could not be updated.")
-                    .with_code(Code::DependencyUnavailable)
-            })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = options.open(&temporary).map_err(|_| {
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable)
+        })?;
+        #[cfg(windows)]
+        if !crate::windows_fs::is_private_file(&file)
+            || !crate::windows_fs::same_file(&file, &temporary).unwrap_or(false)
+        {
+            return Err(Error::conflict(
+                "The Wasm sample-budget reset temporary file is not private.",
+            )
+            .with_code(Code::DependencyUnavailable));
+        }
         writeln!(file, "{next}").map_err(|_| {
             Error::conflict("The Wasm sample-budget reset file could not be updated.")
                 .with_code(Code::DependencyUnavailable)
@@ -879,13 +1100,17 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
                 .with_code(Code::DependencyUnavailable)
         })?;
     }
+    #[cfg(unix)]
     std::fs::rename(&temporary, path).map_err(|_| {
         Error::conflict("The Wasm sample-budget reset file could not be updated.")
             .with_code(Code::DependencyUnavailable)
     })?;
+    #[cfg(windows)]
+    replace_wasm_budget_file(&temporary, path)?;
     Ok(next)
 }
 
+#[cfg(unix)]
 fn lock_wasm_budget_reset(file: &std::fs::File) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     // Blocking is safe: each critical section is one small read and rename.
@@ -900,9 +1125,23 @@ fn lock_wasm_budget_reset(file: &std::fs::File) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn unlock_wasm_budget_reset(file: &std::fs::File) {
     use std::os::unix::io::AsRawFd;
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(windows)]
+fn lock_wasm_budget_reset(file: &std::fs::File) -> Result<()> {
+    file.lock().map_err(|_| {
+        Error::conflict("The Wasm sample-budget reset file could not be updated.")
+            .with_code(Code::DependencyUnavailable)
+    })
+}
+
+#[cfg(windows)]
+fn unlock_wasm_budget_reset(file: &std::fs::File) {
+    let _ = file.unlock();
 }
 
 fn parse_wasm_budget_generation(text: &str) -> Option<u64> {
@@ -917,12 +1156,30 @@ fn parse_wasm_budget_generation(text: &str) -> Option<u64> {
 fn alive(pid: i32) -> bool {
     #[cfg(unix)]
     {
+        // SAFETY: signal zero only checks whether this PID is still present.
         unsafe { libc::kill(pid, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        false
+        use std::ffi::c_void;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if pid <= 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid as u32) };
+        if handle.is_null() {
+            return false;
+        }
+        let state = unsafe { WaitForSingleObject(handle, 0) };
+        unsafe { CloseHandle(handle) };
+        state == WAIT_TIMEOUT
     }
 }
 
