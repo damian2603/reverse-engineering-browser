@@ -17,7 +17,6 @@
 #include <string_view>
 #include <utility>
 
-#include "../local_resources.hpp"
 #include "../stop_record.hpp"
 #include "../stop_signal.hpp"
 #include "reb/capture_stream_end.hpp"
@@ -480,6 +479,7 @@ enum class TimedReadStatus {
   kEndOfFile,
   kExpired,
   kStopped,
+  kAuthenticationRejected,
   kError,
 };
 
@@ -518,6 +518,11 @@ TimedReadStatus AuthenticateUntil(reb::LocalIpcConnection& connection,
         status == reb::LocalIpcIoResult::kEndOfStream) {
       return TimedReadStatus::kStopped;
     }
+  }
+  if (status == reb::LocalIpcIoResult::kError) {
+    // Authentication happens before any application event can be admitted.
+    // Preserve its dedicated outcome in the broker's stop record.
+    return TimedReadStatus::kAuthenticationRejected;
   }
   return TranslateReadStatus(status);
 }
@@ -719,6 +724,12 @@ Outcome IngestSocket(reb::LocalIpcConnection& connection,
     outcome.detail = "the browser closed the connection before it authenticated";
     return outcome;
   }
+  if (hello_status == TimedReadStatus::kAuthenticationRejected) {
+    std::cerr << "Broker authentication rejected: " << error << '\n';
+    outcome.ending = Ending::kAuthenticationRejected;
+    outcome.detail = error;
+    return outcome;
+  }
   if (hello_status != TimedReadStatus::kComplete) {
     std::cerr << "Unable to read broker authentication: " << error << '\n';
     outcome.ending = Ending::kReadError;
@@ -766,7 +777,7 @@ Outcome IngestSocket(reb::LocalIpcConnection& connection,
       // while the browser carries on.
       const int signal = reb::services::StopSignal::Signal();
       Drain(
-          descriptor, options,
+          connection, options,
           signal == SIGTERM || signal == SIGINT ? DrainKind::kSessionEnd : DrainKind::kCaptureStop,
           reader, out, outcome);
       return outcome;
