@@ -208,7 +208,7 @@ fn refuse() -> ! {
             Storage::FileSystem::WriteFile,
             System::{
                 Console::{GetStdHandle, STD_OUTPUT_HANDLE},
-                Threading::ExitProcess,
+                Threading::{GetCurrentProcess, TerminateProcess},
             },
         };
         let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -220,7 +220,8 @@ fn refuse() -> ! {
             &mut written,
             std::ptr::null_mut(),
         );
-        ExitProcess(75);
+        TerminateProcess(GetCurrentProcess(), 75);
+        std::hint::unreachable_unchecked()
     }
     #[cfg(not(any(unix, windows)))]
     std::process::exit(75);

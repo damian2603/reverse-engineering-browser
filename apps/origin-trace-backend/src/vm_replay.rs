@@ -25,9 +25,11 @@ use crate::{
 };
 use serde_json::{Value, json};
 #[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
@@ -43,14 +45,26 @@ const MOST_REPORT: u64 = 16 << 20;
 
 /// Opens a file of a replay's folder. The program that wrote it ran recorded code,
 /// so a link or a pipe in its place is not followed.
+#[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    #[cfg(windows)]
-    crate::windows_platform::no_reparse(&mut options);
-    let file = options.open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_platform::open_regular_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }

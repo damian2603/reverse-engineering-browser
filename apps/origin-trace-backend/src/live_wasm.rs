@@ -149,7 +149,7 @@ impl Val {
     }
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn num_name(ty: NumType) -> &'static str {
     match ty {
         NumType::I32 => "i32",

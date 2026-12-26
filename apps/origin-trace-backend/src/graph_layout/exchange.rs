@@ -214,6 +214,16 @@ fn stopped(status: std::io::Result<std::process::ExitStatus>) -> Stop {
             "The layout worker stopped on signal {signal} while laying out this graph"
         ));
     }
+    #[cfg(windows)]
+    if status
+        .code()
+        .is_some_and(|code| (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32)))
+    {
+        return Stop::Graph(format!(
+            "The layout worker terminated with Windows exception status {:#010x} while laying out this graph",
+            status.code().unwrap_or_default() as u32
+        ));
+    }
     match status.code() {
         Some(MEMORY_EXIT) => Stop::Graph(format!(
             "The layout worker exceeded its {} GiB memory limit on this graph",

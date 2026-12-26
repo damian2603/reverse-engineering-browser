@@ -66,7 +66,13 @@ impl Folder {
             .mode(0o600)
             .open(&named)?;
         #[cfg(windows)]
-        let owner = crate::windows_platform::create_new_private_file(&named, false)?;
+        let owner = {
+            let owner = crate::windows_platform::create_new_private_file(&named, false)?;
+            if !crate::windows_platform::is_private_file(&owner) {
+                return Err(std::io::Error::other("owner lock file is not private"));
+            }
+            owner
+        };
         #[cfg(not(any(unix, windows)))]
         let owner = OpenOptions::new()
             .write(true)
@@ -120,20 +126,8 @@ fn remove_unowned(folder: &Path) -> Result<()> {
         return Ok(());
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        let Ok(dir) = crate::windows_platform::open_dir_nofollow(folder) else {
-            return Ok(());
-        };
-        let Ok(info) = crate::windows_platform::handle_info(&dir) else {
-            return Ok(());
-        };
-        if !info.is_dir()
-            || info.is_reparse_point()
-            || !crate::windows_platform::validate_handle_security(dir.as_raw_handle(), false, true)
-        {
-            return Ok(());
-        }
+    if !crate::windows_platform::is_private_directory(folder) {
+        return Ok(());
     }
     #[cfg(not(any(unix, windows)))]
     if !metadata.is_dir() {
@@ -152,6 +146,10 @@ fn remove_unowned(folder: &Path) -> Result<()> {
         }
         owner => owner?,
     };
+    #[cfg(windows)]
+    if !crate::windows_platform::is_private_file(&owner) {
+        return Ok(());
+    }
     if owner.try_lock().is_err() {
         return Ok(());
     }
@@ -165,19 +163,8 @@ fn remove_unowned(folder: &Path) -> Result<()> {
         }
     }
     #[cfg(windows)]
-    {
-        let Ok(locked) = crate::windows_platform::handle_info(&owner) else {
-            return Ok(());
-        };
-        let Ok(held_file) = crate::windows_platform::open_file_nofollow(&named, false) else {
-            return Ok(());
-        };
-        let Ok(held) = crate::windows_platform::handle_info(&held_file) else {
-            return Ok(());
-        };
-        if (held.volume, held.file_index) != (locked.volume, locked.file_index) {
-            return Ok(());
-        }
+    if !crate::windows_platform::same_file(&owner, &named)? {
+        return Ok(());
     }
     remove_files(folder)
 }
@@ -236,6 +223,9 @@ fn in_use(file: &Path) -> Result<bool> {
     #[cfg(windows)]
     {
         let file = crate::windows_platform::open_file_nofollow(file, true)?;
+        if !crate::windows_platform::is_private_file(&file) {
+            return Ok(true);
+        }
         match crate::windows_platform::try_lock_exclusive(&file) {
             Ok(()) => {
                 let _ = crate::windows_platform::unlock(&file);

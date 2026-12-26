@@ -72,7 +72,25 @@ pub fn lock(session: &Path) -> Result<Option<File>> {
             _ => {}
         }
         #[cfg(windows)]
-        crate::windows_platform::create_dir_all_private(&folder)?;
+        {
+            match std::fs::symlink_metadata(&folder) {
+                Ok(metadata) => {
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return Err(std::io::Error::other(format!(
+                            "{} is no folder",
+                            folder.display()
+                        )));
+                    }
+                    if !crate::windows_platform::is_private_directory(&folder) {
+                        return Err(std::io::Error::other("replay folder is not privately owned"));
+                    }
+                }
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                    crate::windows_platform::create_dir_all_private(&folder)?;
+                }
+                Err(why) => return Err(why),
+            }
+        }
         #[cfg(not(any(unix, windows)))]
         match std::fs::create_dir(&folder) {
             Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => return Err(why),
@@ -96,7 +114,9 @@ pub fn lock(session: &Path) -> Result<Option<File>> {
         let lock_file = folder.join(LOCK);
         let file = options.open(&lock_file)?;
         #[cfg(windows)]
-        crate::windows_platform::set_private_security(&lock_file)?;
+        if !crate::windows_platform::is_private_file(&file) {
+            return Err(std::io::Error::other("replay lock file is not private"));
+        }
         Ok(file)
     };
     let failed =

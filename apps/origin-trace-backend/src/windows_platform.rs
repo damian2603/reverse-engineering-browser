@@ -43,9 +43,10 @@ use windows_sys::Win32::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
         FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle,
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, UnlockFileEx, WRITE_DAC, WRITE_OWNER,
+        FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        GetFileInformationByHandle, GetFileType, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW, OPEN_EXISTING, UnlockFileEx, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         IO::OVERLAPPED,
@@ -433,7 +434,90 @@ pub(crate) fn open_file_nofollow(path: &Path, writable: bool) -> io::Result<File
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// Creates a new file exclusively with a protected user-only DACL, refusing to
+/// Opens an existing disk file without following a final reparse point.
+///
+/// Mirrors POSIX `O_NOFOLLOW` followed by a regular-file check: rejects
+/// symlinks, junctions, directories, pipes, and devices on the opened handle.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
+    let wide = wide_null(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a fresh owned file handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let info = handle_info(&file)?;
+    // SAFETY: `file` owns a valid Win32 handle.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK || !info.is_regular() {
+        return Err(io::Error::other(
+            "refusing to open a reparse point or non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Verifies a private, non-reparse directory owned by the current user (or
+/// SYSTEM/Administrators when running elevated) without untrusted content ACEs.
+pub(crate) fn is_private_directory(path: &Path) -> bool {
+    let Ok(dir) = open_dir_nofollow(path) else {
+        return false;
+    };
+    let Ok(info) = handle_info(&dir) else {
+        return false;
+    };
+    info.is_dir()
+        && !info.is_reparse_point()
+        && validate_handle_security(dir.as_raw_handle(), true, true)
+}
+
+/// Verifies a private, regular, single-link file from its already-open handle.
+pub(crate) fn is_private_file(file: &File) -> bool {
+    let Ok(info) = handle_info(file) else {
+        return false;
+    };
+    info.is_regular()
+        && info.links == 1
+        && validate_handle_security(file.as_raw_handle(), true, true)
+}
+
+/// Compares an open handle with the current path entry, rejecting reparse points.
+pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    let wide = wide_null(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated. Attributes-only open avoids blocking on
+    // share-read restrictions while still refusing to follow a final reparse point.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a fresh owned file handle.
+    let other = unsafe { File::from_raw_handle(handle) };
+    let first = handle_info(file)?;
+    let second = handle_info(&other)?;
+    Ok(!second.is_reparse_point()
+        && first.volume == second.volume
+        && first.file_index == second.file_index)
+}
 /// follow or replace any existing entry.
 pub(crate) fn create_new_private_file(path: &Path, readable: bool) -> io::Result<File> {
     let security = UserOnlySecurity::new()?;
