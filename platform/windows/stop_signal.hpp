@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <string>
 #include <thread>
-#include <wstring>
 
 namespace reb::windows {
 

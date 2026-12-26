@@ -699,7 +699,7 @@ void TestNamedStopEventReasons() {
     Check(stop.Install(kCaptureSession, error), error.c_str());
     Check(stop.reason() == reb::windows::StopReason::kNone, "fresh named stop event has no reason");
     const std::wstring name = StopSignal::CaptureStopEventName(kCaptureSession);
-    Check(name == L"Local\\REB.Stop.v1.3296389878489745409.capture",
+    Check(name == L"Local\\REB.Stop.v1.14170330100429881345.capture",
           "capture-stop event name follows the documented per-session format");
     HANDLE sender = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
     Check(sender != nullptr, "same-user process can open the private capture-stop event");

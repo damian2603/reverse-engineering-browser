@@ -10,6 +10,7 @@
 
 #include <sddl.h>
 
+#include <exception>
 #include <utility>
 
 namespace reb::windows {

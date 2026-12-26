@@ -19,9 +19,9 @@ class StopSignal final {
  public:
   enum class Wait { kReady, kStopped, kTimedOut, kInterrupted, kFailed };
 
-  // Windows stop requests are delivered through a process-wide manual-reset
-  // event. The signal list is accepted for source compatibility; console
-  // control events all mean session shutdown on Windows.
+  // A local aggregate event wakes this process. For live sessions, two
+  // current-user-only named events carry capture-stop vs session-end from the
+  // launcher; console control events always mean session-end.
   [[nodiscard]] static bool Install(const std::initializer_list<int> signals,
                                     const std::uint64_t session_id = 0) noexcept {
     static_cast<void>(signals);
