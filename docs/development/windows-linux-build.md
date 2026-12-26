@@ -4,7 +4,7 @@
 product. Native Windows support for the whole product still requires a port,
 not just a different build command.** The standalone C++ core and services now
 have a native Windows build (CMake + MSVC, named-pipe local IPC, Windows CI),
-including the recorder and its verifier; the Rust backend, the Origin Trace
+including the recorder, its verifier and the native console helper; the Rust backend, the Origin Trace
 host and the instrumented Brave do not. The C++ tools, Rust backend and browser-based development UI
 already have Linux CI coverage. Windows users can also try that smaller
 development workflow inside WSL 2; it does not produce a Windows executable
@@ -14,7 +14,7 @@ This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineer
 The native Windows section describes the `windows-port-jaga` milestone. Its
 Windows workflow (`.github/workflows/windows.yml`) runs the commands below
 on `windows-latest`, where the MSVC build, the portable C++ tests and the
-broker/receiver/recorder end-to-end run pass; treat a green run on the branch, not
+broker/receiver/recorder/console end-to-end run pass; treat a green run on the branch, not
 this guide, as the proof for any given revision. WSL has **not** been build-tested for this
 guide: the WSL instructions are an adaptation of the Linux targets, not a
 verified Windows release. The implementation and CI links below identify the
@@ -48,10 +48,11 @@ python tests/windows_e2e.py build-windows/Release
 ```
 
 That builds `reb-event-broker.exe`, `reb-artifact-receiver.exe`,
-`reb-recorder.exe`, `reb-recording-verify.exe`, `reb-event-producer.exe`
+`reb-recorder.exe`, `reb-recording-verify.exe`, `reb-console.exe`,
+`reb-event-producer.exe`
 and `reb-artifact-producer.exe` with a static CRT, runs the portable C++
 test suite (including the recording ring, verifier and recorder-IPC
-tests), and drives the broker, receiver and recorder end to end over
+tests), and drives the broker, receiver, recorder and console end to end over
 named pipes. The same commands are what the Windows workflow
 runs on `windows-latest`.
 
@@ -96,6 +97,15 @@ What the port preserves from the POSIX services:
   grant is not ported: the overlay's recorder client still speaks POSIX
   descriptors. [The recorder README](../../services/recorder/README.md)
   has the full list.
+- **Native console.** `reb-console.exe` listens on the named pipe derived
+  from `--socket`, authenticates the browser peer (current user, token,
+  session) exactly as the POSIX helper authenticates its Unix-socket peer,
+  and speaks the same console protocol in REPL and `--bridge` modes. The
+  overlay's poll()-based console I/O is replaced on Windows by the local
+  IPC transport's bounded reads/writes; in bridge mode the owner's stdin
+  pipe is peeked for a Stop between 50 ms read slices. The browser side
+  (the overlay's console session) is not ported yet, so no Windows Brave
+  connects to it today; the e2e drives it with a scripted peer.
 - **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
   with the same drain and stop record as `SIGINT`/`SIGTERM`. The broker's
   capture-stop that leaves the browser running is a named event instead of

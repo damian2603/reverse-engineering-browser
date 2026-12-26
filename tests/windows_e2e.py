@@ -13,7 +13,9 @@ was recorded, which the verifier refuses) and --recover-only over an
 empty folder; a grant over the control connection is proven by
 tests/recording_ipc_test.cpp, which ctest runs. On Windows the broker's
 capture-stop named event is also exercised: a pre-created event refuses
-startup, and signaling the event stops a listening broker cleanly.
+startup, and signaling the event stops a listening broker cleanly. The
+native console helper is driven by a scripted peer that authenticates and
+answers its target listing.
 
 Usage: windows_e2e.py BUILD_DIR
 BUILD_DIR holds reb-event-broker[.exe] and friends (build-windows/Release
@@ -23,6 +25,7 @@ for a Visual Studio generator).
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -259,6 +262,130 @@ def check_recorder(recorder: Path, verify: Path, root: Path, token: Path) -> Non
     )
 
 
+def pipe_name(socket_path: Path) -> str:
+    """The named pipe ListenOnLocalSocket derives from a socket path."""
+    value = 14695981039346656037
+    units = memoryview(str(socket_path).encode("utf-16-le")).cast("H")
+    for unit in units:
+        if 0x41 <= unit <= 0x5A:
+            unit += 0x20
+        if unit == 0x2F:
+            unit = 0x5C
+        value ^= unit
+        value = (value * 1099511628211) % (1 << 64)
+    base = socket_path.name
+    sanitized = "".join(c if c.isalnum() and c.isascii() or c in ".-_" else "-" for c in base)[:32]
+    return f"\\\\.\\pipe\\reb-{sanitized or 'endpoint'}-{value:016x}"
+
+
+def check_console(console: Path, root: Path, token: Path) -> None:
+    """The console helper authenticates a peer and lists its targets.
+
+    A scripted peer plays the browser: it sends the local IPC hello, reads
+    the targets request, and answers with an empty listing. The helper then
+    reads :quit on stdin and exits 0.
+    """
+    socket_path = root / "console.sock"
+    log = root / "console.log"
+    log_file = log.open("wb")
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    process = subprocess.Popen(
+        [str(console), "--socket", str(socket_path), "--token-file", str(token),
+         "--session", SESSION],
+        stdin=subprocess.PIPE, stdout=log_file, stderr=subprocess.STDOUT, **kwargs,
+    )
+    try:
+        token_bytes = bytes.fromhex(token.read_text().strip())
+        hello = struct.pack("<IHHQ", 0x52454249, 1, 64, int(SESSION)) + token_bytes + bytes(16)
+        assert len(hello) == 64
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            handle = None
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                handle = kernel32.CreateFileW(
+                    pipe_name(socket_path), 0xC0000000, 0, None, 3, 0, None)
+                if handle not in (None, -1, 0xFFFFFFFFFFFFFFFF):
+                    break
+                time.sleep(0.1)
+            check(bool(handle) and handle != 0xFFFFFFFFFFFFFFFF,
+                  "the console pipe can be opened")
+
+            def send(data: bytes) -> None:
+                written = ctypes.c_ulong(0)
+                ok = kernel32.WriteFile(ctypes.c_void_p(handle), data, len(data),
+                                        ctypes.byref(written), None)
+                check(bool(ok) and written.value == len(data), "console peer write")
+
+            def receive(count: int) -> bytes:
+                data = b""
+                while len(data) < count:
+                    buffer = ctypes.create_string_buffer(count - len(data))
+                    read = ctypes.c_ulong(0)
+                    ok = kernel32.ReadFile(ctypes.c_void_p(handle), buffer,
+                                           len(buffer), ctypes.byref(read), None)
+                    check(bool(ok) and read.value > 0, "console peer read")
+                    data += buffer.raw[: read.value]
+                return data
+
+            def close_peer() -> None:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        else:
+            import socket as socket_module
+
+            peer = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+            peer.settimeout(30)
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    peer.connect(str(socket_path))
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.1)
+            send = peer.sendall
+
+            def receive(count: int) -> bytes:
+                data = b""
+                while len(data) < count:
+                    chunk = peer.recv(count - len(data))
+                    check(bool(chunk), "console peer read")
+                    data += chunk
+                return data
+
+            close_peer = peer.close
+        try:
+            send(hello)
+            request = receive(32)
+            magic, version, operation, request_id = struct.unpack("<IHHQ", request[:16])
+            check(magic == 0x43424552 and version == 4 and operation == 1,
+                  "the console asked for the target listing")
+            # Empty listing: status ok, type targets (10), no items/payload.
+            response = struct.pack("<IHHQHHIII", 0x43424552, 4, 0, request_id, 10, 0, 0, 0, 0)
+            assert len(response) == 32
+            send(response)
+        finally:
+            close_peer()
+        process.stdin.write(b":quit\n")
+        process.stdin.close()
+        code = process.wait(timeout=30)
+        check(code == 0, f"the console exited cleanly ({code})")
+        check("targets[0]" in log.read_text(errors="replace"),
+              "the console printed the empty target listing")
+    except BaseException:
+        process.kill()
+        print(log.read_text(errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        log_file.close()
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -270,6 +397,7 @@ def main() -> int:
     artifact_producer = executable(build_dir, "reb-artifact-producer")
     recorder = executable(build_dir, "reb-recorder")
     verify = executable(build_dir, "reb-recording-verify")
+    console = executable(build_dir, "reb-console")
 
     with tempfile.TemporaryDirectory(prefix="reb-windows-e2e-") as temporary:
         root = Path(temporary)
@@ -378,6 +506,7 @@ def main() -> int:
         check(record["clean"] is True, "receiver stop record is clean")
 
         check_recorder(recorder, verify, root, token)
+        check_console(console, root, token)
 
     print("windows e2e checks passed")
     return 0

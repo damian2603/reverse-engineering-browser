@@ -5,7 +5,8 @@
 # native Windows implementation today: the event/evidence/artifact core,
 # local IPC (Unix-domain sockets on POSIX, named pipes on Windows), the
 # event broker, the artifact receiver and their producers, and the
-# recorder with its verifier (ring files are file mappings on Windows,
+# recorder with its verifier and the native console helper (ring files
+# are file mappings on Windows,
 # granted as handles duplicated into the client process). The Rust
 # backend, the Origin Trace host, the launcher and the Brave overlay
 # transport are not part of it yet;
@@ -126,6 +127,20 @@ reb_compile_options(reb-recorder)
 add_executable(reb-recording-verify apps/reb-recording-verify/main.cpp)
 target_link_libraries(reb-recording-verify PRIVATE reb_recording)
 reb_compile_options(reb-recording-verify)
+
+# The native console helper: a named-pipe listener on Windows, a Unix-domain
+# socket listener on POSIX, speaking the overlay's console protocol. The
+# overlay's console I/O implementation is poll()-based, so POSIX links it
+# and Windows carries the same contract over the local IPC transport in
+# apps/native-console/main.cpp itself.
+add_executable(reb-console apps/native-console/main.cpp)
+if(NOT WIN32)
+  target_sources(reb-console PRIVATE
+    browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_console_io.cc)
+endif()
+target_include_directories(reb-console PRIVATE browser/integration/brave/overlay)
+target_link_libraries(reb-console PRIVATE reb_core)
+reb_compile_options(reb-console)
 
 if(REB_BUILD_DECODER)
   find_package(ZLIB REQUIRED)
