@@ -1,6 +1,7 @@
 //! Tests for the dispatch-shape classification the analysis records: the
 //! checked-in fixtures, the classification contract, and trace and site-order
 //! invariants for JavaScript and Wasm.
+#[cfg(unix)]
 use super::artifact::analyze;
 use super::*;
 use std::path::PathBuf;

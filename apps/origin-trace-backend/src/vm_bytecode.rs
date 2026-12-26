@@ -245,6 +245,7 @@ pub(crate) fn snapshot(source: &str, id: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{fs, path::PathBuf};
 
     fn assert_preview(source: &str, expected: &[u8]) -> Value {

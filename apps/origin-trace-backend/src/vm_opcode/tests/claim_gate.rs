@@ -1,6 +1,7 @@
 //! The opcode-claim gate: classification never changes tier or score, and
 //! opcode handlers come only from classified interpreter-candidate sites.
 use super::*;
+#[cfg(unix)]
 use crate::vm_opcode::gate::GATE_DISABLED;
 
 #[cfg(unix)]
