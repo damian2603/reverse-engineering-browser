@@ -50,7 +50,11 @@ for a 1 MiB receive buffer so a whole data frame arrives in one read
 ([throughput](../../docs/architecture/artifact-transfer-channel.md#throughput)).
 
 The socket is mode 0600 and accepts only same-user peers that prove possession
-of the 256-bit token. Every frame must also match the authenticated session ID.
+of the 256-bit token. On Windows the endpoint is a user-only named pipe
+derived from the `--socket` path, the same-user proof is named-pipe
+impersonation, and console Ctrl+C/Ctrl+Break stop the receiver with the same
+drain as `SIGTERM`/`SIGINT`
+([Windows guide](../../docs/development/windows-linux-build.md#native-windows-development-workflow-core-and-services)). Every frame must also match the authenticated session ID.
 Stores and their files are restricted to the current user. Each accepted
 artifact receives a fixed acknowledgment only after its immutable blob,
 manifest entry, and containing directory entries are committed.
@@ -102,8 +106,9 @@ names another. The refusal is its own acknowledgment status, `disk_reserve`
 (7), so the browser records it as `not_captured_disk_reserve` or as an
 `artifact_capture_failed` record with that reason, never as a generic transfer
 failure ([native network v3](../../protocol/native-network-v3.md#bounds-1)).
-The free space counted is what `fstatvfs` reports available to this user, so
-it excludes space only root may use and purgeable space macOS has not freed.
+The free space counted is what the volume reports available to this user
+(`fstatvfs` on POSIX, `GetDiskFreeSpaceEx` on Windows), so it excludes space
+only root may use and purgeable space macOS has not freed.
 Each admission reads it again rather than caching it: a reading costs about
 0.3 µs, a small part of writing one 64 KiB frame, and a fresh reading also sees
 what the browser's cache, the event store and other applications wrote since.

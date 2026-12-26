@@ -17,3 +17,4 @@ dist/
 coverage/
 .env
 .env.local
+build-windows/

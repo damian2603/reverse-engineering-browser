@@ -1,19 +1,22 @@
 # Windows 11 and Linux: build guide and support status
 
 **The full Origin Trace + instrumented Brave application is currently a macOS
-product. Native Windows support requires a port, not just a different build
-command.** The C++ tools, Rust backend and browser-based development UI already
-have Linux CI coverage. Windows users can try that smaller development workflow
-inside WSL 2; it does not produce a Windows executable or the complete research
-browser.
+product. Native Windows support for the whole product still requires a port,
+not just a different build command.** The standalone C++ core and services now
+have a native Windows build (CMake + MSVC, named-pipe local IPC, Windows CI);
+the Rust backend, the Origin Trace host, the recorder and the instrumented
+Brave do not. The C++ tools, Rust backend and browser-based development UI
+already have Linux CI coverage. Windows users can also try that smaller
+development workflow inside WSL 2; it does not produce a Windows executable
+or the complete research browser.
 
 This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineering-browser/issues/53).
-It was checked against source revision
-[`e264787`](https://github.com/sunghoojung/reverse-engineering-browser/tree/e264787)
-on 2026-10-13. Windows and WSL have **not** been build-tested for this guide.
-The WSL instructions are an adaptation of the Linux targets, not a verified
-Windows release. The implementation and CI links below identify the supported
-boundaries.
+The native Windows section describes the `windows-port-jaga` milestone and
+its [Windows workflow](../../.github/workflows/windows.yml), which builds and
+tests it on `windows-latest`. WSL has **not** been build-tested for this
+guide: the WSL instructions are an adaptation of the Linux targets, not a
+verified Windows release. The implementation and CI links below identify the
+supported boundaries.
 
 ## Choose a route
 
@@ -22,12 +25,68 @@ boundaries.
 | Use the complete packaged product | [macOS release and setup](../../README.md#install) | Apple silicon app pair |
 | Develop native helpers, backend, or shared web UI on Linux | [Linux instructions below](#linux-and-wsl-2-development-workflow) | CI covers Linux tools/backend; rendered UI acceptance runs only in the macOS app |
 | Explore the same development UI from Windows 11 | WSL 2, then the Linux instructions | Linux processes inside WSL; this specific setup is unverified |
-| Run native Windows Origin Trace or capture from a Windows custom Brave | [Porting work below](#what-a-native-windows-port-needs) | No supported build, installer, or Windows CI job yet |
+| Build the standalone C++ core, broker and artifact receiver natively on Windows | [Native Windows workflow below](#native-windows-development-workflow-core-and-services) | No backend, Origin Trace host, recorder, or capture browser yet |
+| Run native Windows Origin Trace or capture from a Windows custom Brave | [Porting work below](#what-a-native-windows-port-needs) | No supported full build or installer yet |
 | Build the complete instrumented browser on Linux | [Browser porting notes](#building-the-instrumented-brave-browser) | Upstream Brave supports Linux; this project's full integrated path is not verified there |
 
 A successful `make ui` shows deterministic demo evidence. It does not enable
 native fingerprint probes in ordinary Chrome/Edge/Brave. Viewing the UI in a
 Windows browser does not turn that browser into the capture target.
+
+## Native Windows development workflow (core and services)
+
+With Visual Studio 2022 (Desktop development with C++) and CMake 3.24 or
+newer, from the repository root in PowerShell:
+
+```powershell
+cmake -S . -B build-windows -A x64
+cmake --build build-windows --config Release --parallel
+ctest --test-dir build-windows -C Release --output-on-failure
+python tests/windows_e2e.py build-windows/Release
+```
+
+That builds `reb-event-broker.exe`, `reb-artifact-receiver.exe`,
+`reb-event-producer.exe` and `reb-artifact-producer.exe` with a static CRT,
+runs the portable C++ test suite, and drives the broker and receiver end to
+end over named pipes. The same commands are the
+[Windows workflow](../../.github/workflows/windows.yml) on `windows-latest`.
+
+What the port preserves from the POSIX services:
+
+- **Local IPC.** `--socket PATH` names a named pipe derived deterministically
+  from the absolute path (`\\.\pipe\reb-<name>-<hash>`; a path already of
+  the form `\\.\pipe\NAME` is used as given). The pipe DACL grants the
+  current user alone, remote clients are rejected, the first instance
+  refuses a name another process already holds, and the 256-bit token hello,
+  session binding and bounded handshake timeouts are unchanged. The receiver
+  additionally proves the peer is the current user by named-pipe
+  impersonation, as it does with peer credentials on POSIX. No socket file
+  appears in the session folder, so a launcher must wait for the service's
+  listening line (or retry the connect), not for a path.
+- **Evidence stores.** Guard, manifest, blob and stop-record files are
+  created with a protected user-only DACL; existing entries must be owned by
+  the current user, have one link, not be reparse points, and grant write
+  access to nobody else (SYSTEM and Administrators excepted, as root is on
+  POSIX). Store ownership is a `LockFileEx` lock on the guard file. Artifact
+  blobs still commit by hard link, the disk reserve reads the volume's free
+  space available to the user, and file durability is `FlushFileBuffers`;
+  Windows has no directory flush, so directory-entry durability rests on
+  NTFS metadata journaling plus those file flushes.
+- **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
+  with the same drain and stop record as `SIGINT`/`SIGTERM`. There is no
+  `SIGUSR1`, so the broker's capture-stop that leaves the browser running
+  does not exist on Windows yet; it needs a named-event channel a launcher
+  can set.
+- **Decoder.** `reb-decoder` needs zlib, which a stock Windows toolchain
+  does not ship, so it is off by default there. Point CMake at a zlib with
+  `CMAKE_PREFIX_PATH` and configure with `-DREB_BUILD_DECODER=ON` to build
+  it.
+
+What does not run natively yet: the recorder (its ring is a shared-memory
+file with POSIX locking and signals), the Rust Origin Trace backend, the
+Origin Trace host and launcher, and the Brave overlay transport. A Windows
+session therefore cannot capture from a browser today; the services are
+exercised by the producer programs and the test suite.
 
 ## Linux and WSL 2 development workflow
 
@@ -179,19 +238,21 @@ verified here; do not disable browser security to make a failing test pass.
 A missing tool, skipped test, or sanitizer restriction is not a passing check.
 The [validation contract](../../AGENTS.md#validation) describes what to report.
 
-## Why native Windows does not work yet
+## Why the full native Windows product does not work yet
 
-These are source-inspected blockers, not results from a Windows compilation:
+The standalone core and services above are ported. These blockers remain:
 
 - **Native application:** [build-research-app.sh](../../scripts/build-research-app.sh)
   exits on non-macOS hosts. The shell uses Swift/AppKit/WKWebView under
   [apps/research-ui/macos](../../apps/research-ui/macos/), `xcrun`, `.app`
   resources and `codesign`. It cannot be rebuilt unchanged as a Windows app.
-- **Standalone transport and helpers:**
-  [local_ipc.cpp](../../src/transport/local_ipc.cpp), the broker and artifact
-  receiver use POSIX headers/APIs, Unix-domain sockets,
-  file descriptors, Unix ownership/modes and `/dev/urandom`. The Makefiles use
-  Unix commands and GCC/Clang flags; there is no equivalent MSVC build route.
+- **Recorder:** the recording service and its ring use `mmap`, `flock`,
+  POSIX signals and Unix socket peer credentials
+  ([recorder.cpp](../../src/recording/recorder.cpp),
+  [services/recorder](../../services/recorder/main.cpp)). Its IPC hello is
+  the same local IPC the broker uses, but the ring, drain and stop paths
+  have no Windows implementation yet, so complete/light recording cannot
+  run natively.
 - **Backend and safe saves:**
   [native_console.rs](../../apps/origin-trace-backend/src/native_console.rs)
   and its modules unconditionally import `std::os::unix`, and its
@@ -205,14 +266,18 @@ These are source-inspected blockers, not results from a Windows compilation:
 - **Browser integration:** the probe/artifact socket clients and
   [native_local_ipc_client.cc](../../browser/integration/brave/overlay/components/reverse_engineering_browser/browser/native_local_ipc_client.cc)
   have `IS_POSIX` implementations and non-POSIX failure/no-op stubs. Even if
-  those files compile on Windows, capture is not implemented there. Newer
+  those files compile on Windows, capture is not implemented there; the
+  named-pipe endpoint the services now listen on is what a Windows client
+  must connect to, with the same token hello. Newer
   [native_console_session.cc](../../browser/integration/brave/overlay/components/reverse_engineering_browser/browser/native_console_session.cc)
   and [native_console_io.cc](../../browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_console_io.cc)
   have unguarded POSIX dependencies and are included by the browser target.
-- **Launch, packaging and tests:** `make live` depends on `app-build`;
+- **Launch and packaging:** `make live` depends on `app-build`;
   [run-live-session.sh](../../scripts/run-live-session.sh) defaults to macOS
-  bundle paths and `open`. CI has Ubuntu/macOS jobs and macOS release packaging,
-  not a Windows build or native Windows runtime acceptance suite.
+  bundle paths and `open`. There is no Windows launcher, session lifecycle,
+  capture-stop channel or installer, and no Windows acceptance suite for a
+  captured session; the Windows workflow covers the core, services and
+  producers only.
 
 Windows support in upstream Brave, Rust or C++ does not automatically port
 these project-owned boundaries. Git Bash, MSYS2 or changing the compiler cannot
@@ -260,30 +325,34 @@ process-lifecycle and debugger boundaries that the current launcher does not
 support. Cross-compiling from Linux would still require the Windows port and
 Windows runtime tests; it is not a shortcut around these blockers.
 
-## What a native Windows port needs
+## What a native Windows port still needs
 
-The evidence formats, shared web UI, much of the analysis code and the Chromium
-renderer/Mojo design can be reused. A staged port could:
+The evidence formats, shared web UI, much of the analysis code, the
+standalone services and the Chromium renderer/Mojo design can be reused.
+The remaining staged port:
 
-1. Add Windows implementations for local IPC, debugger transport, randomness,
-   file ownership/ACL checks, locking, atomic safe saves and evidence access.
-   Preserve authentication, versioned records, bounded I/O and fail-closed
-   behavior; do not replace private local transports with unauthenticated LAN
-   listeners.
-2. Port the Rust/C++ process supervision and Console boundaries, including
-   descendant cleanup, cancellation and profile ownership. Make the browser
-   overlay transport functional on Windows rather than silently accepting its
-   current no-op stubs.
-3. Start with the shared browser UI and backend. Then implement a Windows
-   launcher/native host if packaged parity is needed, preserving the existing
-   unsaved-work protections and explicit capture controls.
-4. Make bootstrap, pin verification, overlay synchronization, GN/toolchain
+1. Port the recorder: a Windows ring file (file mapping with the same
+   bounded, fail-closed contract), its locking, drain and stop paths, on
+   the named-pipe IPC that already exists.
+2. Port the Rust backend and Console boundaries: process supervision with
+   descendant cleanup (job objects), cancellation, profile ownership,
+   cooperative saves and safe evidence clearing with Windows ACL and
+   reparse-point rules matching the C++ evidence guard. Add the
+   capture-stop named-event channel the broker's `SIGUSR1` path needs.
+3. Make the browser overlay transport functional on Windows (named-pipe
+   clients with the token hello, debugger transport) rather than silently
+   accepting its current no-op stubs, and port the native-console session
+   and I/O files.
+4. Start with the shared browser UI and backend. Then implement a Windows
+   launcher/native host if packaged parity is needed, preserving the
+   existing unsaved-work protections and explicit capture controls.
+5. Make bootstrap, pin verification, overlay synchronization, GN/toolchain
    selection, executable discovery and packaging platform-aware. Keep the
    generated upstream checkout out of Git.
-5. Add Windows CI and real Windows acceptance for capture-to-evidence delivery,
-   artifacts, Console, debugger, saves, failure/retry, cleanup and privacy
-   controls. Verify the exact packaged browser/companion pair before claiming
-   Windows support.
+6. Extend Windows CI and real Windows acceptance to capture-to-evidence
+   delivery, artifacts, Console, debugger, saves, failure/retry, cleanup
+   and privacy controls. Verify the exact packaged browser/companion pair
+   before claiming Windows support.
 
 A Linux full-product port can reuse more of the existing POSIX transport, but
 still needs portable browser-build tooling and a replacement for the macOS

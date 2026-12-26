@@ -126,7 +126,12 @@ the event broker never copies their content.
 The socket mode requires one session identifier and a user-owned mode-0600
 token file. The broker creates the token when needed, creates a mode-0600 Unix
 socket, authenticates one Brave connection, rejects records from any other
-session, and removes the socket after disconnect.
+session, and removes the socket after disconnect. On Windows the same mode
+listens on a user-only named pipe derived from the `--socket` path and the
+token file carries a protected user-only DACL instead of a mode; console
+Ctrl+C/Ctrl+Break end the session, and the `SIGUSR1` capture-stop below does
+not exist there yet
+([Windows guide](../../docs/development/windows-linux-build.md#native-windows-development-workflow-core-and-services)).
 For a live session, `SIGUSR1` requests a graceful stop. The broker flushes its
 stores and closes the authenticated connection; the browser then disables its
 native probes. This signal does not delete evidence. It ends every wait at once:

@@ -140,7 +140,8 @@ See [fast browser builds](docs/development/fast-browser-builds.md) and the
 [integrated build path](docs/development/integrated-brave-build.md). The
 packaged app is macOS-only. The
 [Windows and Linux guide](docs/development/windows-linux-build.md) covers the
-Linux development UI and an unverified WSL 2 route.
+native Windows build of the standalone C++ core and services, the Linux
+development UI and an unverified WSL 2 route.
 
 Before a pull request, run `make lint`, `make check`, `make e2e`, and
 `make sanitize`. `make agent-preflight` checks the diff against `origin/main`.
