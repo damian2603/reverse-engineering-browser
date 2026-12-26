@@ -12,15 +12,18 @@
 //! index and nothing else, none of them changed for a day, and no process has
 //! the index open, which SQLite's own locks on it tell.
 use std::{
-    fs::{self, File, OpenOptions, Permissions},
-    io::{ErrorKind, Result},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Result, TryLockError},
     path::Path,
     time::{Duration, SystemTime},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use tempfile::TempDir;
 
 const PREFIX: &str = "reb-evidence-index-";
@@ -53,13 +56,23 @@ impl Folder {
 
     fn new_in(root: &Path) -> Result<Self> {
         let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(root)?;
+        #[cfg(unix)]
         fs::set_permissions(folder.path(), Permissions::from_mode(0o700))?;
+        #[cfg(windows)]
+        crate::windows_fs::secure_directory(folder.path())?;
+
         let named = folder.path().join("owner.new");
-        let owner = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&named)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        #[cfg(windows)]
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        let owner = options.open(&named)?;
+        #[cfg(windows)]
+        if !crate::windows_fs::is_private_file(&owner) {
+            return Err(std::io::Error::other("owner lock file is not private"));
+        }
         // Without locks nobody could tell later that it is abandoned.
         if owner.try_lock().is_ok() {
             fs::rename(named, folder.path().join(OWNED))?;
@@ -103,27 +116,48 @@ fn remove_unowned(folder: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         metadata => metadata?,
     };
-    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if !crate::windows_fs::is_private_directory(folder) {
         return Ok(());
     }
     let named = folder.join(OWNED);
-    let owner = match OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&named)
-    {
+    let mut owner_options = OpenOptions::new();
+    owner_options.write(true);
+    #[cfg(unix)]
+    owner_options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    owner_options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let owner = match owner_options.open(&named) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return remove_unmarked(folder, metadata.modified()?);
         }
         owner => owner?,
     };
+    #[cfg(windows)]
+    if !crate::windows_fs::is_private_file(&owner) {
+        return Ok(());
+    }
     if owner.try_lock().is_err() {
         return Ok(());
     }
     // Another process may have removed the folder before the lock was free, and
     // a new one may have its name: this lock is then not the one in it.
-    let (locked, held) = (owner.metadata()?, named.symlink_metadata());
-    if !held.is_ok_and(|held| (held.dev(), held.ino()) == (locked.dev(), locked.ino())) {
+    #[cfg(unix)]
+    {
+        let (locked, held) = (owner.metadata()?, named.symlink_metadata());
+        if !held.is_ok_and(|held| (held.dev(), held.ino()) == (locked.dev(), locked.ino())) {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    if !crate::windows_fs::same_file(&owner, &named)? {
         return Ok(());
     }
     remove_files(folder)
@@ -162,21 +196,39 @@ fn remove_unmarked(folder: &Path, mut changed: SystemTime) -> Result<()> {
 /// Whether another process holds a lock in `file`. One that has a database
 /// open in SQLite's write-ahead mode holds a shared one in it, and one in its
 /// `-shm` file, for as long as it is open.
-fn in_use(file: &Path) -> Result<bool> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(file)?;
-    // The lock that nobody else may hold any of the file for, asked for and not
-    // taken.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as _;
-    lock.l_whence = libc::SEEK_SET as _;
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
-        return Err(std::io::Error::last_os_error());
+fn in_use(path: &Path) -> Result<bool> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // Query whether a process holds any conflicting byte-range write lock.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
     }
-    Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
+    #[cfg(windows)]
+    {
+        if !crate::windows_fs::is_private_file(&file) {
+            return Ok(true);
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
 }
 
 fn remove_files(folder: &Path) -> Result<()> {
