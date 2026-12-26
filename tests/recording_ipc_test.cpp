@@ -143,6 +143,19 @@ int main() {
   std::string error;
   Check(recorder.Start(error), "the recorder starts: " + error);
 
+  // One recorder at a time over a recording, on every platform: the
+  // folder lock (flock on POSIX, LockFileEx on Windows) refuses a second
+  // recorder with the same words, and the first keeps holding it. The
+  // transport test covers the lock as a separate process on POSIX; this
+  // is the portable half Windows CI runs.
+  {
+    Recorder second(options);
+    std::string second_error;
+    Check(!second.Start(second_error) &&
+              second_error.find("another recorder") != std::string::npos,
+          "a second recorder over the same folder does not start: " + second_error);
+  }
+
   reb::LocalIpcToken token{};
   Check(reb::LoadOrCreateLocalIpcToken(token_path, token, error),
         "the session token is made: " + error);

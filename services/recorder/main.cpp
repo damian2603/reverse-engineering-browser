@@ -270,6 +270,24 @@ bool WatchParent(Options& options, std::string& error) {
             std::to_string(GetLastError()) + ")";
     return false;
   }
+  // The snapshot named the parent's pid, but between the snapshot and the
+  // open the parent can exit and its pid be reused by an unrelated
+  // process, which the recorder would then watch in its place. A reused
+  // pid belongs to a process created after this one; the real parent was
+  // created before it. Anything else, or times that cannot be read,
+  // refuses to serve rather than watch a stranger.
+  FILETIME parent_created{};
+  FILETIME own_created{};
+  FILETIME unused{};
+  if (GetProcessTimes(options.parent_handle, &parent_created, &unused, &unused, &unused) ==
+          FALSE ||
+      GetProcessTimes(GetCurrentProcess(), &own_created, &unused, &unused, &unused) == FALSE ||
+      CompareFileTime(&parent_created, &own_created) > 0) {
+    error = "the process that started the recorder cannot be told from a reused pid";
+    CloseHandle(options.parent_handle);
+    options.parent_handle = nullptr;
+    return false;
+  }
   options.parent_pid = static_cast<std::uint32_t>(parent);
   return true;
 }

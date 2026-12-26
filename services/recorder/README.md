@@ -215,7 +215,9 @@ The contract above is unchanged; the mechanisms differ where Windows does:
   parent watch holds a handle on the process that started it (found from
   a Toolhelp snapshot) and ends the recording when that process exits; a
   recorder that cannot name or open its parent refuses to serve rather
-  than outlive its session. `--recover-only` watches no parent.
+  than outlive its session, as does one whose parent's pid was already
+  reused by a younger process (creation times are compared, so it never
+  watches a stranger). `--recover-only` watches no parent.
 - A recording folder that already exists is used only when nobody but the
   current user (and SYSTEM/Administrators) can write it; a wider folder
   is refused instead of tightened.

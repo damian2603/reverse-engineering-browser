@@ -499,6 +499,16 @@ bool WriteOutput(std::span<const std::byte> bytes) {
 }
 
 #if defined(_WIN32)
+// Bridge mode peeks the owner's stdin for a Stop, and PeekNamedPipe only
+// works on a pipe: a console or a redirected file would silently lose
+// every Stop while a command runs, with no way to interrupt it. Refuse
+// to start bridge mode on anything but a pipe instead.
+bool BridgeStdinIsPipe() {
+  const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  return input != nullptr && input != INVALID_HANDLE_VALUE &&
+         GetFileType(input) == FILE_TYPE_PIPE;
+}
+
 // Windows Bridge: the owner's stdin is a pipe, so instead of poll() the
 // in-flight wait reads the console connection in 50 ms slices and checks
 // the owner pipe for a Stop between slices (adapted from windows-port).
@@ -748,6 +758,12 @@ int main(int argc, char** argv) {
   }
   if (bridge && interactive)
     return Error("USAGE", "--bridge and --repl cannot be combined", "Choose one console mode", 2);
+#if defined(_WIN32)
+  if (bridge && !BridgeStdinIsPipe()) {
+    return Error("USAGE", "--bridge needs the owner's stdin to be a pipe",
+                 "Start the bridge from the session owner, not a console or a file", 2);
+  }
+#endif
 #if defined(_WIN32)
   reb::LocalIpcToken token{};
   std::string error;

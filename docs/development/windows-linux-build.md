@@ -104,7 +104,9 @@ What the port preserves from the POSIX services:
   and speaks the same console protocol in REPL and `--bridge` modes. The
   overlay's poll()-based console I/O is replaced on Windows by the local
   IPC transport's bounded reads/writes; in bridge mode the owner's stdin
-  pipe is peeked for a Stop between 50 ms read slices. The browser side
+  pipe is peeked for a Stop between 50 ms read slices, and bridge mode
+  refuses to start when stdin is not a pipe (a console or a redirected
+  file could never deliver that Stop). The browser side
   (the overlay's console session) is not ported yet, so no Windows Brave
   connects to it today; the e2e drives it with a scripted peer.
 - **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
