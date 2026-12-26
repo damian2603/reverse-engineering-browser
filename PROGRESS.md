@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-26 17:42 CET  
 **Branch:** `windows-port`  
-**Last code HEAD audited:** `f097dab426cfb89e9f1358135982e518ccc6fd6e`  
+**Last code HEAD audited:** `09fb2d955952e63d9826adb08c3d3c11b79d0a5c`  
 **Latest documentation commits:** `fc572ade81e79c21c207079fa807a9febdef2ad5` (progress), `48a74acd441abd46837c8ebbdad9276dd3b3ec56` (handoff), `6f82fa9c9dae722e8ac455721e863336a63b980b` (blocker inventory)  
 **Baseline / branch point:** `3928d9947b1ed11752d992c77c86f64e537eb5ea`  
 **Branch distance:** 111 commits ahead / 0 behind `main` (GitHub compare).  
@@ -13,7 +13,7 @@
 - **Current phase:** Phase 3 — cross-platform service/storage integration and backend Windows bring-up.
 - **Current task:** WIN-RUST-010 — make the backend crate compile for native Windows without hiding or disabling Native Console functionality; then port process/session lifecycle to Win32.
 - **Overall verified product parity:** 0% end-to-end verified. This is intentionally distinct from the substantial component work below.
-- **Latest Windows workflow:** [#51975452771](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51975452771) on HEAD `f097dab`: CMake configure PASS, MSVC Release build PASS, CTest PASS, Rust backend `cargo check --locked --lib` FAIL.
+- **Latest Windows workflow for current code:** [#51978528355](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51978528355) on code HEAD `09fb2d9`: IN PROGRESS at last check (Rust toolchain setup). Previous completed baseline run #51975452771 passed CMake configure, MSVC Release build and CTest, then failed Rust backend check.
 - **Latest CI issue:** Native Console C++ transport has been added and is being compiled, but the workflow's Rust backend check now exposes remaining Unix-only backend modules. The decoded job log was retrieved. `cargo check` fails with 77 errors spanning live_wasm, native_console, native_debugger_pause, recording_stream replay and vm_replay. The exact error groups and Windows replacement requirements are recorded in `BLOCKERS.md` (WIN-B-018).
 - **Important stale-doc correction:** the previous handoff and earlier sections in this file are historical snapshots, not current HEAD. In particular, they predate service/storage integration and the later backend/Native Console work.
 
@@ -97,3 +97,15 @@ Read these files first:
 9. `AGENT_HANDOFF.md`
 
 The latest authoritative source state is the branch HEAD above, not old SHAs quoted in historical handoff sections.
+
+
+## Incremental Rust portability patch — 2026-12-26
+
+Code commits after the original 77-error audit:
+- `4f2ba7a`: added Windows `FileExt::seek_read` positional-read loop for recording chunks; preserves the shared file cursor and handles short reads / Interrupted.
+- `6ee414e`, `b7548e9`: added tests for cursor preservation and UnexpectedEof.
+- `d09d90f`: added `windows_fs::open_regular_file`, using `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)`, disk-file type and attribute validation.
+- `7a2f8dd`, `eca8f59`, `91312f7`: replay values and replay metadata now use the Windows reparse-safe open helper; Unix retains O_NOFOLLOW/O_NONBLOCK/O_CLOEXEC.
+- `09fb2d9`: VM replay report/state file reads now use the same Windows helper; Unix behavior retained.
+
+These are source-level changes only until the current Windows workflow completes. Do not claim a reduced compiler-error count until the new cargo-check log is available. Remaining major port work: live_wasm Named Pipe transport, native debugger pause IPC, Native Console Rust process/session (Job Objects, ACL/token, Named Pipes), and VM replay launcher/process supervision.
