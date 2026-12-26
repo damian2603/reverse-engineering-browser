@@ -5,9 +5,9 @@
 use crate::support::program;
 use crate::support::{Server, assert_contract_response, specification};
 use serde_json::{Value, json};
-use std::{process::Command, time::Duration};
 #[cfg(unix)]
 use std::time::Instant;
+use std::{process::Command, time::Duration};
 
 #[tokio::test]
 async fn error_reasons_preserve_http_text_targets_limits_and_cli_contracts() {

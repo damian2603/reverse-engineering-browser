@@ -29,9 +29,9 @@ pub use peer::Peer;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::{io::AsRawFd, net::UnixStream};
-use std::{path::PathBuf, time::Duration};
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
+use std::{path::PathBuf, time::Duration};
 use wasmparser::ValType;
 
 /// Full samples per window, as `kNativeWasmDispatchSampleBudget`. Page script

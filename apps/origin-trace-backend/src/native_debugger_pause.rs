@@ -20,6 +20,9 @@ use crate::error::{Code, Error, Result};
 #[cfg(unix)]
 use crate::{error::Reason, validation};
 use serde_json::{Value, json};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 #[cfg(unix)]
 use std::{
     io::Read,
@@ -31,9 +34,6 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
 
 mod engine;
 #[cfg(unix)]

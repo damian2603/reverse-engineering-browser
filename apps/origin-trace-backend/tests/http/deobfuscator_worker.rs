@@ -9,9 +9,9 @@ use crate::support::{program, worker_started, worker_stopped};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::json;
-use std::{path::Path, process::Command};
 #[cfg(unix)]
 use std::time::Duration;
+use std::{path::Path, process::Command};
 
 #[cfg(unix)]
 #[tokio::test]
