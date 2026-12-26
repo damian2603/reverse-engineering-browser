@@ -171,3 +171,14 @@ This section supersedes every earlier HEAD, phase, and next-task statement above
 - Next sequence: (1) retrieve and fix actual Rust compiler diagnostic; (2) port Native Console Rust process/session boundary; (3) Windows workspace lease and safe persistence; (4) service-level pipe/ACK/stop-drain integration; (5) Brave local IPC/probe/artifact clients; (6) pinned Brave build and capture-to-evidence E2E; (7) native host and packaging.
 - `PROGRESS.md` is the authoritative task/status ledger. Update it after every milestone and record exact run URLs, commit SHA, toolchain and pass/fail evidence.
 - Never mark product parity complete from C++ compile or isolated CTest. Real instrumented Brave capture through the backend/evidence store remains the acceptance gate.
+
+
+## Follow-up diagnostic — 2026-12-26 17:42 CET
+
+The earlier statement above that the failed compiler stderr was unavailable is superseded. The decoded job log for job `160699698658` was retrieved with the GitHub Actions job-log endpoint. It confirms 77 Rust compiler errors, not a single isolated Native Console error. See the detailed error-group inventory and migration acceptance order in `BLOCKERS.md` under `Native Windows Rust backend compile audit` / WIN-B-018.
+
+Confirmed areas: `live_wasm` UnixStream/uid checks; `native_console` Unix socket/path/permissions/process-group code; `native_debugger_pause` Unix socket and uid/mode checks; `recording_stream` POSIX open flags and positional reads; `vm_replay` Unix path/process-group/signal/waitid code. Also fix process lifecycle with Job Objects, not `kill_on_drop` alone, and preserve the current security guarantees.
+
+Documentation commits after the last code audit: `fc572ade81e79c21c207079fa807a9febdef2ad5` (PROGRESS), `48a74acd441abd46837c8ebbdad9276dd3b3ec56` (handoff), `6f82fa9c9dae722e8ac455721e863336a63b980b` (BLOCKERS), `4a7e24ba02544203a7509a79727d6a2908a928ce` (PROGRESS diagnostic update), `62ce693ec72212d886b5489b8cba024598ed8b4d` (WINDOWS_PARITY).
+
+**Current branch HEAD after these documentation commits:** `62ce693ec72212d886b5489b8cba024598ed8b4d`. Latest *code* HEAD tested by Windows CI remains `f097dab426cfb89e9f1358135982e518ccc6fd6e`; documentation-only commits do not change the tested source tree. No source fix has yet been claimed for the 77 Rust errors.
