@@ -71,14 +71,13 @@ class LocalIpcConnection final {
   LocalIpcConnection(LocalIpcConnection&& other) noexcept;
   LocalIpcConnection& operator=(LocalIpcConnection&& other) noexcept;
 
-  [[nodiscard]] static bool ConnectAuthenticated(
-      std::string_view endpoint,
-      std::string_view token_path,
-      std::uint64_t session_id,
-      std::uint32_t timeout_ms,
-      LocalIpcConnection& output,
-      std::string& error,
-      LocalIpcCancelEvent cancel_event = nullptr);
+  [[nodiscard]] static bool ConnectAuthenticated(std::string_view endpoint,
+                                                 std::string_view token_path,
+                                                 std::uint64_t session_id,
+                                                 std::uint32_t timeout_ms,
+                                                 LocalIpcConnection& output,
+                                                 std::string& error,
+                                                 LocalIpcCancelEvent cancel_event = nullptr);
 
   // The server validates current-user peer identity and the unchanged
   // 64-byte session/token hello before application reads or writes are allowed.

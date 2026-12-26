@@ -20,11 +20,11 @@
 
 namespace {
 
-using reb::LocalIpcHello;
-using reb::LocalIpcToken;
 using reb::LocalIpcConnection;
-using reb::LocalIpcListener;
+using reb::LocalIpcHello;
 using reb::LocalIpcIoResult;
+using reb::LocalIpcListener;
+using reb::LocalIpcToken;
 using reb::windows::ConnectAuthenticatedLocalIpc;
 using reb::windows::LoadLocalIpcToken;
 using reb::windows::LoadOrCreateLocalIpcToken;
@@ -43,21 +43,19 @@ void Check(const bool condition, const char* message) {
 
 std::wstring TestPipeName() {
   static std::atomic<unsigned long> counter{0};
-  return L"\\\\.\\pipe\\reb-windows-ipc-test-" +
-         std::to_wstring(GetCurrentProcessId()) + L"-" +
+  return L"\\\\.\\pipe\\reb-windows-ipc-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
          std::to_wstring(counter.fetch_add(1));
 }
 
-
 std::string WideToUtf8(const std::wstring_view input) {
-  const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                           input.data(), static_cast<int>(input.size()),
-                                           nullptr, 0, nullptr, nullptr);
+  const int required =
+      WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(),
+                          static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
   Check(required > 0, "WideCharToMultiByte size query failed");
   std::string output(static_cast<std::size_t>(required), '\0');
   Check(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(),
-                            static_cast<int>(input.size()), output.data(), required,
-                            nullptr, nullptr) == required,
+                            static_cast<int>(input.size()), output.data(), required, nullptr,
+                            nullptr) == required,
         "WideCharToMultiByte conversion failed");
   return output;
 }
@@ -89,9 +87,9 @@ void AuthenticateCase() {
     if (!connection.ReadExact(acknowledgement, 5'000, client_error)) {
       return;
     }
-    const std::array<std::byte, 7> payload = {
-        std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40},
-        std::byte{0x50}, std::byte{0x60}, std::byte{0x70}};
+    const std::array<std::byte, 7> payload = {std::byte{0x10}, std::byte{0x20}, std::byte{0x30},
+                                              std::byte{0x40}, std::byte{0x50}, std::byte{0x60},
+                                              std::byte{0x70}};
     // Deliberately split writes: byte-mode pipes preserve a stream, not records.
     for (const std::byte value : payload) {
       const std::array<std::byte, 1> one{value};
@@ -109,24 +107,23 @@ void AuthenticateCase() {
 
   Check(server.AcceptClient(5'000, error), error.c_str());
   std::uint32_t client_pid = 0;
-  const bool authenticated =
-      server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
+  const bool authenticated = server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
   Check(authenticated, error.c_str());
-    Check(client_pid == GetCurrentProcessId(), "authenticated peer PID did not match test process");
-    const std::array<std::byte, 4> acknowledgement = {
-        std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
-    Check(server.WriteExact(acknowledgement, 5'000, error), error.c_str());
-    std::array<std::byte, 7> payload{};
-    std::size_t received = 0;
-    while (received < payload.size()) {
-      std::size_t chunk = 0;
-      Check(server.ReadSome(std::span(payload).subspan(received), chunk,
-                            5'000, error), error.c_str());
-      Check(chunk > 0, "ReadSome returned no data");
-      received += chunk;
-    }
-    Check(payload[0] == std::byte{0x10} && payload[6] == std::byte{0x70},
-          "fragmented client writes were not reassembled");
+  Check(client_pid == GetCurrentProcessId(), "authenticated peer PID did not match test process");
+  const std::array<std::byte, 4> acknowledgement = {std::byte{0x52}, std::byte{0x45},
+                                                    std::byte{0x42}, std::byte{0x31}};
+  Check(server.WriteExact(acknowledgement, 5'000, error), error.c_str());
+  std::array<std::byte, 7> payload{};
+  std::size_t received = 0;
+  while (received < payload.size()) {
+    std::size_t chunk = 0;
+    Check(server.ReadSome(std::span(payload).subspan(received), chunk, 5'000, error),
+          error.c_str());
+    Check(chunk > 0, "ReadSome returned no data");
+    received += chunk;
+  }
+  Check(payload[0] == std::byte{0x10} && payload[6] == std::byte{0x70},
+        "fragmented client writes were not reassembled");
   Check(server.WriteExact(payload, 5'000, error), error.c_str());
 
   client.join();
@@ -160,8 +157,8 @@ void TestInvalidHello(const HelloCase test_case) {
     } else if (test_case == HelloCase::kReservedByte) {
       hello.reserved[0] = std::byte{0x01};
     }
-    const auto bytes = std::span<const std::byte>(
-        reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
+    const auto bytes =
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
     sent = connection.WriteExact(bytes, 5'000, client_error);
   });
 
@@ -179,8 +176,7 @@ void TestInvalidHello(const HelloCase test_case) {
         "server allowed an application write before authentication");
 
   std::uint32_t client_pid = 0;
-  const bool authenticated =
-      server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
+  const bool authenticated = server.AuthenticateClient(token, kSession, client_pid, 5'000, error);
   client.join();
   Check(sent, client_error.empty() ? "invalid hello was not sent" : client_error.c_str());
   Check(!authenticated, "invalid hello was accepted");
@@ -194,17 +190,15 @@ void TestInvalidPipeName() {
   Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
 }
 
-
 void TestSecureTokenFile() {
   std::array<wchar_t, 32768> directory_buffer{};
-  const DWORD written = GetTempPathW(
-      static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
+  const DWORD written =
+      GetTempPathW(static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
   Check(written > 0 && written < directory_buffer.size(), "GetTempPathW failed");
   const std::wstring directory(directory_buffer.data(), written);
 
-  const std::wstring path = directory + L"reb-ipc-token-" +
-      std::to_wstring(GetCurrentProcessId()) + L"-" +
-      std::to_wstring(GetTickCount64()) + L".txt";
+  const std::wstring path = directory + L"reb-ipc-token-" + std::to_wstring(GetCurrentProcessId()) +
+                            L"-" + std::to_wstring(GetTickCount64()) + L".txt";
   LocalIpcToken created{};
   LocalIpcToken loaded{};
   LocalIpcToken loaded_again{};
@@ -215,25 +209,22 @@ void TestSecureTokenFile() {
   Check(LoadOrCreateLocalIpcToken(path, loaded_again, error), error.c_str());
   Check(created == loaded_again, "LoadOrCreate unexpectedly replaced an existing token");
 
-  HANDLE raw_file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
-                                nullptr);
+  HANDLE raw_file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   Check(raw_file != INVALID_HANDLE_VALUE, "could not open test token for corruption check");
   const char corrupt_byte = 'z';
   DWORD bytes_written = 0;
-  Check(WriteFile(raw_file, &corrupt_byte, 1, &bytes_written, nullptr) != FALSE &&
-            bytes_written == 1,
-        "could not corrupt test token file");
+  Check(
+      WriteFile(raw_file, &corrupt_byte, 1, &bytes_written, nullptr) != FALSE && bytes_written == 1,
+      "could not corrupt test token file");
   Check(FlushFileBuffers(raw_file) != FALSE, "could not flush corrupted token");
   CloseHandle(raw_file);
   LocalIpcToken corrupt{};
-  Check(!LoadLocalIpcToken(path, corrupt, error),
-        "corrupted token file was accepted");
+  Check(!LoadLocalIpcToken(path, corrupt, error), "corrupted token file was accepted");
   Check(!LoadOrCreateLocalIpcToken(path, corrupt, error),
         "LoadOrCreate silently replaced a corrupt existing token");
   Check(DeleteFileW(path.c_str()) != FALSE, "test token file cleanup failed");
 }
-
 
 void TestListenerMultipleClients() {
   constexpr std::uint64_t kSession = 0x1122334455667788ULL;
@@ -249,13 +240,11 @@ void TestListenerMultipleClients() {
     std::string client_error;
     std::thread client([&] {
       NamedPipe connection;
-      if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000,
-                                        connection, client_error)) {
+      if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000, connection, client_error)) {
         return;
       }
-      const std::array<std::byte, 5> payload = {
-          static_cast<std::byte>(index), std::byte{0x21}, std::byte{0x32},
-          std::byte{0x43}, std::byte{0x54}};
+      const std::array<std::byte, 5> payload = {static_cast<std::byte>(index), std::byte{0x21},
+                                                std::byte{0x32}, std::byte{0x43}, std::byte{0x54}};
       if (!connection.WriteExact(payload, 5'000, client_error)) {
         return;
       }
@@ -264,7 +253,8 @@ void TestListenerMultipleClients() {
         return;
       }
       client_ok = echoed == payload;
-      if (!client_ok) client_error = "multi-instance echo payload mismatch";
+      if (!client_ok)
+        client_error = "multi-instance echo payload mismatch";
     });
 
     NamedPipe server;
@@ -279,22 +269,19 @@ void TestListenerMultipleClients() {
   }
 }
 
-
-
 void TestSharedLocalIpcApi() {
   constexpr std::uint64_t kSession = 0xD102030405060708ULL;
   const std::wstring pipe_name = TestPipeName();
   const std::string endpoint = WideToUtf8(pipe_name);
 
   std::array<wchar_t, 32768> directory_buffer{};
-  const DWORD directory_size = GetTempPathW(
-      static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
+  const DWORD directory_size =
+      GetTempPathW(static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
   Check(directory_size > 0 && directory_size < directory_buffer.size(),
         "GetTempPathW failed for shared API test");
-  const std::wstring token_path_wide =
-      std::wstring(directory_buffer.data(), directory_size) + L"reb-shared-ipc-" +
-      std::to_wstring(GetCurrentProcessId()) + L"-" +
-      std::to_wstring(GetTickCount64()) + L".txt";
+  const std::wstring token_path_wide = std::wstring(directory_buffer.data(), directory_size) +
+                                       L"reb-shared-ipc-" + std::to_wstring(GetCurrentProcessId()) +
+                                       L"-" + std::to_wstring(GetTickCount64()) + L".txt";
   const std::string token_path = WideToUtf8(token_path_wide);
 
   LocalIpcToken expected_token{};
@@ -308,13 +295,12 @@ void TestSharedLocalIpcApi() {
   std::string client_error;
   std::thread client([&] {
     LocalIpcConnection connection;
-    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession,
-                                                   5'000, connection, client_error)) {
+    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession, 5'000, connection,
+                                                  client_error)) {
       return;
     }
-    const std::array<std::byte, 6> payload = {
-        std::byte{0x61}, std::byte{0x62}, std::byte{0x63},
-        std::byte{0x64}, std::byte{0x65}, std::byte{0x66}};
+    const std::array<std::byte, 6> payload = {std::byte{0x61}, std::byte{0x62}, std::byte{0x63},
+                                              std::byte{0x64}, std::byte{0x65}, std::byte{0x66}};
     if (!connection.WriteExact(payload, 5'000, client_error)) {
       return;
     }
@@ -322,13 +308,12 @@ void TestSharedLocalIpcApi() {
     if (!connection.ReadExact(reply, 5'000, client_error)) {
       return;
     }
-    client_ok = reply == std::array<std::byte, 4>{
-        std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+    client_ok = reply == std::array<std::byte, 4>{std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+                                                  std::byte{0x31}};
   });
 
   LocalIpcConnection server;
-  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete,
-        error.c_str());
+  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete, error.c_str());
   std::array<std::byte, 1> pre_auth_byte{};
   std::size_t pre_auth_count = 0;
   Check(server.ReadSome(pre_auth_byte, pre_auth_count, 25, error) == LocalIpcIoResult::kError,
@@ -337,8 +322,7 @@ void TestSharedLocalIpcApi() {
         "shared API allowed application writes before authentication");
 
   std::uint32_t client_pid = 0;
-  Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error),
-        error.c_str());
+  Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error), error.c_str());
   Check(!server.Authenticate(expected_token, kSession, client_pid, 25, error),
         "shared API allowed a second authentication");
   Check(client_pid == GetCurrentProcessId(),
@@ -348,23 +332,21 @@ void TestSharedLocalIpcApi() {
   std::size_t offset = 0;
   while (offset < payload.size()) {
     std::size_t received = 0;
-    const auto result = server.ReadSome(std::span(payload).subspan(offset),
-                                        received, 5'000, error);
+    const auto result = server.ReadSome(std::span(payload).subspan(offset), received, 5'000, error);
     Check(result == LocalIpcIoResult::kComplete, error.c_str());
     Check(received > 0, "shared IPC ReadSome returned an empty chunk");
     offset += received;
   }
   Check(payload[0] == std::byte{0x61} && payload[5] == std::byte{0x66},
         "shared IPC API returned an incorrect stream payload");
-  const std::array<std::byte, 4> reply = {
-      std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+  const std::array<std::byte, 4> reply = {std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+                                          std::byte{0x31}};
   Check(server.WriteExact(reply, 5'000, error), error.c_str());
 
   client.join();
-  Check(client_ok, client_error.empty() ? "shared IPC client exchange failed"
-                                        : client_error.c_str());
-  Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
-        "shared IPC token file cleanup failed");
+  Check(client_ok,
+        client_error.empty() ? "shared IPC client exchange failed" : client_error.c_str());
+  Check(DeleteFileW(token_path_wide.c_str()) != FALSE, "shared IPC token file cleanup failed");
 }
 
 void TestStopSignal() {
@@ -436,8 +418,7 @@ void TestStopCancelsActiveRead() {
   bool client_connected = false;
   std::thread client([&] {
     NamedPipe connection;
-    if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000,
-                                      connection, client_error)) {
+    if (!ConnectAuthenticatedLocalIpc(name, token, kSession, 5'000, connection, client_error)) {
       return;
     }
     client_connected = true;
@@ -450,8 +431,7 @@ void TestStopCancelsActiveRead() {
   NamedPipe server;
   Check(listener.Accept(5'000, server, error), error.c_str());
   std::uint32_t client_pid = 0;
-  Check(server.AuthenticateClient(token, kSession, client_pid, 5'000, error),
-        error.c_str());
+  Check(server.AuthenticateClient(token, kSession, client_pid, 5'000, error), error.c_str());
   Check(WaitForSingleObject(client_ready, 5'000) == WAIT_OBJECT_0,
         client_error.empty() ? "client did not become ready" : client_error.c_str());
 

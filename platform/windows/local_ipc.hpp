@@ -55,7 +55,8 @@ class NamedPipe final {
 
   // Waits for one local client. A timeout cancels the pending ConnectNamedPipe
   // operation and leaves the instance safe to close or accept again.
-  [[nodiscard]] bool AcceptClient(DWORD timeout_ms, std::string& error,
+  [[nodiscard]] bool AcceptClient(DWORD timeout_ms,
+                                  std::string& error,
                                   HANDLE cancel_event = nullptr);
 
   // Checks the impersonated client's user SID, records its process ID, then
@@ -69,10 +70,10 @@ class NamedPipe final {
                                         HANDLE cancel_event = nullptr);
 
   [[nodiscard]] bool ReadSome(std::span<std::byte> output,
-                               std::size_t& bytes_read,
-                               DWORD timeout_ms,
-                               std::string& error,
-                               HANDLE cancel_event = nullptr) const;
+                              std::size_t& bytes_read,
+                              DWORD timeout_ms,
+                              std::string& error,
+                              HANDLE cancel_event = nullptr) const;
   [[nodiscard]] bool ReadExact(std::span<std::byte> output,
                                DWORD timeout_ms,
                                std::string& error,
@@ -108,7 +109,6 @@ class NamedPipe final {
   bool authenticated_ = false;
   std::wstring owner_sid_;
 };
-
 
 class NamedPipeListener final {
  public:
@@ -154,12 +154,12 @@ class NamedPipeListener final {
 // Connects and sends the existing protocol hello. This does not change the
 // wire structure or token format shared with macOS.
 [[nodiscard]] bool ConnectAuthenticatedLocalIpc(std::wstring_view pipe_name,
-                                                 const LocalIpcToken& token,
-                                                 std::uint64_t session_id,
-                                                 DWORD timeout_ms,
-                                                 NamedPipe& output,
-                                                 std::string& error,
-                                                 HANDLE cancel_event = nullptr);
+                                                const LocalIpcToken& token,
+                                                std::uint64_t session_id,
+                                                DWORD timeout_ms,
+                                                NamedPipe& output,
+                                                std::string& error,
+                                                HANDLE cancel_event = nullptr);
 
 }  // namespace reb::windows
 

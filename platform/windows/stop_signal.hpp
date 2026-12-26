@@ -48,8 +48,7 @@ class StopSignal final {
   [[nodiscard]] WaitResult WaitForIoOrStop(HANDLE io_event,
                                            DWORD timeout_ms,
                                            std::string& error) const;
-  [[nodiscard]] WaitResult WaitForStop(DWORD timeout_ms,
-                                       std::string& error) const;
+  [[nodiscard]] WaitResult WaitForStop(DWORD timeout_ms, std::string& error) const;
 
   [[nodiscard]] HANDLE native_handle() const noexcept { return event_; }
   [[nodiscard]] bool valid() const noexcept { return event_ != nullptr; }

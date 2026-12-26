@@ -45,7 +45,9 @@ std::string ErrorText(const char* operation, const DWORD code) {
 
 }  // namespace
 
-StopSignal::~StopSignal() { Close(); }
+StopSignal::~StopSignal() {
+  Close();
+}
 
 bool StopSignal::Install(std::string& error) {
   if (event_ != nullptr) {
@@ -104,10 +106,9 @@ bool StopSignal::Requested() const noexcept {
   return event_ != nullptr && WaitForSingleObject(event_, 0) == WAIT_OBJECT_0;
 }
 
-StopSignal::WaitResult StopSignal::WaitForIoOrStop(
-    const HANDLE io_event,
-    const DWORD timeout_ms,
-    std::string& error) const {
+StopSignal::WaitResult StopSignal::WaitForIoOrStop(const HANDLE io_event,
+                                                   const DWORD timeout_ms,
+                                                   std::string& error) const {
   if (event_ == nullptr || io_event == nullptr || io_event == INVALID_HANDLE_VALUE ||
       io_event == event_) {
     error = "WaitForIoOrStop requires distinct valid I/O and stop events";
@@ -135,8 +136,7 @@ StopSignal::WaitResult StopSignal::WaitForIoOrStop(
   }
 }
 
-StopSignal::WaitResult StopSignal::WaitForStop(const DWORD timeout_ms,
-                                               std::string& error) const {
+StopSignal::WaitResult StopSignal::WaitForStop(const DWORD timeout_ms, std::string& error) const {
   if (event_ == nullptr) {
     error = "StopSignal is not installed";
     return WaitResult::kFailed;

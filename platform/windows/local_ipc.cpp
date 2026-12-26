@@ -6,9 +6,9 @@
 #endif
 #include "local_ipc.hpp"
 
-#include <sddl.h>
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
@@ -36,8 +36,8 @@ bool ValidPipeName(const std::wstring_view name, std::string& error) {
   for (const wchar_t character : name.substr(kPipePrefix.size())) {
     const bool accepted = (character >= L'a' && character <= L'z') ||
                           (character >= L'A' && character <= L'Z') ||
-                          (character >= L'0' && character <= L'9') ||
-                          character == L'-' || character == L'_' || character == L'.';
+                          (character >= L'0' && character <= L'9') || character == L'-' ||
+                          character == L'_' || character == L'.';
     if (!accepted) {
       error = "Named Pipe name contains a character outside the portable endpoint alphabet";
       return false;
@@ -116,8 +116,7 @@ bool PeerSid(const HANDLE pipe, std::wstring& sid, std::string& error) {
   }
 
   HANDLE raw_token = nullptr;
-  const BOOL opened =
-      OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token);
+  const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token);
   const DWORD open_error = opened ? ERROR_SUCCESS : GetLastError();
   const BOOL reverted = RevertToSelf();
   if (!reverted) {
@@ -136,11 +135,13 @@ bool PeerSid(const HANDLE pipe, std::wstring& sid, std::string& error) {
   return SidFromToken(token.get(), sid, error);
 }
 
-
 int HexValue(const char value) noexcept {
-  if (value >= '0' && value <= '9') return value - '0';
-  if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-  if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+  if (value >= '0' && value <= '9')
+    return value - '0';
+  if (value >= 'a' && value <= 'f')
+    return value - 'a' + 10;
+  if (value >= 'A' && value <= 'F')
+    return value - 'A' + 10;
   return -1;
 }
 
@@ -156,11 +157,13 @@ std::string EncodeToken(const LocalIpcToken& token) {
 }
 
 bool DecodeToken(const std::string_view encoded, LocalIpcToken& token) noexcept {
-  if (encoded.size() != token.size() * 2) return false;
+  if (encoded.size() != token.size() * 2)
+    return false;
   for (std::size_t index = 0; index < token.size(); ++index) {
     const int high = HexValue(encoded[index * 2]);
     const int low = HexValue(encoded[index * 2 + 1]);
-    if (high < 0 || low < 0) return false;
+    if (high < 0 || low < 0)
+      return false;
     token[index] = static_cast<std::byte>((high << 4) | low);
   }
   return true;
@@ -172,11 +175,9 @@ bool ValidateTokenFileSecurity(const HANDLE file,
   PSID owner = nullptr;
   PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
-  const DWORD status = GetSecurityInfo(file, SE_FILE_OBJECT,
-                                       OWNER_SECURITY_INFORMATION |
-                                           DACL_SECURITY_INFORMATION,
-                                       &owner, nullptr, &dacl, nullptr,
-                                       &raw_descriptor);
+  const DWORD status =
+      GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      &owner, nullptr, &dacl, nullptr, &raw_descriptor);
   if (status != ERROR_SUCCESS) {
     error = ErrorText("GetSecurityInfo(token file)", status);
     return false;
@@ -220,9 +221,7 @@ bool ValidateTokenFileSecurity(const HANDLE file,
     return false;
   }
   const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
-  if (!EqualSid(reinterpret_cast<PSID>(
-                    const_cast<DWORD*>(&allowed->SidStart)),
-                raw_expected_sid)) {
+  if (!EqualSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart)), raw_expected_sid)) {
     error = "Token file DACL grants access to an unexpected SID";
     return false;
   }
@@ -239,8 +238,7 @@ bool ValidateTokenFileHandle(const HANDLE file,
     return false;
   }
   FILE_ATTRIBUTE_TAG_INFO attributes{};
-  if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo,
-                                    &attributes, sizeof(attributes))) {
+  if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &attributes, sizeof(attributes))) {
     error = ErrorText("GetFileInformationByHandleEx(FileAttributeTagInfo)", GetLastError());
     return false;
   }
@@ -260,23 +258,22 @@ bool ValidateTokenFileHandle(const HANDLE file,
     return false;
   }
   file_size = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
-  if ((allow_empty && file_size != 0) ||
-      (!allow_empty && file_size != 64 && file_size != 65)) {
+  if ((allow_empty && file_size != 0) || (!allow_empty && file_size != 64 && file_size != 65)) {
     error = allow_empty
-        ? "New token file unexpectedly contains data before the token write"
-        : "Token file must contain 64 hexadecimal characters and an optional newline";
+                ? "New token file unexpectedly contains data before the token write"
+                : "Token file must contain 64 hexadecimal characters and an optional newline";
     return false;
   }
   return ValidateTokenFileSecurity(file, expected_sid, error);
 }
 
-bool ReadTokenFile(const HANDLE file,
-                   LocalIpcToken& token,
-                   std::string& error) {
+bool ReadTokenFile(const HANDLE file, LocalIpcToken& token, std::string& error) {
   std::wstring sid;
-  if (!CurrentUserSid(sid, error)) return false;
+  if (!CurrentUserSid(sid, error))
+    return false;
   std::uint64_t size = 0;
-  if (!ValidateTokenFileHandle(file, sid, size, error)) return false;
+  if (!ValidateTokenFileHandle(file, sid, size, error))
+    return false;
 
   std::array<char, 65> buffer{};
   std::size_t offset = 0;
@@ -295,7 +292,8 @@ bool ReadTokenFile(const HANDLE file,
   }
 
   std::string_view encoded(buffer.data(), static_cast<std::size_t>(size));
-  if (!encoded.empty() && encoded.back() == '\n') encoded.remove_suffix(1);
+  if (!encoded.empty() && encoded.back() == '\n')
+    encoded.remove_suffix(1);
   if (!DecodeToken(encoded, token)) {
     error = "Token file must contain exactly 64 hexadecimal characters";
     return false;
@@ -303,9 +301,7 @@ bool ReadTokenFile(const HANDLE file,
   return true;
 }
 
-bool WriteTokenFile(const HANDLE file,
-                    const LocalIpcToken& token,
-                    std::string& error) {
+bool WriteTokenFile(const HANDLE file, const LocalIpcToken& token, std::string& error) {
   const std::string encoded = EncodeToken(token) + '\n';
   std::size_t offset = 0;
   while (offset < encoded.size()) {
@@ -329,9 +325,9 @@ bool WriteTokenFile(const HANDLE file,
 }
 
 bool FillRandomToken(LocalIpcToken& token, std::string& error) {
-  const NTSTATUS status = BCryptGenRandom(nullptr,
-      reinterpret_cast<PUCHAR>(token.data()),
-      static_cast<ULONG>(token.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  const NTSTATUS status =
+      BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(token.data()),
+                      static_cast<ULONG>(token.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
   if (status < 0) {
     error = "BCryptGenRandom failed with NTSTATUS " +
             std::to_string(static_cast<std::uint32_t>(status));
@@ -340,8 +336,7 @@ bool FillRandomToken(LocalIpcToken& token, std::string& error) {
   return true;
 }
 
-bool ConstantTimeTokenEquals(const LocalIpcToken& left,
-                             const LocalIpcToken& right) noexcept {
+bool ConstantTimeTokenEquals(const LocalIpcToken& left, const LocalIpcToken& right) noexcept {
   unsigned difference = 0;
   for (std::size_t index = 0; index < left.size(); ++index) {
     difference |= std::to_integer<unsigned>(left[index] ^ right[index]);
@@ -368,7 +363,8 @@ DWORD RemainingMs(const Deadline deadline) {
     return INFINITE;
   }
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now()).count();
+                             deadline - std::chrono::steady_clock::now())
+                             .count();
   if (remaining <= 0) {
     return 0;
   }
@@ -402,8 +398,8 @@ bool CompleteOverlapped(const HANDLE pipe,
   const bool timed_out = wait == WAIT_TIMEOUT;
 
   if (cancelled || timed_out || wait == WAIT_FAILED) {
-    const DWORD code = wait == WAIT_FAILED ? GetLastError()
-                       : (cancelled ? ERROR_CANCELLED : ERROR_TIMEOUT);
+    const DWORD code =
+        wait == WAIT_FAILED ? GetLastError() : (cancelled ? ERROR_CANCELLED : ERROR_TIMEOUT);
     (void)CancelIoEx(pipe, &operation);
     (void)WaitForSingleObject(operation.hEvent, INFINITE);
     DWORD ignored = 0;
@@ -440,19 +436,15 @@ bool CurrentUserSid(std::wstring& sid, std::string& error) {
   return SidFromToken(token.get(), sid, error);
 }
 
-
-bool LoadLocalIpcToken(const std::wstring_view path,
-                       LocalIpcToken& token,
-                       std::string& error) {
+bool LoadLocalIpcToken(const std::wstring_view path, LocalIpcToken& token, std::string& error) {
   if (path.empty() || path.find(L'\0') != std::wstring_view::npos) {
     error = "Token file path is empty or contains an embedded null";
     return false;
   }
   const std::wstring file_path(path);
-  HANDLE raw_file = CreateFileW(file_path.c_str(), GENERIC_READ | READ_CONTROL,
-                                FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                                nullptr);
+  HANDLE raw_file =
+      CreateFileW(file_path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (raw_file == INVALID_HANDLE_VALUE) {
     const DWORD open_error = GetLastError();
     error = ErrorText("CreateFileW(open token file)", open_error);
@@ -473,12 +465,14 @@ bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
   const std::wstring file_path(path);
 
   std::wstring owner_sid;
-  if (!CurrentUserSid(owner_sid, error)) return false;
+  if (!CurrentUserSid(owner_sid, error))
+    return false;
   const std::wstring sddl = L"O:" + owner_sid + L"D:P(A;;GA;;;" + owner_sid + L")";
   PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &raw_descriptor, nullptr)) {
-    error = ErrorText("ConvertStringSecurityDescriptorToSecurityDescriptorW(token file)", GetLastError());
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+                                                            &raw_descriptor, nullptr)) {
+    error = ErrorText("ConvertStringSecurityDescriptorToSecurityDescriptorW(token file)",
+                      GetLastError());
     return false;
   }
   ScopedLocalMemory descriptor(raw_descriptor);
@@ -487,11 +481,9 @@ bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
   security.lpSecurityDescriptor = descriptor.get();
   security.bInheritHandle = FALSE;
 
-  HANDLE raw_file = CreateFileW(file_path.c_str(),
-                                GENERIC_READ | GENERIC_WRITE | READ_CONTROL | DELETE,
-                                0, &security, CREATE_NEW,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                                nullptr);
+  HANDLE raw_file = CreateFileW(
+      file_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL | DELETE, 0, &security,
+      CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (raw_file == INVALID_HANDLE_VALUE) {
     const DWORD open_error = GetLastError();
     if (open_error != ERROR_FILE_EXISTS && open_error != ERROR_ALREADY_EXISTS) {
@@ -503,8 +495,10 @@ bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
     // the file. Retry only the sharing violation; malformed or insecure files
     // fail closed immediately.
     for (unsigned attempt = 0; attempt < 80; ++attempt) {
-      if (LoadLocalIpcToken(path, token, error)) return true;
-      if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
+      if (LoadLocalIpcToken(path, token, error))
+        return true;
+      if (GetLastError() != ERROR_SHARING_VIOLATION)
+        return false;
       Sleep(25);
     }
     error = "Timed out waiting for another process to finish creating the token file";
@@ -516,8 +510,8 @@ bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
   if (!ValidateTokenFileHandle(file.get(), owner_sid, size, error, true)) {
     FILE_DISPOSITION_INFO disposition{};
     disposition.DeleteFile = TRUE;
-    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo,
-                                     &disposition, sizeof(disposition));
+    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition,
+                                     sizeof(disposition));
     return false;
   }
 
@@ -526,15 +520,17 @@ bool LoadOrCreateLocalIpcToken(const std::wstring_view path,
     // replacement file supplied at the same path.
     FILE_DISPOSITION_INFO disposition{};
     disposition.DeleteFile = TRUE;
-    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo,
-                                     &disposition, sizeof(disposition));
+    (void)SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition,
+                                     sizeof(disposition));
     return false;
   }
   error.clear();
   return true;
 }
 
-NamedPipe::~NamedPipe() { Close(); }
+NamedPipe::~NamedPipe() {
+  Close();
+}
 
 NamedPipe::NamedPipe(NamedPipe&& other) noexcept
     : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)),
@@ -579,8 +575,8 @@ bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
   }
   const std::wstring sddl = L"D:P(A;;GA;;;" + owner_sid + L")";
   PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &raw_descriptor, nullptr)) {
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+                                                            &raw_descriptor, nullptr)) {
     error = ErrorText("ConvertStringSecurityDescriptorToSecurityDescriptorW", GetLastError());
     return false;
   }
@@ -593,8 +589,8 @@ bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
   const std::wstring name(pipe_name);
   const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
                           (first_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0U);
-  const DWORD pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
-                          PIPE_REJECT_REMOTE_CLIENTS;
+  const DWORD pipe_mode =
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
   HANDLE pipe = CreateNamedPipeW(name.c_str(), open_mode, pipe_mode, PIPE_UNLIMITED_INSTANCES,
                                  kPipeBufferBytes, kPipeBufferBytes, 0, &security);
   if (pipe == INVALID_HANDLE_VALUE) {
@@ -639,8 +635,7 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
     const DWORD wait_slice = remaining == INFINITE ? 50U : std::min<DWORD>(remaining, 50U);
     if (!WaitNamedPipeW(name.c_str(), wait_slice)) {
       const DWORD code = GetLastError();
-      if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PIPE_BUSY &&
-          code != ERROR_SEM_TIMEOUT) {
+      if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PIPE_BUSY && code != ERROR_SEM_TIMEOUT) {
         error = ErrorText("WaitNamedPipeW", code);
         return false;
       }
@@ -656,8 +651,8 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
       continue;
     }
 
-    HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
       const DWORD code = GetLastError();
       if (code == ERROR_PIPE_BUSY || code == ERROR_FILE_NOT_FOUND) {
@@ -696,7 +691,8 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
   }
 }
 
-bool NamedPipe::AcceptClient(const DWORD timeout_ms, std::string& error,
+bool NamedPipe::AcceptClient(const DWORD timeout_ms,
+                             std::string& error,
                              const HANDLE cancel_event) {
   if (!valid() || !server_ || connected_) {
     error = "AcceptClient requires an unconnected server Named Pipe";
@@ -758,8 +754,7 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
   // exactly the fixed-size hello first; no application record is consumed
   // before the peer identity and token are authenticated.
   LocalIpcHello hello{};
-  auto hello_bytes = std::span<std::byte>(
-      reinterpret_cast<std::byte*>(&hello), sizeof(hello));
+  auto hello_bytes = std::span<std::byte>(reinterpret_cast<std::byte*>(&hello), sizeof(hello));
   if (!ReadExactImpl(hello_bytes, timeout_ms, error, cancel_event)) {
     return false;
   }
@@ -817,8 +812,8 @@ bool NamedPipe::ReadSome(const std::span<std::byte> output,
   OVERLAPPED operation{};
   operation.hEvent = event.get();
   DWORD transferred = 0;
-  const DWORD requested = static_cast<DWORD>(
-      std::min<std::size_t>(output.size(), std::numeric_limits<DWORD>::max()));
+  const DWORD requested =
+      static_cast<DWORD>(std::min<std::size_t>(output.size(), std::numeric_limits<DWORD>::max()));
   const BOOL read = ReadFile(handle_, output.data(), requested, &transferred, &operation);
   if (!read) {
     const DWORD code = GetLastError();
@@ -983,12 +978,12 @@ void NamedPipe::Close() noexcept {
   owner_sid_.clear();
 }
 
-
-NamedPipeListener::~NamedPipeListener() { Close(); }
+NamedPipeListener::~NamedPipeListener() {
+  Close();
+}
 
 NamedPipeListener::NamedPipeListener(NamedPipeListener&& other) noexcept
-    : pipe_name_(std::move(other.pipe_name_)),
-      pending_(std::move(other.pending_)) {
+    : pipe_name_(std::move(other.pipe_name_)), pending_(std::move(other.pending_)) {
   other.pipe_name_.clear();
 }
 
@@ -1070,8 +1065,8 @@ bool ConnectAuthenticatedLocalIpc(const std::wstring_view pipe_name,
   LocalIpcHello hello{};
   hello.session_id = session_id;
   hello.token = token;
-  const auto bytes = std::span<const std::byte>(
-      reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
+  const auto bytes =
+      std::span<const std::byte>(reinterpret_cast<const std::byte*>(&hello), sizeof(hello));
   if (!output.WriteExact(bytes, timeout_ms, error, cancel_event)) {
     output.Close();
     return false;
