@@ -341,7 +341,6 @@ fn wasm_observed_claims_keep_exact_sites_and_contradictions() {
 }
 // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
 #[cfg(unix)]
-
 #[test]
 fn nested_guest_links_inner_interpreter_to_outer_handler() {
     let mut guest = guest();
