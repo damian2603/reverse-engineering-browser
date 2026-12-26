@@ -9,6 +9,7 @@
 // words land, which Windows CI runs.
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <set>
@@ -181,8 +182,14 @@ int main() {
   std::uint64_t words = 0;
   {
     RecorderClient client;
-    Check(client.Connect(socket_path, token_path, kSessionId, error),
-          "the client connects: " + error);
+    if (!client.Connect(socket_path, token_path, kSessionId, error)) {
+      // The server thread is blocked in AcceptLocalIpc with no timeout and
+      // closing the listener does not reliably wake it; fail the test
+      // instead of hanging until the ctest timeout.
+      Check(false, "the client connects: " + error);
+      std::cerr << "aborting: connect failed, server thread would hang\n";
+      std::quick_exit(1);
+    }
     RecorderStatus status = RecorderStatus::kIoError;
     Check(client.Announce(kOwner, detail::CurrentProcessId(), status, error) &&
               status == RecorderStatus::kOk,

@@ -49,16 +49,22 @@ class TempDirectory final {
 #if defined(_WIN32)
     static std::atomic<unsigned> count{0};
     const std::filesystem::path base = std::filesystem::temp_directory_path();
-    for (;;) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
       const std::filesystem::path candidate =
           base / ("reb-" + name + "-" + std::to_string(detail::CurrentProcessId()) + "-" +
                   std::to_string(count.fetch_add(1)));
-      std::error_code ignored;
-      if (std::filesystem::create_directory(candidate, ignored)) {
+      std::error_code error;
+      if (std::filesystem::create_directory(candidate, error)) {
         path_ = candidate.string();
         return;
       }
+      std::error_code exists_error;
+      if (!std::filesystem::exists(candidate, exists_error)) {
+        break;  // not a collision: retrying cannot help
+      }
     }
+    std::cerr << "cannot make a temporary folder\n";
+    std::exit(2);
 #else
     const char* base = std::getenv("TMPDIR");
     std::string pattern = std::string(base != nullptr && *base != '\0' ? base : "/tmp");

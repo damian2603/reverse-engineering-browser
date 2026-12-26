@@ -5,6 +5,7 @@
 // so that only the records are wrong.
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +33,20 @@ namespace {
 
 using namespace reb::recording;
 using namespace reb::recording::test;
+
+void CheckedRemove(const std::string& path) {
+  std::error_code error;
+  const bool removed = std::filesystem::remove(path, error);
+  Check(removed && !error, "damage setup removes " + path + ": " + error.message());
+}
+
+void CheckedRename(const std::string& from, const std::string& to) {
+  std::error_code error;
+  std::filesystem::rename(from, to, error);
+  Check(!error, "damage setup renames " + from + " -> " + to + ": " + error.message());
+}
+
+
 
 std::string ReadWholeFile(const std::string& path) {
   std::ifstream file(path, std::ios::binary);
@@ -750,12 +765,12 @@ void TestWhatIsNotComplete() {
     Check(!report.complete() && report.unlisted_streams.size() == 1 &&
               report.unlisted_streams[0] == "7",
           "a stream folder the manifest lacks is still found among the strays");
-    std::filesystem::remove(directory.path() + "/streams/7");
+    CheckedRemove(directory.path() + "/streams/7");
     WriteWholeFile(directory.path() + "/streams/1/1.rebr", "x");
     report = VerifyRecording(directory.path());
     Check(!report.complete() && !report.streams[0].condition[2],
           "a chunk file the manifest lacks is still found among the strays");
-    std::filesystem::remove(directory.path() + "/streams/1/1.rebr");
+    CheckedRemove(directory.path() + "/streams/1/1.rebr");
     WriteWholeFile(directory.path() + "/streams/1/00.rebr", "x");
     report = VerifyRecording(directory.path());
     Check(!report.complete() && !report.streams[0].condition[2],
@@ -838,7 +853,7 @@ void TestBrowserStatus() {
           std::string("a damaged status file (") + damaged + ") is not taken for a good one");
   }
   // Even a recording whose manifest cannot be read says what the browser said.
-  std::filesystem::remove(ManifestPath(directory.path()));
+  CheckedRemove(ManifestPath(directory.path()));
   BrowserStatus lost;
   lost.grants_failed = 1;
   WriteWholeFile(status_path, BrowserStatusToJson(lost));
@@ -913,6 +928,10 @@ Baseline MakeBaseline(const std::string& directory) {
   std::vector<GrantedRing> granted;
   Check(recorder.Grant(1, 1, 1, granted) == RecorderStatus::kOk && granted.size() == 2,
         "two rings are granted");
+  if (granted.size() != 2) {
+    std::cerr << "aborting: baseline grant failed\n";
+    std::quick_exit(1);
+  }
   baseline.big = granted[0].stream_number;
   baseline.small_stream = granted[1].stream_number;
   // 4.3 million words: two full chunks and part of a third.
@@ -1160,25 +1179,25 @@ void TestDamageMatrix() {
       {"the last chunk missing", 2,
        [&] {
          copy_to(chunk2, saved_chunk1_path);
-         std::filesystem::remove(chunk2);
+         CheckedRemove(chunk2);
        },
        [&] { restore_file(chunk2, saved_chunk1_path); }},
       {"a middle chunk missing", 2,
        [&] {
          copy_to(chunk1, saved_chunk1_path);
-         std::filesystem::remove(chunk1);
+         CheckedRemove(chunk1);
        },
        [&] { restore_file(chunk1, saved_chunk1_path); }},
       {"two chunks swapped", 2,
        [&] {
-         std::filesystem::rename(chunk0, recording + "/swap.tmp");
-         std::filesystem::rename(chunk1, chunk0);
-         std::filesystem::rename(recording + "/swap.tmp", chunk1);
+         CheckedRename(chunk0, recording + "/swap.tmp");
+         CheckedRename(chunk1, chunk0);
+         CheckedRename(recording + "/swap.tmp", chunk1);
        },
        [&] {
-         std::filesystem::rename(chunk0, recording + "/swap.tmp");
-         std::filesystem::rename(chunk1, chunk0);
-         std::filesystem::rename(recording + "/swap.tmp", chunk1);
+         CheckedRename(chunk0, recording + "/swap.tmp");
+         CheckedRename(chunk1, chunk0);
+         CheckedRename(recording + "/swap.tmp", chunk1);
        }},
       {"a chunk whose magic is damaged", 2, [&] { flip(chunk0, 2); }, [&] { flip(chunk0, 2); }},
       {"a chunk that names another stream", 2, [&] { flip(chunk1, 16); },
@@ -1194,7 +1213,7 @@ void TestDamageMatrix() {
       {"a chunk file nobody listed", 2,
        [&] { copy_to(chunk0, recording + "/streams/" + std::to_string(baseline.big) + "/3.rebr"); },
        [&] {
-         std::filesystem::remove(recording + "/streams/" + std::to_string(baseline.big) +
+         CheckedRemove(recording + "/streams/" + std::to_string(baseline.big) +
                                  "/3.rebr");
        }},
       {"a digest in the manifest that is wrong", 2,
@@ -1238,7 +1257,7 @@ void TestDamageMatrix() {
          WriteWholeFile(manifest_path, Replace(manifest, "\"state\": \"ended\"", "\"state\": \"lost\""));
        },
        [&] { WriteWholeFile(manifest_path, manifest); }},
-      {"a manifest that is gone", 0, [&] { std::filesystem::remove(manifest_path); },
+      {"a manifest that is gone", 0, [&] { CheckedRemove(manifest_path); },
        [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a manifest of garbage", 0,
        [&] { WriteWholeFile(manifest_path, manifest.substr(0, manifest.size() / 2)); },
@@ -1282,7 +1301,7 @@ void TestDamageMatrix() {
     Check(report.complete(),
           damage.name + ": undone, the recording is whole again" + FormatReport(report));
   }
-  std::filesystem::remove(saved_chunk1_path);
+  CheckedRemove(saved_chunk1_path);
 
   int status = 0;
   std::string output = RunVerifier({recording}, status);

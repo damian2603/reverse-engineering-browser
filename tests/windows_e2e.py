@@ -129,7 +129,7 @@ def check_capture_stop(broker: Path, root: Path, token: Path) -> None:
     """Windows only: already-exists refusal, then a signaled clean stop."""
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateEventW.restype = ctypes.c_void_p
     kernel32.OpenEventW.restype = ctypes.c_void_p
 
@@ -319,7 +319,7 @@ def check_console(console: Path, root: Path, token: Path) -> None:
         if sys.platform == "win32":
             import ctypes
 
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateFileW.restype = ctypes.c_void_p
             handle = None
             deadline = time.monotonic() + 30
@@ -336,16 +336,38 @@ def check_console(console: Path, root: Path, token: Path) -> None:
                 written = ctypes.c_ulong(0)
                 ok = kernel32.WriteFile(ctypes.c_void_p(handle), data, len(data),
                                         ctypes.byref(written), None)
-                check(bool(ok) and written.value == len(data), "console peer write")
+                check(bool(ok) and written.value == len(data),
+                      f"console peer write (GetLastError={ctypes.get_last_error()})")
 
             def receive(count: int) -> bytes:
+                # Peek with a deadline instead of a bare blocking ReadFile:
+                # a hung console must fail this check, not the whole job.
                 data = b""
+                deadline = time.monotonic() + 30
                 while len(data) < count:
-                    buffer = ctypes.create_string_buffer(count - len(data))
+                    available = ctypes.c_ulong(0)
+                    ok = kernel32.PeekNamedPipe(
+                        ctypes.c_void_p(handle), None, 0, None,
+                        ctypes.byref(available), None)
+                    if not ok:
+                        check(False, "console peer peek "
+                              f"(GetLastError={ctypes.get_last_error()})")
+                        break
+                    if available.value == 0:
+                        if time.monotonic() > deadline:
+                            check(False, "console peer read timed out after 30s")
+                            break
+                        time.sleep(0.05)
+                        continue
+                    buffer = ctypes.create_string_buffer(
+                        min(count - len(data), available.value))
                     read = ctypes.c_ulong(0)
                     ok = kernel32.ReadFile(ctypes.c_void_p(handle), buffer,
                                            len(buffer), ctypes.byref(read), None)
-                    check(bool(ok) and read.value > 0, "console peer read")
+                    check(bool(ok) and read.value > 0, "console peer read "
+                          f"(GetLastError={ctypes.get_last_error()})")
+                    if not ok or read.value == 0:
+                        break
                     data += buffer.raw[: read.value]
                 return data
 
