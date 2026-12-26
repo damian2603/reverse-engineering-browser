@@ -446,10 +446,23 @@ struct Outcome final {
   std::string detail;
 };
 
+std::string SystemErrorMessage(const int error) {
+#if defined(_WIN32)
+  std::array<char, 256> buffer{};
+  if (strerror_s(buffer.data(), buffer.size(), error) == 0) {
+    return buffer.data();
+  }
+  return "system error " + std::to_string(error);
+#else
+  const char* const message = std::strerror(error);
+  return message != nullptr ? message : "unknown system error";
+#endif
+}
+
 Outcome StoreFailed(Outputs& out, Outcome outcome) {
   outcome.ending = Ending::kStoreWriteError;
   outcome.detail = std::string(out.failed_store ? out.failed_store : "events") + ": " +
-                   std::strerror(out.failed_errno != 0 ? out.failed_errno : EIO);
+                   SystemErrorMessage(out.failed_errno != 0 ? out.failed_errno : EIO);
   return outcome;
 }
 
@@ -1136,7 +1149,7 @@ int main(const int argc, char* argv[]) {
                                     events_bytes, stats, out, sync),
                          true);
   if (!recorded) {
-    std::cerr << "Unable to write the broker stop record: " << std::strerror(errno) << '\n';
+    std::cerr << "Unable to write the broker stop record: " << SystemErrorMessage(errno) << '\n';
   }
   return clean && recorded && stats.invalid == 0 ? 0 : 1;
 }
