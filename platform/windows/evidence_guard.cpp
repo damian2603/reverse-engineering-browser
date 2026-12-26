@@ -225,8 +225,8 @@ bool ValidateSecurity(const HANDLE handle,
     errno = EACCES;
     return false;
   }
-  if (!GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) ||
-      !present || checked_dacl == nullptr || dacl == nullptr ||
+  if (!GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) || !present ||
+      checked_dacl == nullptr || dacl == nullptr ||
       !GetSecurityDescriptorControl(raw_descriptor, &control, &revision)) {
     SetLastError(ERROR_INVALID_ACL);
     errno = EACCES;
