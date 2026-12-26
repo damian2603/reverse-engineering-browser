@@ -1,9 +1,9 @@
 //! Several calls in flight on one connection: which pass, which wait, and
 //! what a cancellation does (`x-reb-mcp.calls`).
 #[cfg(unix)]
-use crate::support::agent::AgentFixture;
-#[cfg(unix)]
 use crate::support::Server;
+#[cfg(unix)]
+use crate::support::agent::AgentFixture;
 use crate::support::{Mcp, tool_text};
 use serde_json::{Value, json};
 use std::{
