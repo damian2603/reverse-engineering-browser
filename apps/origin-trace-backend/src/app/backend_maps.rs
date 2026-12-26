@@ -137,7 +137,7 @@ pub(super) struct BackendMaps {
 }
 
 impl BackendMaps {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn is_empty(&self) -> bool {
         self.kept.lock().unwrap().is_empty()
             && self.parts.is_empty()
