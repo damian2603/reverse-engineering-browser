@@ -199,9 +199,17 @@ class StopSignal final {
  private:
   static void Request(const int number) noexcept {
     const int saved = errno;
+#if defined(SIGUSR1)
+    // A later SIGTERM/SIGINT upgrades capture-stop to session-end; never
+    // downgrade a session-end request if another signal arrives afterwards.
+    if (requested_ == 0 || (signal_ == SIGUSR1 && number != SIGUSR1)) {
+      signal_ = number;
+    }
+#else
     if (requested_ == 0) {
       signal_ = number;
     }
+#endif
     requested_ = 1;
     // The write end is nonblocking: a full pipe already wakes every wait, so
     // the result needs no check. GCC warns on a void cast of glibc's write.
