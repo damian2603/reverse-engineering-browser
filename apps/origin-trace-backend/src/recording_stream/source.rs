@@ -30,30 +30,36 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     // handle's file pointer; restore it so positional reads match POSIX pread.
     let mut cursor = file;
     let saved = cursor.stream_position()?;
-    let result = (|| {
-        while !buf.is_empty() {
-            match file.seek_read(buf, offset) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to fill whole buffer",
-                    ));
-                }
-                Ok(n) => {
-                    offset = offset.checked_add(n as u64).ok_or_else(|| {
-                        std::io::Error::new(
+    let mut result = Ok(());
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                result = Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+                break;
+            }
+            Ok(n) => {
+                offset = match offset.checked_add(n as u64) {
+                    Some(next) => next,
+                    None => {
+                        result = Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "file offset overflow",
-                        )
-                    })?;
-                    buf = &mut buf[n..];
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                        ));
+                        break;
+                    }
+                };
+                buf = &mut buf[n..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                result = Err(error);
+                break;
             }
         }
-        Ok(())
-    })();
+    }
     let restored = cursor.seek(SeekFrom::Start(saved));
     result.and(restored.map(drop))
 }
