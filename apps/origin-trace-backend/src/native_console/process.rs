@@ -57,8 +57,11 @@ impl OwnedProcess {
                     .with_code(Code::DependencyUnavailable)
             })?;
             job.assign_pid(pid).map_err(|_| {
-                Error::new(503, "Native console process could not be assigned to a job object")
-                    .with_code(Code::DependencyUnavailable)
+                Error::new(
+                    503,
+                    "Native console process could not be assigned to a job object",
+                )
+                .with_code(Code::DependencyUnavailable)
             })?;
             Ok(Self {
                 child,

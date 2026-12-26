@@ -68,7 +68,10 @@ impl Folder {
         #[cfg(windows)]
         let owner = crate::windows_platform::create_new_private_file(&named, false)?;
         #[cfg(not(any(unix, windows)))]
-        let owner = OpenOptions::new().write(true).create_new(true).open(&named)?;
+        let owner = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&named)?;
         // Without locks nobody could tell later that it is abandoned.
         if owner.try_lock().is_ok() {
             fs::rename(named, folder.path().join(OWNED))?;

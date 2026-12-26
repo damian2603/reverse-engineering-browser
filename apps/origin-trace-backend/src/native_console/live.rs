@@ -152,7 +152,10 @@ impl Inner {
             }
         };
         #[cfg(not(any(unix, windows)))]
-        let transport = match tempfile::Builder::new().prefix("reb-console-live.").tempdir() {
+        let transport = match tempfile::Builder::new()
+            .prefix("reb-console-live.")
+            .tempdir()
+        {
             Ok(directory) => directory,
             Err(_) => {
                 write_absent(&directory);

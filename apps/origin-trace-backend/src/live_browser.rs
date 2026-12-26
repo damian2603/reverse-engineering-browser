@@ -859,9 +859,9 @@ pub fn bump_wasm_budget_reset(path: &Path) -> Result<u64> {
             .truncate(true)
             .open(&lock_path);
         file.map_err(|_| {
-                Error::conflict("The Wasm sample-budget reset file could not be updated.")
-                    .with_code(Code::DependencyUnavailable)
-            })?
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable)
+        })?
     };
     lock_wasm_budget_reset(&lock)?;
     let result = bump_wasm_budget_reset_locked(path);

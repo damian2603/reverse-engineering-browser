@@ -9,9 +9,9 @@ use crate::{
     recording_stream::error::{Reason, Result, StreamError},
 };
 use rusqlite::{Connection, OpenFlags, backup::Backup};
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
-use std::path::{Path, PathBuf};
 
 /// The number after the slash is the layout: one more whenever a table, or
 /// what a row means, changes.

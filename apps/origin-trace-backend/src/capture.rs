@@ -201,9 +201,7 @@ fn writer_holds(guard: &Path) -> bool {
         }
         std::io::Error::last_os_error()
             .raw_os_error()
-            .is_some_and(|code| {
-                code == windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32
-            })
+            .is_some_and(|code| code == windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -339,9 +337,8 @@ mod tests {
         let a = super::capture_stop_event_name_from_wide(
             r"C:\Sessions\Run1\broker.sock".encode_utf16(),
         );
-        let b = super::capture_stop_event_name_from_wide(
-            "c:/sessions/run1/broker.sock".encode_utf16(),
-        );
+        let b =
+            super::capture_stop_event_name_from_wide("c:/sessions/run1/broker.sock".encode_utf16());
         let c = super::capture_stop_event_name_from_wide(
             r"C:\Sessions\Run2\broker.sock".encode_utf16(),
         );

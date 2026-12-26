@@ -158,7 +158,9 @@ impl<T: Plain> Column<T> {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (file, len);
-            Err(io::Error::other("memory-mapped columns unavailable on this platform"))
+            Err(io::Error::other(
+                "memory-mapped columns unavailable on this platform",
+            ))
         }
     }
 }

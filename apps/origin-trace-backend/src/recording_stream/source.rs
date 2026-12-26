@@ -566,14 +566,9 @@ impl WordSource for StreamFiles {
             let n = ((chunk.words - within) as usize).min(out.len() - done);
             let mut bytes = vec![0u8; n * 8];
             let file = self.file(chunk)?;
-            read_exact_at(&file, &mut bytes, CHUNK_HEADER_BYTES + within * 8)
-                .map_err(|error| {
-                    StreamError::at_word(
-                        Reason::Io,
-                        at,
-                        format!("{}: {error}", chunk.path.display()),
-                    )
-                })?;
+            read_exact_at(&file, &mut bytes, CHUNK_HEADER_BYTES + within * 8).map_err(|error| {
+                StreamError::at_word(Reason::Io, at, format!("{}: {error}", chunk.path.display()))
+            })?;
             for (slot, raw) in out[done..done + n].iter_mut().zip(bytes.as_chunks::<8>().0) {
                 *slot = u64::from_le_bytes(*raw);
             }

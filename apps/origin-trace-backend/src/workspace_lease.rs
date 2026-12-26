@@ -497,9 +497,8 @@ mod windows {
                 )));
             }
             // Re-verify the lock pathname still names the exact locked file.
-            let verify = windows_platform::open_file_nofollow(&lock_path, false).map_err(|_| {
-                Error::bad("Workspace writer lock changed while being acquired")
-            })?;
+            let verify = windows_platform::open_file_nofollow(&lock_path, false)
+                .map_err(|_| Error::bad("Workspace writer lock changed while being acquired"))?;
             let verify_info = windows_platform::handle_info(&verify)
                 .map_err(|_| Error::bad("Workspace writer lock changed while being acquired"))?;
             if verify_info.volume != lock_info.volume

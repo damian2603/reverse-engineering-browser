@@ -150,58 +150,59 @@ impl NativeDebuggerPause {
         }
         #[cfg(unix)]
         {
-        let action = value["action"].as_str().unwrap_or_default();
-        let Some(op) = operation(action) else {
-            return Err(Error::bad("Native debugger action is invalid"));
-        };
-        let Some(socket) = &self.socket else {
-            return Err(Error::new(
+            let action = value["action"].as_str().unwrap_or_default();
+            let Some(op) = operation(action) else {
+                return Err(Error::bad("Native debugger action is invalid"));
+            };
+            let Some(socket) = &self.socket else {
+                return Err(Error::new(
                 503,
                 "This session did not turn on the pausing debugger experiment. Nothing was sent; no page paused, stepped or resumed.",
             )
             .with_code(Code::DependencyUnavailable));
-        };
-        let target = validation::canonical(&value["target_id"], 64, true, "Target ID")?;
-        let lease = match value.get("lease_id") {
-            Some(id) => validation::canonical(id, 64, true, "Lease ID")?,
-            None => 0,
-        };
-        let payload = serde_json::to_vec(value).map_err(|_| Error::bad("Action is not JSON"))?;
-        if payload.len() > MAX_REQUEST_PAYLOAD {
-            return Err(Error::bad("Native debugger action is too large"));
-        }
-        let reply = exchange(socket, op, target, lease, &payload)?;
-        let body = reply.body;
-        if body["action"] != action {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The native debugger peer reply did not match the action. Whether the command ran is unknown.",
-            ));
-        }
-        if body["status"] != reply.status.as_str()
-            || body["paused"] != json!(reply.paused)
-            || body["resumed"] != json!(reply.resumed)
-        {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The native debugger peer reply disagreed with its header. Whether the command ran is unknown.",
-            ));
-        }
-        // A reply this contract does not define is a peer that cannot be
-        // read, like one whose body disagrees with its header: the client
-        // gets that named outcome and the validator's own words, not a 500
-        // that reads as a fault in this backend.
-        if let Err(invalid) = validation::schema("NativeDebuggerActionResult", &body, 500) {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                &format!(
-                    "The native debugger peer reply does not match this contract: {}. \
+            };
+            let target = validation::canonical(&value["target_id"], 64, true, "Target ID")?;
+            let lease = match value.get("lease_id") {
+                Some(id) => validation::canonical(id, 64, true, "Lease ID")?,
+                None => 0,
+            };
+            let payload =
+                serde_json::to_vec(value).map_err(|_| Error::bad("Action is not JSON"))?;
+            if payload.len() > MAX_REQUEST_PAYLOAD {
+                return Err(Error::bad("Native debugger action is too large"));
+            }
+            let reply = exchange(socket, op, target, lease, &payload)?;
+            let body = reply.body;
+            if body["action"] != action {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The native debugger peer reply did not match the action. Whether the command ran is unknown.",
+                ));
+            }
+            if body["status"] != reply.status.as_str()
+                || body["paused"] != json!(reply.paused)
+                || body["resumed"] != json!(reply.resumed)
+            {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The native debugger peer reply disagreed with its header. Whether the command ran is unknown.",
+                ));
+            }
+            // A reply this contract does not define is a peer that cannot be
+            // read, like one whose body disagrees with its header: the client
+            // gets that named outcome and the validator's own words, not a 500
+            // that reads as a fault in this backend.
+            if let Err(invalid) = validation::schema("NativeDebuggerActionResult", &body, 500) {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    &format!(
+                        "The native debugger peer reply does not match this contract: {}. \
                      Whether the command ran is unknown.",
-                    invalid.message
-                ),
-            ));
-        }
-        Ok(body)
+                        invalid.message
+                    ),
+                ));
+            }
+            Ok(body)
         }
     }
 }
