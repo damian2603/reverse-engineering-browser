@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 const COMPILER_HINT: &str = "Triskel needs a C++23 compiler and standard library with \
-std::ranges::to and std::ranges::contains: GCC 14 or later, Clang 18 or later, or a current \
-Apple Clang. Point the cc crate at one with CXX or CXX_<target>, for example \
-CXX_x86_64_unknown_linux_gnu=g++-14 on Ubuntu 24.04.";
+std::ranges::to and std::ranges::contains: MSVC 14.44 or later with /std:c++latest, \
+GCC 14 or later, Clang 18 or later, or a current Apple Clang. Point the cc crate at one \
+with CXX or CXX_<target>, for example CXX_x86_64_unknown_linux_gnu=g++-14 on Ubuntu 24.04.";
 
 /// A fix to one upstream Triskel source. The engine is compiled from a copy
 /// in `OUT_DIR` with each edit applied, so the vendored file stays the
@@ -91,8 +91,16 @@ fn main() {
     }
 
     let mut base = cc::Build::new();
-    base.cpp(true)
-        .std("c++23")
+    base.cpp(true);
+    // cc::Build::std emits a GCC-style -std= argument for MSVC too. cl.exe
+    // requires /std:c++latest; without it the compiler silently stays in its
+    // default C++14 mode and the C++23 ranges/concepts headers fail.
+    if base.get_compiler().is_like_msvc() {
+        base.flag("/std:c++latest");
+    } else {
+        base.std("c++23");
+    }
+    base
         // Layout time matters even in debug builds, and Triskel's asserts are
         // not a safety boundary: the worker process is.
         .opt_level(2)
