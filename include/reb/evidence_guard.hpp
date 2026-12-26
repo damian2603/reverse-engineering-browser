@@ -261,8 +261,13 @@ inline bool IsTrustedSid(const PSID sid) noexcept {
   if (!user.empty() && EqualSid(sid, const_cast<std::byte*>(user.data())) != FALSE) {
     return true;
   }
+  // OWNER RIGHTS is not a principal: an ACE for it applies to whoever
+  // owns the entry, and ownership is validated separately (exact user
+  // for files, a trusted principal for directory roots). Temp folders
+  // on Windows carry such an ACE by default.
   return IsWellKnownSid(sid, WinLocalSystemSid) != FALSE ||
-         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE;
+         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE ||
+         IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != FALSE;
 }
 
 constexpr DWORD kWriteAccessMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
