@@ -258,9 +258,8 @@ bool ValidateSecurity(const HANDLE handle,
     // file object's FILE_ALL_ACCESS mask. Accept either exact grant, but not
     // a subset of write rights: the private guard/token files require a full
     // current-user-only ACL.
-    const bool grants_all =
-        (allowed->Mask & GENERIC_ALL) == GENERIC_ALL ||
-        (allowed->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
+    const bool grants_all = (allowed->Mask & GENERIC_ALL) == GENERIC_ALL ||
+                            (allowed->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
     if (!EqualSid(ace_sid, expected) || !grants_all) {
       SetLastError(ERROR_ACCESS_DENIED);
       errno = EACCES;
