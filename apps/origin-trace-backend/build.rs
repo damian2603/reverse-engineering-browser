@@ -160,8 +160,13 @@ fn main() {
 /// upstream revision without an edit's text stops the build, so the fix is
 /// either carried over or dropped on purpose.
 fn fixed(source: &Path, fix: &Fix, out: &Path) -> PathBuf {
-    let mut text = std::fs::read_to_string(source)
+    let raw = std::fs::read_to_string(source)
         .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+    // A Windows checkout may convert the upstream copy to CRLF through
+    // core.autocrlf. Normalize only this generated build copy: the tracked
+    // vendor files remain byte-identical to upstream, and the exact-one
+    // assertions below remain strict on every platform.
+    let mut text = raw.replace("\r\n", "\n");
     for edit in fix.edits {
         assert_eq!(
             text.matches(edit.upstream).count(),
