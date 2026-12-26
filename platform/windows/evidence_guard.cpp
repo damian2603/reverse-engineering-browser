@@ -696,16 +696,24 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
     }
 
     DWORD access = GENERIC_READ | READ_CONTROL;
-    if (mode != EvidenceOpenMode::kReadOnly) {
+    if (mode == EvidenceOpenMode::kReadWrite) {
       access |= GENERIC_WRITE;
+    } else if (mode != EvidenceOpenMode::kReadOnly) {
+      access = GENERIC_WRITE | READ_CONTROL;
     }
     const DWORD share_mode =
-        mode == EvidenceOpenMode::kReadOnly ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
+        mode == EvidenceOpenMode::kReadOnly || mode == EvidenceOpenMode::kReadWrite
+            ? FILE_SHARE_READ | FILE_SHARE_WRITE
+            : FILE_SHARE_READ;
     HANDLE raw = CreateFileW(
         target_path.c_str(), access, share_mode, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
     DWORD open_error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     ScopedHandle opened(raw);
+    if (raw != INVALID_HANDLE_VALUE && mode == EvidenceOpenMode::kWriteCreateExclusive) {
+      errno = EEXIST;
+      return INVALID_HANDLE_VALUE;
+    }
 
     if (raw == INVALID_HANDLE_VALUE && mode != EvidenceOpenMode::kReadOnly &&
         (open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND)) {
@@ -750,6 +758,10 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
           errno = Win32ToErrno(move_error);
           return INVALID_HANDLE_VALUE;
         }
+        if (mode == EvidenceOpenMode::kWriteCreateExclusive) {
+          errno = EEXIST;
+          return INVALID_HANDLE_VALUE;
+        }
         published = false;
       }
 
@@ -785,6 +797,205 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
   } catch (...) {
     errno = ENOMEM;
     return INVALID_HANDLE_VALUE;
+  }
+}
+
+bool EvidenceGuard::InspectFile(const EvidenceNativeHandle directory,
+                                const std::string& name,
+                                EvidenceFileInfo& info) noexcept {
+  const HANDLE raw = OpenFile(directory, name, EvidenceOpenMode::kReadOnly);
+  if (raw == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  ScopedHandle file(raw);
+  FILE_STANDARD_INFO standard{};
+  if (!GetFileInformationByHandleEx(raw, FileStandardInfo, &standard, sizeof(standard))) {
+    SetErrnoFromLastError();
+    return false;
+  }
+  if (standard.Directory || standard.EndOfFile.QuadPart < 0 || standard.NumberOfLinks != 1) {
+    errno = EACCES;
+    return false;
+  }
+  info.size = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
+  info.link_count = static_cast<std::uint64_t>(standard.NumberOfLinks);
+  return true;
+}
+
+bool EvidenceGuard::RemoveFile(const EvidenceNativeHandle directory,
+                               const std::string& name) noexcept {
+  try {
+    if (directory == INVALID_HANDLE_VALUE || !SafeName(name)) {
+      errno = EINVAL;
+      return false;
+    }
+    std::wstring sid;
+    std::wstring wide_name;
+    std::wstring target_path;
+    if (!CurrentSid(sid) || !Utf8ToWide(name, wide_name) ||
+        !ChildPath(directory, wide_name, target_path) ||
+        !ValidateDirectoryHandle(directory, sid, false)) {
+      return false;
+    }
+    HANDLE raw = CreateFileW(target_path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+      SetErrnoFromLastError();
+      return false;
+    }
+    ScopedHandle file(raw);
+    if (!ValidateEvidenceFile(raw, sid, false)) {
+      return false;
+    }
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    if (!SetFileInformationByHandle(raw, FileDispositionInfo, &disposition, sizeof(disposition))) {
+      SetErrnoFromLastError();
+      return false;
+    }
+    return true;
+  } catch (...) {
+    errno = ENOMEM;
+    return false;
+  }
+}
+
+bool EvidenceGuard::EnumerateFiles(const EvidenceNativeHandle directory,
+                                   std::vector<std::string>& names) noexcept {
+  try {
+    if (directory == INVALID_HANDLE_VALUE) {
+      errno = EBADF;
+      return false;
+    }
+    std::wstring pattern;
+    if (!FinalPath(directory, pattern)) {
+      return false;
+    }
+    if (!pattern.empty() && pattern.back() != L'\\') {
+      pattern.push_back(L'\\');
+    }
+    pattern.push_back(L'*');
+    WIN32_FIND_DATAW entry{};
+    HANDLE raw_find = FindFirstFileW(pattern.c_str(), &entry);
+    if (raw_find == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND) {
+        names.clear();
+        return true;
+      }
+      SetLastError(error);
+      SetErrnoFromLastError();
+      return false;
+    }
+    std::vector<std::string> collected;
+    do {
+      const std::wstring_view wide(entry.cFileName);
+      if (wide == L"." || wide == L"..") {
+        continue;
+      }
+      const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+                                               static_cast<int>(wide.size()), nullptr, 0,
+                                               nullptr, nullptr);
+      if (required <= 0) {
+        const DWORD error = GetLastError();
+        FindClose(raw_find);
+        SetLastError(error);
+        SetErrnoFromLastError();
+        return false;
+      }
+      std::string name(static_cast<std::size_t>(required), '\0');
+      if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+                              static_cast<int>(wide.size()), name.data(), required,
+                              nullptr, nullptr) != required) {
+        const DWORD error = GetLastError();
+        FindClose(raw_find);
+        SetLastError(error);
+        SetErrnoFromLastError();
+        return false;
+      }
+      collected.push_back(std::move(name));
+    } while (FindNextFileW(raw_find, &entry));
+    const DWORD error = GetLastError();
+    FindClose(raw_find);
+    if (error != ERROR_NO_MORE_FILES) {
+      SetLastError(error);
+      SetErrnoFromLastError();
+      return false;
+    }
+    names = std::move(collected);
+    return true;
+  } catch (...) {
+    errno = ENOMEM;
+    return false;
+  }
+}
+
+bool EvidenceGuard::PublishFileNoReplace(const EvidenceNativeHandle source_directory,
+                                         const std::string& source_name,
+                                         const EvidenceNativeHandle target_directory,
+                                         const std::string& target_name) noexcept {
+  try {
+    if (source_directory == INVALID_HANDLE_VALUE || target_directory == INVALID_HANDLE_VALUE ||
+        !SafeName(source_name) || !SafeName(target_name)) {
+      errno = EINVAL;
+      return false;
+    }
+    const HANDLE source = OpenFile(source_directory, source_name, EvidenceOpenMode::kReadOnly);
+    if (source == INVALID_HANDLE_VALUE) {
+      return false;
+    }
+    CloseHandle(source);
+    std::wstring source_wide;
+    std::wstring target_wide;
+    std::wstring source_path;
+    std::wstring target_path;
+    if (!Utf8ToWide(source_name, source_wide) || !Utf8ToWide(target_name, target_wide) ||
+        !ChildPath(source_directory, source_wide, source_path) ||
+        !ChildPath(target_directory, target_wide, target_path)) {
+      return false;
+    }
+    if (!MoveFileExW(source_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+      SetErrnoFromLastError();
+      return false;
+    }
+    const HANDLE target = OpenFile(target_directory, target_name, EvidenceOpenMode::kReadOnly);
+    if (target == INVALID_HANDLE_VALUE) {
+      const int error = errno;
+      static_cast<void>(RemoveFile(target_directory, target_name));
+      errno = error;
+      return false;
+    }
+    CloseHandle(target);
+    return true;
+  } catch (...) {
+    errno = ENOMEM;
+    return false;
+  }
+}
+
+bool EvidenceGuard::AvailableBytes(const EvidenceNativeHandle directory,
+                                   std::uint64_t& available) noexcept {
+  try {
+    if (directory == INVALID_HANDLE_VALUE) {
+      errno = EBADF;
+      return false;
+    }
+    std::wstring path;
+    if (!FinalPath(directory, path)) {
+      return false;
+    }
+    ULARGE_INTEGER free_to_caller{};
+    if (!GetDiskFreeSpaceExW(path.c_str(), &free_to_caller, nullptr, nullptr)) {
+      SetErrnoFromLastError();
+      return false;
+    }
+    available = free_to_caller.QuadPart;
+    return true;
+  } catch (...) {
+    errno = ENOMEM;
+    return false;
   }
 }
 

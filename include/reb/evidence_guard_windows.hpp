@@ -18,6 +18,7 @@
 #include <streambuf>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace reb {
 
@@ -26,8 +27,15 @@ inline EvidenceNativeHandle kInvalidEvidenceHandle = INVALID_HANDLE_VALUE;
 
 enum class EvidenceOpenMode {
   kReadOnly,
+  kReadWrite,
   kWriteCreate,
+  kWriteCreateExclusive,
   kWriteAppend,
+};
+
+struct EvidenceFileInfo final {
+  std::uint64_t size = 0;
+  std::uint64_t link_count = 0;
 };
 
 // A cooperative per-store lock. The lock file is immutable, owned by the
@@ -47,6 +55,19 @@ class EvidenceGuard final {
   [[nodiscard]] static EvidenceNativeHandle OpenFile(EvidenceNativeHandle directory,
                                                      const std::string& name,
                                                      EvidenceOpenMode mode) noexcept;
+  [[nodiscard]] static bool InspectFile(EvidenceNativeHandle directory,
+                                        const std::string& name,
+                                        EvidenceFileInfo& info) noexcept;
+  [[nodiscard]] static bool RemoveFile(EvidenceNativeHandle directory,
+                                       const std::string& name) noexcept;
+  [[nodiscard]] static bool EnumerateFiles(EvidenceNativeHandle directory,
+                                           std::vector<std::string>& names) noexcept;
+  [[nodiscard]] static bool PublishFileNoReplace(EvidenceNativeHandle source_directory,
+                                                 const std::string& source_name,
+                                                 EvidenceNativeHandle target_directory,
+                                                 const std::string& target_name) noexcept;
+  [[nodiscard]] static bool AvailableBytes(EvidenceNativeHandle directory,
+                                           std::uint64_t& available) noexcept;
   // POSIX uses fsync(directory). Windows has no documented, unprivileged
   // directory-fsync contract; file names created by this backend are published
   // using same-volume MOVEFILE_WRITE_THROUGH. This reports whether the volume

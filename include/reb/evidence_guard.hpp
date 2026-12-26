@@ -5,9 +5,11 @@
 #include "reb/evidence_guard_windows.hpp"
 #else
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <array>
@@ -21,13 +23,25 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace reb {
 
 using EvidenceNativeHandle = int;
 inline constexpr EvidenceNativeHandle kInvalidEvidenceHandle = -1;
 
-enum class EvidenceOpenMode { kReadOnly, kWriteCreate, kWriteAppend };
+enum class EvidenceOpenMode {
+  kReadOnly,
+  kReadWrite,
+  kWriteCreate,
+  kWriteCreateExclusive,
+  kWriteAppend,
+};
+
+struct EvidenceFileInfo final {
+  std::uint64_t size = 0;
+  std::uint64_t link_count = 0;
+};
 
 // Cooperative store ownership, not authentication or protection from another
 // same-user program. The immutable guard must never be removed or replaced.
@@ -122,14 +136,141 @@ class EvidenceGuard final {
       case EvidenceOpenMode::kReadOnly:
         flags = O_RDONLY;
         break;
+      case EvidenceOpenMode::kReadWrite:
+        flags = O_RDWR;
+        break;
       case EvidenceOpenMode::kWriteCreate:
         flags = O_WRONLY | O_CREAT;
+        break;
+      case EvidenceOpenMode::kWriteCreateExclusive:
+        flags = O_WRONLY | O_CREAT | O_EXCL;
         break;
       case EvidenceOpenMode::kWriteAppend:
         flags = O_WRONLY | O_APPEND | O_CREAT;
         break;
     }
     return OpenFile(directory, name, flags);
+  }
+
+  [[nodiscard]] static bool InspectFile(const int directory,
+                                        const std::string& name,
+                                        EvidenceFileInfo& info) noexcept {
+    const int descriptor = OpenFile(directory, name, EvidenceOpenMode::kReadOnly);
+    if (descriptor < 0) {
+      return false;
+    }
+    struct stat metadata {};
+    const bool inspected = fstat(descriptor, &metadata) == 0 && metadata.st_size >= 0;
+    const int close_result = close(descriptor);
+    if (!inspected || close_result != 0) {
+      return false;
+    }
+    info.size = static_cast<std::uint64_t>(metadata.st_size);
+    info.link_count = static_cast<std::uint64_t>(metadata.st_nlink);
+    return true;
+  }
+
+  [[nodiscard]] static bool RemoveFile(const int directory, const std::string& name) noexcept {
+    if (!SafeName(name)) {
+      errno = EINVAL;
+      return false;
+    }
+    const int descriptor = OpenFile(directory, name, EvidenceOpenMode::kReadOnly);
+    if (descriptor < 0) {
+      return false;
+    }
+    struct stat opened {};
+    struct stat entry {};
+    const bool same = fstat(descriptor, &opened) == 0 &&
+                      fstatat(directory, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+                      opened.st_dev == entry.st_dev && opened.st_ino == entry.st_ino &&
+                      SafeFile(opened);
+    const int close_result = close(descriptor);
+    if (!same || close_result != 0) {
+      errno = EACCES;
+      return false;
+    }
+    return unlinkat(directory, name.c_str(), 0) == 0;
+  }
+
+  [[nodiscard]] static bool EnumerateFiles(const int directory,
+                                           std::vector<std::string>& names) noexcept {
+    if (directory < 0) {
+      errno = EBADF;
+      return false;
+    }
+    const int iterator_descriptor = dup(directory);
+    DIR* const entries = iterator_descriptor < 0 ? nullptr : fdopendir(iterator_descriptor);
+    if (entries == nullptr) {
+      const int error = errno;
+      if (iterator_descriptor >= 0) {
+        close(iterator_descriptor);
+      }
+      errno = error;
+      return false;
+    }
+    std::vector<std::string> collected;
+    bool valid = true;
+    for (;;) {
+      errno = 0;
+      const dirent* const entry = readdir(entries);
+      if (entry == nullptr) {
+        valid = errno == 0;
+        break;
+      }
+      if (std::string_view(entry->d_name) != "." && std::string_view(entry->d_name) != "..") {
+        collected.emplace_back(entry->d_name);
+      }
+    }
+    const int close_result = closedir(entries);
+    if (!valid || close_result != 0) {
+      return false;
+    }
+    names = std::move(collected);
+    return true;
+  }
+
+  [[nodiscard]] static bool PublishFileNoReplace(const int source_directory,
+                                                 const std::string& source_name,
+                                                 const int target_directory,
+                                                 const std::string& target_name) noexcept {
+    if (!SafeName(source_name) || !SafeName(target_name)) {
+      errno = EINVAL;
+      return false;
+    }
+    const int source = OpenFile(source_directory, source_name, EvidenceOpenMode::kReadOnly);
+    if (source < 0) {
+      return false;
+    }
+    const int source_close = close(source);
+    if (source_close != 0) {
+      return false;
+    }
+    if (linkat(source_directory, source_name.c_str(), target_directory, target_name.c_str(), 0) !=
+        0) {
+      return false;
+    }
+    if (unlinkat(source_directory, source_name.c_str(), 0) != 0) {
+      const int error = errno;
+      static_cast<void>(unlinkat(target_directory, target_name.c_str(), 0));
+      errno = error;
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] static bool AvailableBytes(const int directory,
+                                           std::uint64_t& available) noexcept {
+    struct statvfs volume {};
+    if (directory < 0 || fstatvfs(directory, &volume) != 0) {
+      return false;
+    }
+    const std::uint64_t blocks = static_cast<std::uint64_t>(volume.f_bavail);
+    const std::uint64_t block_size = static_cast<std::uint64_t>(volume.f_frsize);
+    constexpr std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
+    available = block_size != 0 && blocks > maximum / block_size ? maximum
+                                                                  : blocks * block_size;
+    return true;
   }
 
   [[nodiscard]] static int OpenFile(const int directory,
