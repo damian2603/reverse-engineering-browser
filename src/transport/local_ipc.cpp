@@ -337,40 +337,88 @@ bool WriteExact(const int descriptor, const std::span<const std::byte> input, st
   return true;
 }
 
+
 namespace {
 
 using IpcClock = std::chrono::steady_clock;
+using IpcDeadline = IpcClock::time_point;
 
-int RemainingPollTimeout(const IpcClock::time_point deadline,
-                         const std::uint32_t timeout_ms) noexcept {
-  if (timeout_ms == UINT32_MAX) {
-    return -1;
+IpcDeadline MakeDeadline(const std::uint32_t timeout_ms) {
+  return timeout_ms == UINT32_MAX
+             ? IpcDeadline::max()
+             : IpcClock::now() + std::chrono::milliseconds(timeout_ms);
+}
+
+std::uint32_t RemainingTimeoutMs(const IpcDeadline deadline) noexcept {
+  if (deadline == IpcDeadline::max()) {
+    return UINT32_MAX;
   }
   const auto remaining =
       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - IpcClock::now()).count();
   if (remaining <= 0) {
     return 0;
   }
-  return static_cast<int>(std::min<std::int64_t>(remaining, std::numeric_limits<int>::max()));
+  return static_cast<std::uint32_t>(
+      std::min<std::int64_t>(remaining, static_cast<std::int64_t>(UINT32_MAX - 1)));
+}
+
+bool ValidateCancellation(const int descriptor,
+                          const LocalIpcCancelEvent cancel_event,
+                          std::string& error) noexcept {
+  if (cancel_event.native_handle != nullptr) {
+    error = "POSIX local IPC cannot wait on a Windows cancellation handle";
+    return false;
+  }
+  if (cancel_event.descriptor == descriptor) {
+    error = "Local IPC descriptor and cancellation descriptor must be distinct";
+    return false;
+  }
+  if (cancel_event.descriptor < -1) {
+    error = "Local IPC cancellation descriptor is invalid";
+    return false;
+  }
+  return true;
 }
 
 LocalIpcIoResult WaitForDescriptor(const int descriptor,
                                    const short events,
                                    const std::uint32_t timeout_ms,
+                                   const IpcDeadline deadline,
+                                   const LocalIpcCancelEvent cancel_event,
                                    std::string& error) {
-  const auto deadline = timeout_ms == UINT32_MAX
-                            ? IpcClock::time_point::max()
-                            : IpcClock::now() + std::chrono::milliseconds(timeout_ms);
+  if (!ValidateCancellation(descriptor, cancel_event, error)) {
+    return LocalIpcIoResult::kError;
+  }
+
   for (;;) {
-    const int wait_ms = timeout_ms == UINT32_MAX ? -1 : RemainingPollTimeout(deadline, timeout_ms);
-    pollfd wait{descriptor, events, 0};
-    const int ready = poll(&wait, 1, wait_ms);
+    const std::uint32_t remaining =
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+    const int wait_ms =
+        remaining == UINT32_MAX ? -1 : static_cast<int>(remaining);
+    pollfd waits[2] = {
+        {descriptor, events, 0},
+        {cancel_event.descriptor, static_cast<short>(POLLIN), 0},
+    };
+    const nfds_t wait_count = cancel_event.descriptor >= 0 ? 2 : 1;
+    const int ready = poll(waits, wait_count, wait_ms);
     if (ready > 0) {
-      if ((wait.revents & (POLLERR | POLLNVAL)) != 0) {
+      // The stop pipe wins a race with socket readiness, matching the existing
+      // services::StopSignal contract. It is intentionally never drained.
+      if (wait_count == 2 && waits[1].revents != 0) {
+        if ((waits[1].revents & (POLLERR | POLLNVAL)) != 0) {
+          error = "Local IPC cancellation descriptor reported a poll error";
+          return LocalIpcIoResult::kError;
+        }
+        return LocalIpcIoResult::kStopped;
+      }
+      if ((waits[0].revents & (POLLERR | POLLNVAL)) != 0) {
         error = "Local IPC descriptor reported a poll error";
         return LocalIpcIoResult::kError;
       }
-      return LocalIpcIoResult::kComplete;
+      if (waits[0].revents != 0) {
+        return LocalIpcIoResult::kComplete;
+      }
+      continue;
     }
     if (ready == 0) {
       return LocalIpcIoResult::kTimedOut;
@@ -384,6 +432,31 @@ LocalIpcIoResult WaitForDescriptor(const int descriptor,
     error = "Local IPC poll failed: " + std::string(std::strerror(errno));
     return LocalIpcIoResult::kError;
   }
+}
+
+bool SetNonBlockingAndCloseOnExec(const int descriptor, std::string& error) noexcept {
+  const int status_flags = fcntl(descriptor, F_GETFL);
+  if (status_flags < 0 ||
+      fcntl(descriptor, F_SETFL, status_flags | O_NONBLOCK) != 0) {
+    error = "Unable to set nonblocking local IPC socket: " + std::string(std::strerror(errno));
+    return false;
+  }
+  const int descriptor_flags = fcntl(descriptor, F_GETFD);
+  if (descriptor_flags < 0 ||
+      fcntl(descriptor, F_SETFD, descriptor_flags | FD_CLOEXEC) != 0) {
+    error = "Unable to set close-on-exec on local IPC socket: " +
+            std::string(std::strerror(errno));
+    return false;
+  }
+#if defined(SO_NOSIGPIPE)
+  const int enabled = 1;
+  if (setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+    error = "Unable to suppress SIGPIPE on local IPC socket: " +
+            std::string(std::strerror(errno));
+    return false;
+  }
+#endif
+  return true;
 }
 
 bool PeerIsCurrentUser(const int descriptor,
@@ -415,6 +488,89 @@ bool PeerIsCurrentUser(const int descriptor,
 #endif
 }
 
+LocalIpcIoResult ConnectSocket(const std::string_view endpoint,
+                               const IpcDeadline deadline,
+                               const std::uint32_t timeout_ms,
+                               const LocalIpcCancelEvent cancel_event,
+                               int& output_descriptor,
+                               std::string& error) {
+  output_descriptor = -1;
+  sockaddr_un address{};
+  if (endpoint.empty() || endpoint.find('\0') != std::string_view::npos ||
+      endpoint.size() >= sizeof(address.sun_path)) {
+    error = "Local IPC socket path is empty, contains a null byte or is too long";
+    return LocalIpcIoResult::kError;
+  }
+  if (cancel_event.native_handle != nullptr || cancel_event.descriptor < -1) {
+    error = "POSIX local IPC cancellation source is invalid";
+    return LocalIpcIoResult::kError;
+  }
+
+  const int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (descriptor < 0) {
+    error = "Unable to create local IPC socket: " + std::string(std::strerror(errno));
+    return LocalIpcIoResult::kError;
+  }
+  if (!SetNonBlockingAndCloseOnExec(descriptor, error)) {
+    close(descriptor);
+    return LocalIpcIoResult::kError;
+  }
+
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, endpoint.data(), endpoint.size());
+  address.sun_path[endpoint.size()] = '\0';
+  const socklen_t address_length =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + endpoint.size() + 1);
+  if (connect(descriptor, reinterpret_cast<const sockaddr*>(&address), address_length) == 0) {
+    output_descriptor = descriptor;
+    return LocalIpcIoResult::kComplete;
+  }
+  if (errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+    error = "Unable to connect to local IPC socket: " + std::string(std::strerror(errno));
+    close(descriptor);
+    return LocalIpcIoResult::kError;
+  }
+
+  const LocalIpcIoResult wait = WaitForDescriptor(
+      descriptor, POLLOUT, timeout_ms, deadline, cancel_event, error);
+  if (wait != LocalIpcIoResult::kComplete) {
+    if (wait == LocalIpcIoResult::kStopped) {
+      error = "Local IPC connect stopped";
+    } else if (wait == LocalIpcIoResult::kTimedOut) {
+      error = "Local IPC connect timed out";
+    }
+    close(descriptor);
+    return wait;
+  }
+
+  int socket_error = 0;
+  socklen_t socket_error_size = sizeof(socket_error);
+  if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size) != 0) {
+    error = "Unable to inspect local IPC connection: " + std::string(std::strerror(errno));
+    close(descriptor);
+    return LocalIpcIoResult::kError;
+  }
+  if (socket_error != 0) {
+    error = "Unable to connect to local IPC socket: " + std::string(std::strerror(socket_error));
+    close(descriptor);
+    return LocalIpcIoResult::kError;
+  }
+
+  output_descriptor = descriptor;
+  return LocalIpcIoResult::kComplete;
+}
+
+int SendFlags() noexcept {
+  int flags = 0;
+#if defined(MSG_NOSIGNAL)
+  flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+  flags |= MSG_DONTWAIT;
+#endif
+  return flags;
+}
+
 }  // namespace
 
 struct LocalIpcConnection::Impl final {
@@ -425,9 +581,14 @@ struct LocalIpcConnection::Impl final {
       close(descriptor);
     }
   }
+
   int descriptor = -1;
   bool server = false;
   bool authenticated = false;
+  bool peer_checked = false;
+  std::uint32_t peer_process_id = 0;
+  LocalIpcHello pending_hello{};
+  std::size_t hello_offset = 0;
 };
 
 struct LocalIpcListener::Impl final {
@@ -452,121 +613,148 @@ LocalIpcConnection::~LocalIpcConnection() = default;
 LocalIpcConnection::LocalIpcConnection(LocalIpcConnection&& other) noexcept = default;
 LocalIpcConnection& LocalIpcConnection::operator=(LocalIpcConnection&& other) noexcept = default;
 
-bool LocalIpcConnection::ConnectAuthenticated(const std::string_view endpoint,
-                                              const std::string_view token_path,
-                                              const std::uint64_t session_id,
-                                              const std::uint32_t timeout_ms,
-                                              LocalIpcConnection& output,
-                                              std::string& error,
-                                              const LocalIpcCancelEvent cancel_event) {
-  if (output.valid() || endpoint.empty() || token_path.empty() || session_id == 0) {
+bool LocalIpcConnection::ConnectAuthenticated(
+    const std::string_view endpoint,
+    const std::string_view token_path,
+    const std::uint64_t session_id,
+    const std::uint32_t timeout_ms,
+    LocalIpcConnection& output,
+    std::string& error,
+    const LocalIpcCancelEvent cancel_event) {
+  if (output.valid() || endpoint.empty() || token_path.empty() ||
+      endpoint.find('\0') != std::string_view::npos ||
+      token_path.find('\0') != std::string_view::npos || session_id == 0) {
     error = "Invalid local IPC connection configuration";
     return false;
   }
-  if (cancel_event != nullptr) {
-    error = "POSIX local IPC uses StopSignal polling, not a native cancellation event";
-    return false;
-  }
-  static_cast<void>(timeout_ms);  // The legacy POSIX connect path is blocking.
-  const std::string endpoint_string(endpoint);
+
+  LocalIpcToken token{};
   const std::string token_path_string(token_path);
-  const int descriptor =
-      ConnectAuthenticatedLocalIpc(endpoint_string, token_path_string, session_id, error);
-  if (descriptor < 0) {
+  if (!LoadLocalIpcToken(token_path_string, token, error)) {
     return false;
   }
+
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
+  int descriptor = -1;
+  const LocalIpcIoResult connected =
+      ConnectSocket(endpoint, deadline, timeout_ms, cancel_event, descriptor, error);
+  if (connected != LocalIpcIoResult::kComplete) {
+    return false;
+  }
+
   output.impl_ = std::make_unique<Impl>(descriptor, false);
-  return true;
-}
-
-bool LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
-                                      const std::uint64_t expected_session_id,
-                                      std::uint32_t& client_process_id,
-                                      const std::uint32_t timeout_ms,
-                                      std::string& error,
-                                      const LocalIpcCancelEvent cancel_event) {
-  if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
-    error = "Authentication requires a connected server pipe and nonzero session ID";
-    return false;
-  }
-  if (cancel_event != nullptr) {
-    error = "POSIX local IPC uses StopSignal polling, not a native cancellation event";
-    return false;
-  }
-  if (!PeerIsCurrentUser(impl_->descriptor, client_process_id, error)) {
-    return false;
-  }
   LocalIpcHello hello{};
-  auto bytes = std::span<std::byte>(reinterpret_cast<std::byte*>(&hello), sizeof(hello));
-  std::size_t offset = 0;
-  const auto deadline = timeout_ms == UINT32_MAX
-                            ? IpcClock::time_point::max()
-                            : IpcClock::now() + std::chrono::milliseconds(timeout_ms);
-  while (offset < bytes.size()) {
-    const std::uint32_t remaining =
-        timeout_ms == UINT32_MAX
-            ? UINT32_MAX
-            : static_cast<std::uint32_t>(std::max<std::int64_t>(
-                  0,
-                  std::chrono::duration_cast<std::chrono::milliseconds>(deadline - IpcClock::now())
-                      .count()));
-    const LocalIpcIoResult wait = WaitForDescriptor(impl_->descriptor, POLLIN, remaining, error);
-    if (wait != LocalIpcIoResult::kComplete) {
-      if (wait == LocalIpcIoResult::kTimedOut) {
-        error = "Local IPC authentication timed out";
-      }
-      return false;
-    }
-    const ssize_t count = read(impl_->descriptor, bytes.data() + offset, bytes.size() - offset);
-    if (count > 0) {
-      offset += static_cast<std::size_t>(count);
-      continue;
-    }
-    if (count < 0 && errno == EINTR) {
-      continue;
-    }
-    error = count == 0
-                ? "Local IPC peer closed during authentication"
-                : "Local IPC authentication read failed: " + std::string(std::strerror(errno));
+  hello.session_id = session_id;
+  hello.token = token;
+  const auto hello_bytes = std::as_bytes(std::span(&hello, 1));
+  const std::uint32_t remaining =
+      timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+  if (!output.WriteExact(hello_bytes, remaining, error, cancel_event)) {
+    output.Close();
     return false;
   }
-
-  const bool reserved_clear = std::ranges::all_of(
-      hello.reserved, [](const std::byte value) { return value == std::byte{0}; });
-  if (hello.magic != kLocalIpcMagic || hello.version != kLocalIpcVersion ||
-      hello.size != sizeof(LocalIpcHello) || hello.session_id != expected_session_id ||
-      !reserved_clear || !ConstantTimeTokenEquals(hello.token, expected_token)) {
-    error = "Local IPC authentication rejected an invalid hello";
-    return false;
-  }
-  impl_->authenticated = true;
   error.clear();
   return true;
 }
 
-LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
-                                              std::size_t& bytes_read,
-                                              const std::uint32_t timeout_ms,
-                                              std::string& error,
-                                              const LocalIpcCancelEvent cancel_event) const {
+LocalIpcIoResult LocalIpcConnection::Authenticate(
+    const LocalIpcToken& expected_token,
+    const std::uint64_t expected_session_id,
+    std::uint32_t& client_process_id,
+    const std::uint32_t timeout_ms,
+    std::string& error,
+    const LocalIpcCancelEvent cancel_event) {
+  if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
+    error = "Authentication requires a connected server socket and nonzero session ID";
+    return LocalIpcIoResult::kError;
+  }
+  if (!impl_->peer_checked) {
+    if (!PeerIsCurrentUser(impl_->descriptor, impl_->peer_process_id, error)) {
+      return LocalIpcIoResult::kError;
+    }
+    impl_->peer_checked = true;
+  }
+  client_process_id = impl_->peer_process_id;
+
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
+  auto bytes = std::span<std::byte>(
+      reinterpret_cast<std::byte*>(&impl_->pending_hello), sizeof(impl_->pending_hello));
+  while (impl_->hello_offset < bytes.size()) {
+    const std::uint32_t remaining =
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+    const LocalIpcIoResult wait = WaitForDescriptor(
+        impl_->descriptor, POLLIN, remaining, deadline, cancel_event, error);
+    if (wait != LocalIpcIoResult::kComplete) {
+      if (wait == LocalIpcIoResult::kStopped) {
+        error = "Local IPC authentication stopped";
+      } else if (wait == LocalIpcIoResult::kTimedOut) {
+        error = "Local IPC authentication timed out";
+      }
+      return wait;
+    }
+
+    const ssize_t count = read(impl_->descriptor, bytes.data() + impl_->hello_offset,
+                               bytes.size() - impl_->hello_offset);
+    if (count > 0) {
+      impl_->hello_offset += static_cast<std::size_t>(count);
+      continue;
+    }
+    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      continue;
+    }
+    if (count == 0 && impl_->hello_offset == 0) {
+      error = "Local IPC peer closed before authentication";
+      return LocalIpcIoResult::kEndOfStream;
+    }
+    error = count == 0 ? "Local IPC peer closed during a partial authentication hello"
+                       : "Local IPC authentication read failed: " +
+                             std::string(std::strerror(errno));
+    return LocalIpcIoResult::kError;
+  }
+
+  const LocalIpcHello& hello = impl_->pending_hello;
+  const bool reserved_clear =
+      std::ranges::all_of(hello.reserved, [](const std::byte value) {
+        return value == std::byte{0};
+      });
+  if (hello.magic != kLocalIpcMagic || hello.version != kLocalIpcVersion ||
+      hello.size != sizeof(LocalIpcHello) || hello.session_id != expected_session_id ||
+      !reserved_clear || !ConstantTimeTokenEquals(hello.token, expected_token)) {
+    error = "Local IPC authentication rejected an invalid hello";
+    return LocalIpcIoResult::kError;
+  }
+
+  impl_->authenticated = true;
+  error.clear();
+  return LocalIpcIoResult::kComplete;
+}
+
+LocalIpcIoResult LocalIpcConnection::ReadSome(
+    const std::span<std::byte> output,
+    std::size_t& bytes_read,
+    const std::uint32_t timeout_ms,
+    std::string& error,
+    const LocalIpcCancelEvent cancel_event) const {
   bytes_read = 0;
   if (!valid() || (impl_->server && !impl_->authenticated)) {
     error = "ReadSome requires a valid authenticated local IPC connection";
-    return LocalIpcIoResult::kError;
-  }
-  if (cancel_event != nullptr) {
-    error = "POSIX local IPC uses StopSignal polling, not a native cancellation event";
     return LocalIpcIoResult::kError;
   }
   if (output.empty()) {
     error.clear();
     return LocalIpcIoResult::kComplete;
   }
-  const LocalIpcIoResult wait = WaitForDescriptor(impl_->descriptor, POLLIN, timeout_ms, error);
-  if (wait != LocalIpcIoResult::kComplete) {
-    return wait;
-  }
+
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
   for (;;) {
+    const std::uint32_t remaining =
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+    const LocalIpcIoResult wait = WaitForDescriptor(
+        impl_->descriptor, POLLIN, remaining, deadline, cancel_event, error);
+    if (wait != LocalIpcIoResult::kComplete) {
+      return wait;
+    }
+
     const ssize_t count = read(impl_->descriptor, output.data(), output.size());
     if (count > 0) {
       bytes_read = static_cast<std::size_t>(count);
@@ -574,13 +762,11 @@ LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
       return LocalIpcIoResult::kComplete;
     }
     if (count == 0) {
+      error.clear();
       return LocalIpcIoResult::kEndOfStream;
     }
-    if (errno == EINTR) {
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
       continue;
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      return LocalIpcIoResult::kTimedOut;
     }
     error = "Local IPC read failed: " + std::string(std::strerror(errno));
     return LocalIpcIoResult::kError;
@@ -591,18 +777,15 @@ bool LocalIpcConnection::ReadExact(const std::span<std::byte> output,
                                    const std::uint32_t timeout_ms,
                                    std::string& error,
                                    const LocalIpcCancelEvent cancel_event) const {
+  if (output.empty()) {
+    error.clear();
+    return true;
+  }
   std::size_t offset = 0;
-  const auto deadline = timeout_ms == UINT32_MAX
-                            ? IpcClock::time_point::max()
-                            : IpcClock::now() + std::chrono::milliseconds(timeout_ms);
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
   while (offset < output.size()) {
     const std::uint32_t remaining =
-        timeout_ms == UINT32_MAX
-            ? UINT32_MAX
-            : static_cast<std::uint32_t>(std::max<std::int64_t>(
-                  0,
-                  std::chrono::duration_cast<std::chrono::milliseconds>(deadline - IpcClock::now())
-                      .count()));
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
     std::size_t read_count = 0;
     const LocalIpcIoResult result =
         ReadSome(output.subspan(offset), read_count, remaining, error, cancel_event);
@@ -615,6 +798,9 @@ bool LocalIpcConnection::ReadExact(const std::span<std::byte> output,
               std::to_string(output.size()) + " bytes";
     } else if (result == LocalIpcIoResult::kTimedOut) {
       error = "Local IPC exact read timed out after " + std::to_string(offset) + " of " +
+              std::to_string(output.size()) + " bytes";
+    } else if (result == LocalIpcIoResult::kStopped) {
+      error = "Local IPC exact read stopped after " + std::to_string(offset) + " of " +
               std::to_string(output.size()) + " bytes";
     }
     return false;
@@ -631,17 +817,47 @@ bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
     error = "WriteExact requires a valid authenticated local IPC connection";
     return false;
   }
-  if (cancel_event != nullptr) {
-    error = "POSIX local IPC uses StopSignal polling, not a native cancellation event";
+
+  if (input.empty()) {
+    error.clear();
+    return true;
+  }
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
+  std::size_t offset = 0;
+  while (offset < input.size()) {
+    const std::uint32_t remaining =
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+    const LocalIpcIoResult wait = WaitForDescriptor(
+        impl_->descriptor, POLLOUT, remaining, deadline, cancel_event, error);
+    if (wait != LocalIpcIoResult::kComplete) {
+      if (wait == LocalIpcIoResult::kStopped) {
+        error = "Local IPC write stopped after " + std::to_string(offset) + " of " +
+                std::to_string(input.size()) + " bytes";
+      } else if (wait == LocalIpcIoResult::kTimedOut) {
+        error = "Local IPC write timed out after " + std::to_string(offset) + " of " +
+                std::to_string(input.size()) + " bytes";
+      }
+      return false;
+    }
+
+    const ssize_t count =
+        send(impl_->descriptor, input.data() + offset, input.size() - offset, SendFlags());
+    if (count > 0) {
+      offset += static_cast<std::size_t>(count);
+      continue;
+    }
+    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      continue;
+    }
+    error = count == 0 ? "Local IPC write made no progress"
+                       : "Local IPC write failed: " + std::string(std::strerror(errno));
     return false;
   }
-  static_cast<void>(timeout_ms);  // The legacy POSIX writer has no deadline.
-  return reb::WriteExact(impl_->descriptor, input, error);
+  error.clear();
+  return true;
 }
 
-void LocalIpcConnection::Close() noexcept {
-  impl_.reset();
-}
+void LocalIpcConnection::Close() noexcept { impl_.reset(); }
 bool LocalIpcConnection::valid() const noexcept {
   return impl_ != nullptr && impl_->descriptor >= 0;
 }
@@ -654,7 +870,7 @@ LocalIpcListener& LocalIpcListener::operator=(LocalIpcListener&& other) noexcept
 bool LocalIpcListener::Listen(const std::string_view endpoint,
                               LocalIpcListener& output,
                               std::string& error) {
-  if (output.valid() || endpoint.empty()) {
+  if (output.valid() || endpoint.empty() || endpoint.find('\0') != std::string_view::npos) {
     error = "Invalid local IPC listener configuration";
     return false;
   }
@@ -663,34 +879,47 @@ bool LocalIpcListener::Listen(const std::string_view endpoint,
   if (descriptor < 0) {
     return false;
   }
+  if (!SetNonBlockingAndCloseOnExec(descriptor, error)) {
+    close(descriptor);
+    unlink(path.c_str());
+    return false;
+  }
   output.impl_ = std::make_unique<Impl>(descriptor, path);
+  error.clear();
   return true;
 }
 
-LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
-                                          LocalIpcConnection& connection,
-                                          std::string& error,
-                                          const LocalIpcCancelEvent cancel_event) {
+LocalIpcIoResult LocalIpcListener::Accept(
+    const std::uint32_t timeout_ms,
+    LocalIpcConnection& connection,
+    std::string& error,
+    const LocalIpcCancelEvent cancel_event) {
   if (!valid() || connection.valid()) {
     error = "Accept requires an open listener and an empty connection output";
     return LocalIpcIoResult::kError;
   }
-  if (cancel_event != nullptr) {
-    error = "POSIX local IPC uses StopSignal polling, not a native cancellation event";
-    return LocalIpcIoResult::kError;
-  }
-  const LocalIpcIoResult wait = WaitForDescriptor(impl_->descriptor, POLLIN, timeout_ms, error);
-  if (wait != LocalIpcIoResult::kComplete) {
-    return wait;
-  }
+
+  const IpcDeadline deadline = MakeDeadline(timeout_ms);
   for (;;) {
+    const std::uint32_t remaining =
+        timeout_ms == UINT32_MAX ? UINT32_MAX : RemainingTimeoutMs(deadline);
+    const LocalIpcIoResult wait = WaitForDescriptor(
+        impl_->descriptor, POLLIN, remaining, deadline, cancel_event, error);
+    if (wait != LocalIpcIoResult::kComplete) {
+      return wait;
+    }
+
     const int descriptor = accept(impl_->descriptor, nullptr, nullptr);
     if (descriptor >= 0) {
+      if (!SetNonBlockingAndCloseOnExec(descriptor, error)) {
+        close(descriptor);
+        return LocalIpcIoResult::kError;
+      }
       connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(descriptor, true);
       error.clear();
       return LocalIpcIoResult::kComplete;
     }
-    if (errno == EINTR) {
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
       continue;
     }
     error = "Local IPC accept failed: " + std::string(std::strerror(errno));
@@ -698,9 +927,7 @@ LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
   }
 }
 
-void LocalIpcListener::Close() noexcept {
-  impl_.reset();
-}
+void LocalIpcListener::Close() noexcept { impl_.reset(); }
 bool LocalIpcListener::valid() const noexcept {
   return impl_ != nullptr && impl_->descriptor >= 0;
 }

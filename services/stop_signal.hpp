@@ -61,6 +61,12 @@ class StopSignal final {
 
   [[nodiscard]] static bool Requested() noexcept { return requested_ != 0; }
 
+  // Borrowed read end for transports that wait on a socket and stop together.
+  // StopSignal owns both pipe ends; callers must never read or close this fd.
+  [[nodiscard]] static int ReadDescriptor() noexcept {
+    return read_end_.load(std::memory_order_relaxed);
+  }
+
   // The signal that made the first stop request, 0 before any. A service that
   // is stopped for two reasons reads which one it was: the same stop can mean
   // "the session is ending and the peer is going away" or "stop recording

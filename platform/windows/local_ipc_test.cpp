@@ -322,8 +322,11 @@ void TestSharedLocalIpcApi() {
         "shared API allowed application writes before authentication");
 
   std::uint32_t client_pid = 0;
-  Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error), error.c_str());
-  Check(!server.Authenticate(expected_token, kSession, client_pid, 25, error),
+  Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error) ==
+            LocalIpcIoResult::kComplete,
+        error.c_str());
+  Check(server.Authenticate(expected_token, kSession, client_pid, 25, error) ==
+            LocalIpcIoResult::kError,
         "shared API allowed a second authentication");
   Check(client_pid == GetCurrentProcessId(),
         "shared IPC API reported an unexpected authenticated peer PID");
@@ -347,6 +350,106 @@ void TestSharedLocalIpcApi() {
   Check(client_ok,
         client_error.empty() ? "shared IPC client exchange failed" : client_error.c_str());
   Check(DeleteFileW(token_path_wide.c_str()) != FALSE, "shared IPC token file cleanup failed");
+}
+
+
+void TestSharedLocalIpcPartialHelloResume() {
+  constexpr std::uint64_t kSession = 0xD203040506070809ULL;
+  const std::wstring pipe_name = TestPipeName();
+  const std::string endpoint = WideToUtf8(pipe_name);
+
+  std::array<wchar_t, 32768> directory_buffer{};
+  const DWORD directory_size =
+      GetTempPathW(static_cast<DWORD>(directory_buffer.size()), directory_buffer.data());
+  Check(directory_size > 0 && directory_size < directory_buffer.size(),
+        "GetTempPathW failed for partial hello test");
+  const std::wstring token_path_wide =
+      std::wstring(directory_buffer.data(), directory_size) + L"reb-partial-hello-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".txt";
+  const std::string token_path = WideToUtf8(token_path_wide);
+
+  LocalIpcToken token{};
+  std::string error;
+  Check(reb::LoadOrCreateLocalIpcToken(token_path, token, error), error.c_str());
+
+  LocalIpcListener listener;
+  Check(LocalIpcListener::Listen(endpoint, listener, error), error.c_str());
+
+  HANDLE first_fragment_written = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE send_remaining = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  Check(first_fragment_written != nullptr && send_remaining != nullptr,
+        "CreateEventW(partial hello synchronization) failed");
+
+  std::string client_error;
+  bool client_ok = false;
+  std::thread client([&] {
+    HANDLE raw_pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+    if (raw_pipe == INVALID_HANDLE_VALUE) {
+      client_error = "CreateFileW(raw partial hello client) failed with " +
+                     std::to_string(GetLastError());
+      (void)SetEvent(first_fragment_written);
+      return;
+    }
+
+    LocalIpcHello hello{};
+    hello.session_id = kSession;
+    hello.token = token;
+    constexpr DWORD first_fragment = 13;
+    DWORD written = 0;
+    if (!WriteFile(raw_pipe, &hello, first_fragment, &written, nullptr) ||
+        written != first_fragment) {
+      client_error = "WriteFile(first hello fragment) failed with " +
+                     std::to_string(GetLastError());
+      (void)SetEvent(first_fragment_written);
+      CloseHandle(raw_pipe);
+      return;
+    }
+    (void)SetEvent(first_fragment_written);
+    if (WaitForSingleObject(send_remaining, 5'000) != WAIT_OBJECT_0) {
+      client_error = "Timed out waiting to send the remaining hello bytes";
+      CloseHandle(raw_pipe);
+      return;
+    }
+
+    const auto bytes = std::as_bytes(std::span(&hello, 1));
+    const DWORD remaining = static_cast<DWORD>(bytes.size()) - first_fragment;
+    written = 0;
+    if (!WriteFile(raw_pipe, bytes.data() + first_fragment, remaining, &written, nullptr) ||
+        written != remaining) {
+      client_error = "WriteFile(remaining hello) failed with " +
+                     std::to_string(GetLastError());
+      CloseHandle(raw_pipe);
+      return;
+    }
+    client_ok = true;
+    CloseHandle(raw_pipe);
+  });
+
+  LocalIpcConnection server;
+  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete,
+        error.c_str());
+  Check(WaitForSingleObject(first_fragment_written, 5'000) == WAIT_OBJECT_0,
+        client_error.empty() ? "partial hello client did not write its first fragment"
+                             : client_error.c_str());
+
+  std::uint32_t client_pid = 0;
+  const auto partial = server.Authenticate(token, kSession, client_pid, 100, error);
+  Check(partial == LocalIpcIoResult::kTimedOut,
+        "Windows typed IPC reports timeout after a partial hello");
+  Check(SetEvent(send_remaining) != FALSE, "SetEvent(remaining hello) failed");
+  const auto resumed = server.Authenticate(token, kSession, client_pid, 5'000, error);
+  Check(resumed == LocalIpcIoResult::kComplete,
+        "Windows typed IPC resumes authentication after a partial hello: " + error);
+  Check(client_pid == GetCurrentProcessId(),
+        "partial hello test authenticated the expected client PID");
+
+  client.join();
+  Check(client_ok, client_error.empty() ? "partial hello client finished" : client_error);
+  Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
+        "partial hello token file cleanup failed");
+  CloseHandle(send_remaining);
+  CloseHandle(first_fragment_written);
 }
 
 void TestStopSignal() {
@@ -471,6 +574,7 @@ void TestAcceptTimeout() {
 int main() {
   TestSecureTokenFile();
   TestSharedLocalIpcApi();
+  TestSharedLocalIpcPartialHelloResume();
   AuthenticateCase();
   TestListenerMultipleClients();
   TestStopSignal();

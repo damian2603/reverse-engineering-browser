@@ -53,10 +53,14 @@ enum class LocalIpcIoResult {
   kError,
 };
 
-// Opaque borrowed cancellation event. On Windows this is a HANDLE owned by
-// the caller (normally reb::windows::StopSignal); on POSIX it must be null.
-// The transport never closes or stores it.
-using LocalIpcCancelEvent = void*;
+// Borrowed cancellation source. Windows callers populate native_handle with
+// an owned HANDLE (normally reb::windows::StopSignal); POSIX callers populate
+// descriptor with the read end of their stop pipe. The transport never closes
+// or stores either handle. Only the field for the current platform may be set.
+struct LocalIpcCancelEvent final {
+  void* native_handle = nullptr;
+  int descriptor = -1;
+};
 
 // Cross-platform, move-only owner of one authenticated or accepted local IPC
 // connection. The implementation hides a POSIX descriptor or Win32 HANDLE;
@@ -77,30 +81,32 @@ class LocalIpcConnection final {
                                                  std::uint32_t timeout_ms,
                                                  LocalIpcConnection& output,
                                                  std::string& error,
-                                                 LocalIpcCancelEvent cancel_event = nullptr);
+                                                 LocalIpcCancelEvent cancel_event = {});
 
   // The server validates current-user peer identity and the unchanged
   // 64-byte session/token hello before application reads or writes are allowed.
-  [[nodiscard]] bool Authenticate(const LocalIpcToken& expected_token,
-                                  std::uint64_t expected_session_id,
-                                  std::uint32_t& client_process_id,
-                                  std::uint32_t timeout_ms,
-                                  std::string& error,
-                                  LocalIpcCancelEvent cancel_event = nullptr);
+  // A timeout or stop preserves the bytes already consumed, so Authenticate
+  // may be called again to resume that same hello during a bounded drain.
+  [[nodiscard]] LocalIpcIoResult Authenticate(const LocalIpcToken& expected_token,
+                                              std::uint64_t expected_session_id,
+                                              std::uint32_t& client_process_id,
+                                              std::uint32_t timeout_ms,
+                                              std::string& error,
+                                              LocalIpcCancelEvent cancel_event = {});
 
   [[nodiscard]] LocalIpcIoResult ReadSome(std::span<std::byte> output,
                                           std::size_t& bytes_read,
                                           std::uint32_t timeout_ms,
                                           std::string& error,
-                                          LocalIpcCancelEvent cancel_event = nullptr) const;
+                                          LocalIpcCancelEvent cancel_event = {}) const;
   [[nodiscard]] bool ReadExact(std::span<std::byte> output,
                                std::uint32_t timeout_ms,
                                std::string& error,
-                               LocalIpcCancelEvent cancel_event = nullptr) const;
+                               LocalIpcCancelEvent cancel_event = {}) const;
   [[nodiscard]] bool WriteExact(std::span<const std::byte> input,
                                 std::uint32_t timeout_ms,
                                 std::string& error,
-                                LocalIpcCancelEvent cancel_event = nullptr) const;
+                                LocalIpcCancelEvent cancel_event = {}) const;
 
   void Close() noexcept;
   [[nodiscard]] bool valid() const noexcept;
@@ -129,7 +135,7 @@ class LocalIpcListener final {
   [[nodiscard]] LocalIpcIoResult Accept(std::uint32_t timeout_ms,
                                         LocalIpcConnection& connection,
                                         std::string& error,
-                                        LocalIpcCancelEvent cancel_event = nullptr);
+                                        LocalIpcCancelEvent cancel_event = {});
   void Close() noexcept;
   [[nodiscard]] bool valid() const noexcept;
 

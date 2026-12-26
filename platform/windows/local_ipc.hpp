@@ -94,6 +94,11 @@ class NamedPipe final {
                                                  bool first_instance,
                                                  NamedPipe& output,
                                                  std::string& error);
+  [[nodiscard]] bool ReadSomeImpl(std::span<std::byte> output,
+                                  std::size_t& bytes_read,
+                                  DWORD timeout_ms,
+                                  std::string& error,
+                                  HANDLE cancel_event) const;
   [[nodiscard]] bool ReadExactImpl(std::span<std::byte> output,
                                    DWORD timeout_ms,
                                    std::string& error,
@@ -108,6 +113,10 @@ class NamedPipe final {
   bool connected_ = false;
   bool authenticated_ = false;
   std::wstring owner_sid_;
+  LocalIpcHello pending_hello_{};
+  std::size_t hello_offset_ = 0;
+  bool peer_identity_checked_ = false;
+  std::uint32_t client_process_id_ = 0;
 };
 
 class NamedPipeListener final {

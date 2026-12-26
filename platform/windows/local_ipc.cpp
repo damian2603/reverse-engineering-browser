@@ -397,24 +397,32 @@ bool CompleteOverlapped(const HANDLE pipe,
   const bool completed = wait == (cancel_event != nullptr ? WAIT_OBJECT_0 + 1U : WAIT_OBJECT_0);
   const bool timed_out = wait == WAIT_TIMEOUT;
 
-  if (cancelled || timed_out || wait == WAIT_FAILED) {
+  if (cancelled || timed_out || wait == WAIT_FAILED || !completed) {
     const DWORD code =
-        wait == WAIT_FAILED ? GetLastError() : (cancelled ? ERROR_CANCELLED : ERROR_TIMEOUT);
+        wait == WAIT_FAILED ? GetLastError()
+                            : (cancelled ? ERROR_CANCELLED
+                                         : (timed_out ? ERROR_TIMEOUT : ERROR_GEN_FAILURE));
     (void)CancelIoEx(pipe, &operation);
     (void)WaitForSingleObject(operation.hEvent, INFINITE);
-    DWORD ignored = 0;
-    (void)GetOverlappedResult(pipe, &operation, &ignored, FALSE);
-    error = cancelled ? "Named Pipe I/O cancelled by stop event"
-                      : (timed_out ? "Named Pipe I/O timed out"
-                                   : ErrorText("WaitForMultipleObjects(Named Pipe I/O)", code));
-    return false;
-  }
-  if (!completed) {
-    (void)CancelIoEx(pipe, &operation);
-    (void)WaitForSingleObject(operation.hEvent, INFINITE);
-    DWORD ignored = 0;
-    (void)GetOverlappedResult(pipe, &operation, &ignored, FALSE);
-    error = ErrorText("WaitForMultipleObjects(unexpected result)", wait);
+    // Cancellation races with a completed read/write. If the operation won
+    // the race, preserve its bytes rather than reporting cancellation after
+    // the kernel already transferred them.
+    if (GetOverlappedResult(pipe, &operation, &transferred, FALSE)) {
+      error.clear();
+      return true;
+    }
+    const DWORD completion_error = GetLastError();
+    if (!cancelled && !timed_out && wait != WAIT_FAILED && !completed) {
+      error = ErrorText("WaitForMultipleObjects(unexpected result)", wait);
+    } else if (cancelled && completion_error == ERROR_OPERATION_ABORTED) {
+      error = "Named Pipe I/O cancelled by stop event";
+    } else if (timed_out && completion_error == ERROR_OPERATION_ABORTED) {
+      error = "Named Pipe I/O timed out";
+    } else if (wait == WAIT_FAILED) {
+      error = ErrorText("WaitForMultipleObjects(Named Pipe I/O)", code);
+    } else {
+      error = ErrorText("GetOverlappedResult after cancellation", completion_error);
+    }
     return false;
   }
   if (!GetOverlappedResult(pipe, &operation, &transferred, FALSE)) {
@@ -537,7 +545,11 @@ NamedPipe::NamedPipe(NamedPipe&& other) noexcept
       server_(std::exchange(other.server_, false)),
       connected_(std::exchange(other.connected_, false)),
       authenticated_(std::exchange(other.authenticated_, false)),
-      owner_sid_(std::move(other.owner_sid_)) {}
+      owner_sid_(std::move(other.owner_sid_)),
+      pending_hello_(std::exchange(other.pending_hello_, LocalIpcHello{})),
+      hello_offset_(std::exchange(other.hello_offset_, 0)),
+      peer_identity_checked_(std::exchange(other.peer_identity_checked_, false)),
+      client_process_id_(std::exchange(other.client_process_id_, 0)) {}
 
 NamedPipe& NamedPipe::operator=(NamedPipe&& other) noexcept {
   if (this != &other) {
@@ -547,6 +559,10 @@ NamedPipe& NamedPipe::operator=(NamedPipe&& other) noexcept {
     connected_ = std::exchange(other.connected_, false);
     authenticated_ = std::exchange(other.authenticated_, false);
     owner_sid_ = std::move(other.owner_sid_);
+    pending_hello_ = std::exchange(other.pending_hello_, LocalIpcHello{});
+    hello_offset_ = std::exchange(other.hello_offset_, 0);
+    peer_identity_checked_ = std::exchange(other.peer_identity_checked_, false);
+    client_process_id_ = std::exchange(other.client_process_id_, 0);
   }
   return *this;
 }
@@ -603,6 +619,10 @@ bool NamedPipe::CreateServerInstance(const std::wstring_view pipe_name,
   output.connected_ = false;
   output.authenticated_ = false;
   output.owner_sid_ = std::move(owner_sid);
+  output.pending_hello_ = {};
+  output.hello_offset_ = 0;
+  output.peer_identity_checked_ = false;
+  output.client_process_id_ = 0;
   error.clear();
   return true;
 }
@@ -686,6 +706,10 @@ bool NamedPipe::ConnectClient(const std::wstring_view pipe_name,
     output.connected_ = true;
     output.authenticated_ = false;
     output.owner_sid_.clear();
+    output.pending_hello_ = {};
+    output.hello_offset_ = 0;
+    output.peer_identity_checked_ = false;
+    output.client_process_id_ = 0;
     error.clear();
     return true;
   }
@@ -744,30 +768,50 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
     return false;
   }
 
-  ULONG process_id = 0;
-  if (!GetNamedPipeClientProcessId(handle_, &process_id) || process_id == 0) {
-    error = ErrorText("GetNamedPipeClientProcessId", GetLastError());
-    return false;
+  if (client_process_id_ == 0) {
+    ULONG process_id = 0;
+    if (!GetNamedPipeClientProcessId(handle_, &process_id) || process_id == 0) {
+      error = ErrorText("GetNamedPipeClientProcessId", GetLastError());
+      return false;
+    }
+    client_process_id_ = static_cast<std::uint32_t>(process_id);
   }
 
-  // Impersonation is only reliable after the client has sent data. Read
-  // exactly the fixed-size hello first; no application record is consumed
-  // before the peer identity and token are authenticated.
-  LocalIpcHello hello{};
-  auto hello_bytes = std::span<std::byte>(reinterpret_cast<std::byte*>(&hello), sizeof(hello));
-  if (!ReadExactImpl(hello_bytes, timeout_ms, error, cancel_event)) {
-    return false;
+  // Preserve partial hello bytes across stop/timeout. A broker can resume the
+  // same authentication during its bounded drain instead of losing bytes
+  // already consumed from the byte stream.
+  const Deadline deadline = MakeDeadline(timeout_ms);
+  auto hello_bytes =
+      std::span<std::byte>(reinterpret_cast<std::byte*>(&pending_hello_), sizeof(pending_hello_));
+  while (hello_offset_ < hello_bytes.size()) {
+    const DWORD remaining = RemainingMs(deadline);
+    if (remaining == 0) {
+      error = "Named Pipe authentication timed out";
+      return false;
+    }
+    std::size_t received = 0;
+    if (!ReadSomeImpl(hello_bytes.subspan(hello_offset_), received, remaining, error,
+                      cancel_event)) {
+      return false;
+    }
+    hello_offset_ += received;
   }
 
-  std::wstring peer_sid;
-  if (!PeerSid(handle_, peer_sid, error)) {
-    return false;
-  }
-  if (peer_sid != owner_sid_) {
-    error = "Named Pipe client SID does not match the session owner";
-    return false;
+  if (!peer_identity_checked_) {
+    // Impersonation is only reliable after the client has sent data, which the
+    // fixed-size hello above now guarantees.
+    std::wstring peer_sid;
+    if (!PeerSid(handle_, peer_sid, error)) {
+      return false;
+    }
+    if (peer_sid != owner_sid_) {
+      error = "Named Pipe client SID does not match the session owner";
+      return false;
+    }
+    peer_identity_checked_ = true;
   }
 
+  const LocalIpcHello& hello = pending_hello_;
   if (hello.magic != kLocalIpcMagic || hello.version != kLocalIpcVersion ||
       hello.size != sizeof(LocalIpcHello) || hello.session_id != expected_session_id ||
       !ReservedBytesAreZero(hello) || !ConstantTimeTokenEquals(hello.token, expected_token)) {
@@ -775,7 +819,7 @@ bool NamedPipe::AuthenticateClient(const LocalIpcToken& expected_token,
     return false;
   }
 
-  client_process_id = static_cast<std::uint32_t>(process_id);
+  client_process_id = client_process_id_;
   authenticated_ = true;
   error.clear();
   return true;
@@ -786,13 +830,21 @@ bool NamedPipe::ReadSome(const std::span<std::byte> output,
                          const DWORD timeout_ms,
                          std::string& error,
                          const HANDLE cancel_event) const {
+  if (!valid() || !connected_ || (server_ && !authenticated_)) {
+    error = "ReadSome requires a connected authenticated Named Pipe";
+    return false;
+  }
+  return ReadSomeImpl(output, bytes_read, timeout_ms, error, cancel_event);
+}
+
+bool NamedPipe::ReadSomeImpl(const std::span<std::byte> output,
+                             std::size_t& bytes_read,
+                             const DWORD timeout_ms,
+                             std::string& error,
+                             const HANDLE cancel_event) const {
   bytes_read = 0;
   if (!valid() || !connected_) {
     error = "ReadSome requires a connected Named Pipe";
-    return false;
-  }
-  if (server_ && !authenticated_) {
-    error = "Server Named Pipe reads require a successfully authenticated client";
     return false;
   }
   if (output.size() > kMaxNamedPipeIoBytes) {
@@ -963,19 +1015,22 @@ bool NamedPipe::WriteExactImpl(const std::span<const std::byte> input,
 }
 
 void NamedPipe::Close() noexcept {
-  if (!valid()) {
-    return;
+  if (valid()) {
+    (void)CancelIoEx(handle_, nullptr);
+    if (server_ && connected_) {
+      (void)DisconnectNamedPipe(handle_);
+    }
+    (void)CloseHandle(handle_);
   }
-  (void)CancelIoEx(handle_, nullptr);
-  if (server_ && connected_) {
-    (void)DisconnectNamedPipe(handle_);
-  }
-  (void)CloseHandle(handle_);
   handle_ = INVALID_HANDLE_VALUE;
   server_ = false;
   connected_ = false;
   authenticated_ = false;
   owner_sid_.clear();
+  pending_hello_ = {};
+  hello_offset_ = 0;
+  peer_identity_checked_ = false;
+  client_process_id_ = 0;
 }
 
 NamedPipeListener::~NamedPipeListener() {

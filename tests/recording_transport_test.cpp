@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -69,6 +70,180 @@ const StreamVerdict* Find(const VerifyReport& report, const std::uint64_t stream
 
 std::string Describe(const VerifyReport& report) {
   return "\n" + FormatReport(report);
+}
+
+
+void WriteSocketBytes(const int descriptor, const std::span<const std::byte> bytes) {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t count = write(descriptor, bytes.data() + offset, bytes.size() - offset);
+    if (count > 0) {
+      offset += static_cast<std::size_t>(count);
+    } else if (count < 0 && errno == EINTR) {
+      continue;
+    } else {
+      Check(false, "write the local IPC test socket");
+      return;
+    }
+  }
+}
+
+void TestTypedLocalIpcPartialHelloAndCancellation() {
+  TempDirectory directory("typed-ipc");
+  const std::string endpoint = directory.path() + "/ipc.sock";
+  const std::string token_path = directory.path() + "/session.token";
+  constexpr std::uint64_t session_id = 0xD102030405060708ULL;
+
+  reb::LocalIpcToken token{};
+  std::string error;
+  Check(reb::LoadOrCreateLocalIpcToken(token_path, token, error),
+        "create token for typed local IPC test: " + error);
+
+  reb::LocalIpcListener listener;
+  Check(reb::LocalIpcListener::Listen(endpoint, listener, error),
+        "listen through typed local IPC API: " + error);
+
+  const int raw_client = socket(AF_UNIX, SOCK_STREAM, 0);
+  Check(raw_client >= 0, "create raw local IPC test client");
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::copy(endpoint.begin(), endpoint.end(), address.sun_path);
+  Check(connect(raw_client, reinterpret_cast<const sockaddr*>(&address),
+                static_cast<socklen_t>(sizeof(address))) == 0,
+        "connect raw local IPC test client");
+
+  reb::LocalIpcConnection server;
+  Check(listener.Accept(5'000, server, error) == reb::LocalIpcIoResult::kComplete,
+        "accept through typed local IPC API: " + error);
+
+  reb::LocalIpcHello hello{};
+  hello.session_id = session_id;
+  hello.token = token;
+  const auto hello_bytes = std::as_bytes(std::span(&hello, 1));
+  constexpr std::size_t first_fragment = 13;
+  WriteSocketBytes(raw_client, hello_bytes.first(first_fragment));
+
+  std::uint32_t client_pid = 0;
+  const auto first_auth = server.Authenticate(token, session_id, client_pid, 0, error);
+  Check(first_auth == reb::LocalIpcIoResult::kTimedOut,
+        "partial local IPC hello preserves a timeout state");
+
+  WriteSocketBytes(raw_client, hello_bytes.subspan(first_fragment));
+  const auto resumed_auth = server.Authenticate(token, session_id, client_pid, 5'000, error);
+  Check(resumed_auth == reb::LocalIpcIoResult::kComplete,
+        "local IPC authentication resumes after a partial hello: " + error);
+#if defined(__linux__)
+  Check(client_pid == static_cast<std::uint32_t>(getpid()),
+        "typed local IPC authenticates the Linux peer process");
+#endif
+
+  int stop_pipe[2] = {-1, -1};
+  Check(pipe(stop_pipe) == 0, "create local IPC cancellation pipe");
+  const std::array<std::byte, 4> payload = {
+      std::byte{0x41}, std::byte{0x42}, std::byte{0x43}, std::byte{0x44}};
+  WriteSocketBytes(raw_client, payload);
+  const char stop_byte = 's';
+  Check(write(stop_pipe[1], &stop_byte, 1) == 1, "signal local IPC cancellation pipe");
+
+  std::array<std::byte, 4> received{};
+  std::size_t received_bytes = 99;
+  const reb::LocalIpcCancelEvent cancellation{nullptr, stop_pipe[0]};
+  const auto stopped = server.ReadSome(received, received_bytes, 5'000, error, cancellation);
+  Check(stopped == reb::LocalIpcIoResult::kStopped && received_bytes == 0,
+        "local IPC stop takes priority over simultaneously readable socket data");
+  const auto resumed_read =
+      server.ReadSome(received, received_bytes, 5'000, error);
+  Check(resumed_read == reb::LocalIpcIoResult::kComplete && received_bytes == payload.size() &&
+            received == payload,
+        "socket payload remains available after stop wins the wait");
+
+  const std::array<std::byte, 4> reply = {
+      std::byte{0x52}, std::byte{0x45}, std::byte{0x42}, std::byte{0x31}};
+  Check(server.WriteExact(reply, 5'000, error), "write through typed local IPC API: " + error);
+  std::array<std::byte, 4> echoed{};
+  std::size_t echo_offset = 0;
+  while (echo_offset < echoed.size()) {
+    const ssize_t count =
+        read(raw_client, echoed.data() + echo_offset, echoed.size() - echo_offset);
+    if (count > 0) {
+      echo_offset += static_cast<std::size_t>(count);
+    } else if (count < 0 && errno == EINTR) {
+      continue;
+    } else {
+      Check(false, "read typed local IPC test reply");
+      break;
+    }
+  }
+  Check(echoed == reply, "typed local IPC byte stream round-trip");
+
+  int accept_stop[2] = {-1, -1};
+  Check(pipe(accept_stop) == 0, "create accept cancellation pipe");
+  Check(write(accept_stop[1], &stop_byte, 1) == 1, "signal accept cancellation pipe");
+  reb::LocalIpcConnection unused;
+  const auto stopped_accept = listener.Accept(
+      5'000, unused, error, reb::LocalIpcCancelEvent{nullptr, accept_stop[0]});
+  Check(stopped_accept == reb::LocalIpcIoResult::kStopped && !unused.valid(),
+        "typed local IPC accept is cancellable without an accepted client");
+
+  close(accept_stop[0]);
+  close(accept_stop[1]);
+  close(stop_pipe[0]);
+  close(stop_pipe[1]);
+  close(raw_client);
+}
+
+void TestTypedLocalIpcClientConnect() {
+  TempDirectory directory("typed-ipc-client");
+  const std::string endpoint = directory.path() + "/ipc.sock";
+  const std::string token_path = directory.path() + "/session.token";
+  constexpr std::uint64_t session_id = 0xA102030405060708ULL;
+
+  reb::LocalIpcToken token{};
+  std::string error;
+  Check(reb::LoadOrCreateLocalIpcToken(token_path, token, error),
+        "create token for typed local IPC client test: " + error);
+
+  reb::LocalIpcListener listener;
+  Check(reb::LocalIpcListener::Listen(endpoint, listener, error),
+        "listen for typed local IPC client test: " + error);
+
+  bool client_ok = false;
+  std::string client_error;
+  std::thread client([&] {
+    reb::LocalIpcConnection connection;
+    if (!reb::LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, session_id, 5'000,
+                                                        connection, client_error)) {
+      return;
+    }
+    const std::array<std::byte, 5> payload = {
+        std::byte{0x61}, std::byte{0x62}, std::byte{0x63}, std::byte{0x64}, std::byte{0x65}};
+    if (!connection.WriteExact(payload, 5'000, client_error)) {
+      return;
+    }
+    std::array<std::byte, 3> reply{};
+    if (!connection.ReadExact(reply, 5'000, client_error)) {
+      return;
+    }
+    client_ok = reply == std::array<std::byte, 3>{
+                           std::byte{0x52}, std::byte{0x45}, std::byte{0x42}};
+  });
+
+  reb::LocalIpcConnection server;
+  Check(listener.Accept(5'000, server, error) == reb::LocalIpcIoResult::kComplete,
+        "accept authenticated typed local IPC client: " + error);
+  std::uint32_t client_pid = 0;
+  Check(server.Authenticate(token, session_id, client_pid, 5'000, error) ==
+            reb::LocalIpcIoResult::kComplete,
+        "authenticate typed local IPC client: " + error);
+  std::array<std::byte, 5> payload{};
+  Check(server.ReadExact(payload, 5'000, error), "read typed local IPC client payload: " + error);
+  Check(payload[0] == std::byte{0x61} && payload[4] == std::byte{0x65},
+        "typed local IPC client sends the unchanged stream bytes");
+  const std::array<std::byte, 3> reply = {
+      std::byte{0x52}, std::byte{0x45}, std::byte{0x42}};
+  Check(server.WriteExact(reply, 5'000, error), "reply to typed local IPC client: " + error);
+  client.join();
+  Check(client_ok, client_error.empty() ? "typed local IPC client exchange" : client_error);
 }
 
 // -- The socket a service listens on ---------------------------------------------
@@ -1397,6 +1572,9 @@ int main(const int argc, char* argv[]) {
     void (*run)();
   };
   const Step steps[] = {
+      {"typed IPC resumes partial hello and stop cancellation",
+       TestTypedLocalIpcPartialHelloAndCancellation},
+      {"typed IPC authenticated client connect", TestTypedLocalIpcClientConnect},
       {"socket file appears once it listens", TestSocketFileAppearsOnlyOnceItListens},
       {"ended stream", TestEndedStream},
       {"producers killed at random moments", TestKilledAtRandomMoments},

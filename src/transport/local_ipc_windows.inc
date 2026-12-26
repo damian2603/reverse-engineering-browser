@@ -11,6 +11,7 @@
 #include "../../platform/windows/local_ipc.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 #include <string>
 #include <utility>
@@ -43,14 +44,37 @@ bool Utf8ToWide(const std::string_view input, std::wstring& output, std::string&
   return true;
 }
 
-LocalIpcIoResult ClassifyIoError(const std::string& error) noexcept {
-  if (error.find("timed out") != std::string::npos) {
+bool ResolveCancelHandle(const LocalIpcCancelEvent cancel_event,
+                         HANDLE& handle,
+                         std::string& error) noexcept {
+  if (cancel_event.descriptor != -1) {
+    error = "Windows local IPC requires a native HANDLE cancellation event";
+    return false;
+  }
+  handle = static_cast<HANDLE>(cancel_event.native_handle);
+  if (handle == INVALID_HANDLE_VALUE) {
+    error = "Windows local IPC cancellation HANDLE is invalid";
+    return false;
+  }
+  return true;
+}
+
+LocalIpcIoResult ClassifyIoError(const std::string& error) {
+  std::string normalized = error;
+  std::ranges::transform(normalized, normalized.begin(), [](const unsigned char value) {
+    return static_cast<char>(std::tolower(value));
+  });
+  if (normalized.find("timed out") != std::string::npos ||
+      normalized.find("timeout") != std::string::npos) {
     return LocalIpcIoResult::kTimedOut;
   }
-  if (error.find("cancelled by stop event") != std::string::npos) {
+  if (normalized.find("cancelled by stop event") != std::string::npos ||
+      normalized.find("cancelled by stop") != std::string::npos) {
     return LocalIpcIoResult::kStopped;
   }
-  if (error.find("closed before") != std::string::npos) {
+  if (normalized.find("closed before") != std::string::npos ||
+      normalized.find("broken pipe") != std::string::npos ||
+      normalized.find("pipe is being closed") != std::string::npos) {
     return LocalIpcIoResult::kEndOfStream;
   }
   return LocalIpcIoResult::kError;
@@ -145,6 +169,10 @@ bool LocalIpcConnection::ConnectAuthenticated(
     error = "Invalid local IPC connection configuration";
     return false;
   }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return false;
+  }
 
   std::wstring wide_endpoint;
   std::wstring wide_token_path;
@@ -161,8 +189,7 @@ bool LocalIpcConnection::ConnectAuthenticated(
   windows::NamedPipe pipe;
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
   if (!windows::ConnectAuthenticatedLocalIpc(
-          wide_endpoint, token, session_id, timeout, pipe, error,
-          reinterpret_cast<HANDLE>(cancel_event))) {
+          wide_endpoint, token, session_id, timeout, pipe, error, cancel_handle)) {
     return false;
   }
   output.impl_ = std::make_unique<Impl>(std::move(pipe), false);
@@ -170,24 +197,30 @@ bool LocalIpcConnection::ConnectAuthenticated(
   return true;
 }
 
-bool LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
-                                      const std::uint64_t expected_session_id,
-                                      std::uint32_t& client_process_id,
-                                      const std::uint32_t timeout_ms,
-                                      std::string& error,
-                                      const LocalIpcCancelEvent cancel_event) {
+LocalIpcIoResult LocalIpcConnection::Authenticate(
+    const LocalIpcToken& expected_token,
+    const std::uint64_t expected_session_id,
+    std::uint32_t& client_process_id,
+    const std::uint32_t timeout_ms,
+    std::string& error,
+    const LocalIpcCancelEvent cancel_event) {
   if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
     error = "Authentication requires a connected server pipe and nonzero session ID";
-    return false;
+    return LocalIpcIoResult::kError;
+  }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return LocalIpcIoResult::kError;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
   if (!impl_->pipe.AuthenticateClient(
           expected_token, expected_session_id, client_process_id, timeout, error,
-          reinterpret_cast<HANDLE>(cancel_event))) {
-    return false;
+          cancel_handle)) {
+    return ClassifyIoError(error);
   }
   impl_->authenticated = true;
-  return true;
+  error.clear();
+  return LocalIpcIoResult::kComplete;
 }
 
 LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
@@ -200,9 +233,12 @@ LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
     error = "ReadSome requires a valid authenticated local IPC connection";
     return LocalIpcIoResult::kError;
   }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return LocalIpcIoResult::kError;
+  }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  if (impl_->pipe.ReadSome(output, bytes_read, timeout, error,
-                           reinterpret_cast<HANDLE>(cancel_event))) {
+  if (impl_->pipe.ReadSome(output, bytes_read, timeout, error, cancel_handle)) {
     return LocalIpcIoResult::kComplete;
   }
   return ClassifyIoError(error);
@@ -216,9 +252,12 @@ bool LocalIpcConnection::ReadExact(const std::span<std::byte> output,
     error = "ReadExact requires a valid authenticated local IPC connection";
     return false;
   }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return false;
+  }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  return impl_->pipe.ReadExact(output, timeout, error,
-                               reinterpret_cast<HANDLE>(cancel_event));
+  return impl_->pipe.ReadExact(output, timeout, error, cancel_handle);
 }
 
 bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
@@ -229,9 +268,12 @@ bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
     error = "WriteExact requires a valid authenticated local IPC connection";
     return false;
   }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return false;
+  }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  return impl_->pipe.WriteExact(input, timeout, error,
-                                reinterpret_cast<HANDLE>(cancel_event));
+  return impl_->pipe.WriteExact(input, timeout, error, cancel_handle);
 }
 
 void LocalIpcConnection::Close() noexcept { impl_.reset(); }
@@ -273,10 +315,13 @@ LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
     error = "Accept requires an open listener and an empty connection output";
     return LocalIpcIoResult::kError;
   }
+  HANDLE cancel_handle = nullptr;
+  if (!ResolveCancelHandle(cancel_event, cancel_handle, error)) {
+    return LocalIpcIoResult::kError;
+  }
   windows::NamedPipe pipe;
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  if (!impl_->listener.Accept(timeout, pipe, error,
-                              reinterpret_cast<HANDLE>(cancel_event))) {
+  if (!impl_->listener.Accept(timeout, pipe, error, cancel_handle)) {
     return ClassifyIoError(error);
   }
   connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(std::move(pipe), true);
