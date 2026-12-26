@@ -41,14 +41,64 @@ fn stamp(metadata: &std::fs::Metadata) -> Stamp {
 }
 
 #[cfg(windows)]
-fn stamp(metadata: &std::fs::Metadata) -> Stamp {
-    use std::os::windows::fs::MetadataExt;
-    (
-        u64::from(metadata.volume_serial_number().unwrap_or_default()),
-        metadata.file_index().unwrap_or_default(),
+fn stamp(metadata: &std::fs::Metadata, file: &File) -> io::Result<Stamp> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut information = ByHandleFileInformation::default();
+    if unsafe {
+        GetFileInformationByHandle(
+            file.as_raw_handle() as *mut c_void,
+            &mut information,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Use identity from the already-open handle, not a second path lookup.
+    // Volume serial + file index distinguish replacements; the length and
+    // FILETIME detect content changes between cached reads.
+    let index =
+        (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low);
+    let last_write =
+        (u64::from(information.last_write_time.high) << 32)
+            | u64::from(information.last_write_time.low);
+    Ok((
+        u64::from(information.volume_serial_number),
+        index,
         metadata.len() as i64,
-        metadata.last_write_time() as i64,
-    )
+        last_write as i64,
+    ))
 }
 
 pub type Found = std::result::Result<Arc<Open>, String>;
@@ -151,7 +201,7 @@ impl Machines {
         };
         let file = open_file(&folder.join(STATES)).map_err(missing)?;
         let seen = file.metadata()?;
-        let stamp = stamp(&seen);
+        let stamp = stamp(&seen, &file)?;
         let mut kept = self.kept.lock().unwrap();
         let known = kept
             .iter()

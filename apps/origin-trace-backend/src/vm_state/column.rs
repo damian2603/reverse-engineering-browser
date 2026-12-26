@@ -47,6 +47,7 @@ unsafe impl<T: Plain> Sync for Mapped<T> {}
 
 impl<T> Drop for Mapped<T> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let bytes = self.len * size_of::<T>();
         #[cfg(unix)]
         {
