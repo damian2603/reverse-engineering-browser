@@ -2,7 +2,9 @@
 //! what a cancellation does (`x-reb-mcp.calls`).
 #[cfg(unix)]
 use crate::support::agent::AgentFixture;
-use crate::support::{Mcp, Server, tool_text};
+#[cfg(unix)]
+use crate::support::Server;
+use crate::support::{Mcp, tool_text};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},

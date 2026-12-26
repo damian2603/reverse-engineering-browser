@@ -1,6 +1,7 @@
 //! Shared harness of the mcp_stdio tests: a private backend, a `reb-api mcp`
 //! client over stdio, OpenAPI lookups and the tool result helpers the topic
 //! modules share. The agent session fixture is in support/agent.rs.
+#[cfg(unix)]
 pub(crate) mod agent;
 use serde_json::{Value, json};
 use std::{

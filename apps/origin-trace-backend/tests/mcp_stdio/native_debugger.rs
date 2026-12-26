@@ -132,6 +132,7 @@ fn the_native_debugger_tools_are_effectful_and_refuse_without_a_peer() {
 }
 
 /// True when any string anywhere in `value` is exactly `needle`.
+#[cfg(unix)]
 fn contains_string(value: &Value, needle: &str) -> bool {
     match value {
         Value::String(text) => text == needle,
@@ -145,6 +146,8 @@ fn contains_string(value: &Value, needle: &str) -> bool {
 /// page-derived names they are keyed by: a property name carries a secret as
 /// well as its value. Below --allow-content both are omitted, and at full
 /// access both come back. See x-reb-mcp.paused_values.
+// Uses Unix-only native_debugger_pause::Peer socket fixture.
+#[cfg(unix)]
 #[test]
 fn paused_page_values_and_their_names_need_allow_content() {
     use origin_trace_backend::native_debugger_pause::{
