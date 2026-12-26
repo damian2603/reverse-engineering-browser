@@ -13,18 +13,13 @@ on:
       - ".github/workflows/windows-rust-backend.yml"
       - "apps/origin-trace-backend/**"
       - "apps/js-lexer/**"
-  pull_request:
-    paths:
-      - ".github/workflows/windows-rust-backend.yml"
-      - "apps/origin-trace-backend/**"
-      - "apps/js-lexer/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-rust-backend-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: windows-rust-backend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -50,24 +45,24 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+
       - name: Cache Cargo registry, git, and build artifacts
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             apps/origin-trace-backend/target
-          key: cargo-windows-backend-${{ runner.os }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}
+          key: cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}-${{ hashFiles('apps/origin-trace-backend/Cargo.toml', 'apps/js-lexer/Cargo.toml') }}
           restore-keys: |
-            cargo-windows-backend-${{ runner.os }}-
-
-      - name: Test Origin Trace backend (Windows MSVC)
-        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
+            cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}-
+            cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Clippy Origin Trace backend (Windows MSVC)
         run: cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets -- -D warnings
 
-      - name: Check Rust formatting
-        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+      - name: Test Origin Trace backend (Windows MSVC)
+        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml

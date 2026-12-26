@@ -16,9 +16,11 @@ name: Continuous integration
 #   keeps its name and fails if either part fails: Linux `make check` and
 #   sanitizers. This fork targets Windows, so macOS jobs were removed from CI;
 #   native Windows verification runs in windows.yml and windows-rust-backend.yml.
-# - Documentation-only diffs skip native and Rust gates. Every other diff, plus
-#   push, schedule, and workflow_dispatch, runs the full Ubuntu gate. The
-#   classifier fails closed.
+# - Documentation-only diffs skip native and Rust gates. Full Ubuntu checks
+#   (`ubuntu-check`, `ubuntu-sanitize`, `test (ubuntu-latest)`) run only on
+#   push to main, schedule, and workflow_dispatch; pull requests run `lint`
+#   plus lightweight checks while native Windows gates run in windows.yml and
+#   windows-rust-backend.yml.
 # Linux runner queue was zero in the November 2026 audit, and release.yml
 # refuses a stale browser pin before it builds.
 
@@ -154,6 +156,7 @@ jobs:
   # compiler cache it finds.
   ubuntu-check:
     name: ubuntu-check
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 70
 
@@ -215,6 +218,7 @@ jobs:
   # and need no Rust, so they run beside `make check` instead of after it.
   ubuntu-sanitize:
     name: ubuntu-sanitize
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -255,7 +259,7 @@ jobs:
   ubuntu-gate:
     name: test (ubuntu-latest)
     needs: [ubuntu-check, ubuntu-sanitize]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

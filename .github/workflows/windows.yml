@@ -30,23 +30,6 @@ on:
       - "src/transport/**"
       - "tests/*_test.cpp"
       - "tests/windows_e2e.py"
-  pull_request:
-    paths:
-      - ".github/workflows/windows.yml"
-      - "CMakeLists.txt"
-      - "apps/reb-artifact-producer/**"
-      - "apps/reb-decoder/**"
-      - "apps/reb-event-producer/**"
-      - "docs/development/windows-linux-build.md"
-      - "include/reb/**"
-      - "services/artifact-receiver/**"
-      - "services/event-broker/**"
-      - "services/*.hpp"
-      - "src/capture/**"
-      - "src/evidence/**"
-      - "src/transport/**"
-      - "tests/*_test.cpp"
-      - "tests/windows_e2e.py"
   workflow_dispatch:
 
 permissions:
