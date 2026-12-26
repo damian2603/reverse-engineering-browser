@@ -9,9 +9,9 @@
 #include "reb/evidence_guard.hpp"
 #include "stop_signal.hpp"
 
-#include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <windows.h>
 
 #include <array>
 #include <atomic>
@@ -212,8 +212,8 @@ std::wstring TestEvidenceDirectoryPath() {
         sid_error.empty() ? "CurrentUserSid(evidence test) failed" : sid_error.c_str());
   const std::wstring sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
-  Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr) != FALSE,
+  Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+                                                             &descriptor, nullptr) != FALSE,
         "ConvertStringSecurityDescriptorToSecurityDescriptorW(evidence test) failed");
 
   SECURITY_ATTRIBUTES security{};
@@ -244,31 +244,32 @@ void TestEvidenceGuardAndFiles() {
   {
     HANDLE root_handle = CreateFileW(
         root.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
     const DWORD root_open_error =
         root_handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     Check(root_handle != INVALID_HANDLE_VALUE,
           ("open private evidence root for ACL inspection (win32=" +
-           std::to_string(root_open_error) + ")").c_str());
+           std::to_string(root_open_error) + ")")
+              .c_str());
     if (root_handle != INVALID_HANDLE_VALUE) {
       PSID owner = nullptr;
       PACL dacl = nullptr;
       PSECURITY_DESCRIPTOR descriptor = nullptr;
       const DWORD security_status = GetSecurityInfo(
-          root_handle, SE_FILE_OBJECT,
-          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+          root_handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
           &owner, nullptr, &dacl, nullptr, &descriptor);
-      Check(security_status == ERROR_SUCCESS,
-            ("GetSecurityInfo(private evidence root) (win32=" +
-             std::to_string(security_status) + ")").c_str());
+      Check(
+          security_status == ERROR_SUCCESS,
+          ("GetSecurityInfo(private evidence root) (win32=" + std::to_string(security_status) + ")")
+              .c_str());
       if (security_status == ERROR_SUCCESS) {
         std::wstring expected_sid_text;
         std::string sid_error;
         const bool got_sid = reb::windows::CurrentUserSid(expected_sid_text, sid_error);
         PSID expected_sid = nullptr;
-        const bool parsed_sid = got_sid &&
-            ConvertStringSidToSidW(expected_sid_text.c_str(), &expected_sid) != FALSE;
+        const bool parsed_sid =
+            got_sid && ConvertStringSidToSidW(expected_sid_text.c_str(), &expected_sid) != FALSE;
         Check(parsed_sid && owner != nullptr && EqualSid(owner, expected_sid),
               "private evidence test root is owned by the current user SID");
         if (expected_sid != nullptr) {
