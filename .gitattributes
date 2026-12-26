@@ -5,3 +5,9 @@ apps/origin-trace-backend/vendor/** -whitespace
 tools/fixtures/first-recording/news.events -whitespace
 # Recorded bytes: HTTP headers keep their CR, and a digest names each file.
 tools/fixtures/native-websocket/** -text -whitespace
+# Scripts and build files must keep LF endings on a Windows checkout, where
+# core.autocrlf would otherwise rewrite them.
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+CMakeLists.txt text eol=lf
