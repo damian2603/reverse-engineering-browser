@@ -1,22 +1,829 @@
 #ifndef REB_EVIDENCE_GUARD_HPP_
 #define REB_EVIDENCE_GUARD_HPP_
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <aclapi.h>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <span>
 #include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
+#if defined(_WIN32)
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#endif
 
 namespace reb {
+
+#if defined(_WIN32)
+namespace evidence_detail {
+
+// Windows has no openat, ownership modes or flock. The equivalents used here
+// are pathname joins under a directory whose DACL grants write access to no
+// one but the current user (and the trusted SYSTEM/Administrators principals,
+// the Windows counterpart of root bypassing a 0600 mode), owner and DACL
+// checks on every opened entry, reparse-point refusal below the configured
+// root, and a LockFileEx range lock on the guard file. Directory and file
+// descriptors are CRT descriptors wrapping Win32 handles; a registry remembers
+// each descriptor's path so directory-relative operations and a flush of a
+// read-only descriptor can find their entry again. The registry is also why
+// every descriptor from this header must be released through
+// CloseEvidenceDescriptor (or a class below that does), never a bare close.
+
+struct RegisteredPath final {
+  std::wstring path;
+  bool directory = false;
+};
+
+inline std::mutex& RegistryMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+inline std::unordered_map<int, RegisteredPath>& Registry() {
+  static std::unordered_map<int, RegisteredPath> registry;
+  return registry;
+}
+
+inline void RegisterDescriptor(const int descriptor, std::wstring path, const bool directory) {
+  const std::lock_guard<std::mutex> lock(RegistryMutex());
+  Registry()[descriptor] = RegisteredPath{std::move(path), directory};
+}
+
+inline bool LookupDescriptor(const int descriptor, RegisteredPath& entry) {
+  const std::lock_guard<std::mutex> lock(RegistryMutex());
+  const auto found = Registry().find(descriptor);
+  if (found == Registry().end()) {
+    return false;
+  }
+  entry = found->second;
+  return true;
+}
+
+inline void UnregisterDescriptor(const int descriptor) {
+  const std::lock_guard<std::mutex> lock(RegistryMutex());
+  Registry().erase(descriptor);
+}
+
+inline HANDLE HandleFromDescriptor(const int descriptor) noexcept {
+  const std::intptr_t handle = _get_osfhandle(descriptor);
+  return handle == -1 ? INVALID_HANDLE_VALUE : reinterpret_cast<HANDLE>(handle);
+}
+
+inline int WrapHandle(const HANDLE handle, std::wstring path, const bool directory) {
+  const int descriptor = _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_BINARY);
+  if (descriptor < 0) {
+    CloseHandle(handle);
+    errno = EIO;
+    return -1;
+  }
+  RegisterDescriptor(descriptor, std::move(path), directory);
+  return descriptor;
+}
+
+inline void SetErrnoFromWin32(const DWORD error) noexcept {
+  switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+      errno = ENOENT;
+      break;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+      errno = EEXIST;
+      break;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+      errno = EACCES;
+      break;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+      errno = ENOSPC;
+      break;
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+      errno = EINVAL;
+      break;
+    default:
+      errno = EIO;
+      break;
+  }
+}
+
+inline std::wstring Utf8ToWide(const std::string_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  for (const UINT code_page : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
+    const DWORD flags = code_page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    const int size = MultiByteToWideChar(code_page, flags, text.data(),
+                                         static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) {
+      continue;
+    }
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    if (MultiByteToWideChar(code_page, flags, text.data(), static_cast<int>(text.size()),
+                            wide.data(), size) == size) {
+      return wide;
+    }
+  }
+  return {};
+}
+
+inline std::string WideToUtf8(const std::wstring_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                                       static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (size <= 0) {
+    return {};
+  }
+  std::string utf8(static_cast<std::size_t>(size), '\0');
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+                          utf8.data(), size, nullptr, nullptr) != size) {
+    return {};
+  }
+  return utf8;
+}
+
+inline std::wstring JoinWide(const std::wstring& directory, const std::wstring& name) {
+  if (directory.empty() || directory.back() == L'\\' || directory.back() == L'/') {
+    return directory + name;
+  }
+  return directory + L'\\' + name;
+}
+
+// A name that is one plain entry on Windows too: no separator, drive or
+// alternate-stream colon, trailing dot or space the filesystem would strip,
+// or reserved device name.
+inline bool WindowsSafeName(const std::string_view name) noexcept {
+  if (name.empty() || name.back() == '.' || name.back() == ' ') {
+    return false;
+  }
+  for (const char character : name) {
+    if (character == '\\' || character == ':' || character == '/' ||
+        static_cast<unsigned char>(character) < 0x20) {
+      return false;
+    }
+  }
+  std::string stem(name.substr(0, name.find('.')));
+  for (char& character : stem) {
+    if (character >= 'a' && character <= 'z') {
+      character = static_cast<char>(character - 'a' + 'A');
+    }
+  }
+  static constexpr std::array<std::string_view, 22> kReserved = {
+      "CON",  "PRN",  "AUX",  "NUL",  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+      "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+  for (const std::string_view reserved : kReserved) {
+    if (stem == reserved) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline const std::vector<std::byte>& CurrentUserSid() {
+  static const std::vector<std::byte> sid = [] {
+    std::vector<std::byte> result;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+      return result;
+    }
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::byte> buffer(size);
+    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+      const DWORD sid_size = GetLengthSid(user->User.Sid);
+      const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
+      result.assign(begin, begin + sid_size);
+    }
+    CloseHandle(token);
+    return result;
+  }();
+  return sid;
+}
+
+inline bool IsTrustedSid(const PSID sid) noexcept {
+  const std::vector<std::byte>& user = CurrentUserSid();
+  if (!user.empty() && EqualSid(sid, const_cast<std::byte*>(user.data())) != FALSE) {
+    return true;
+  }
+  return IsWellKnownSid(sid, WinLocalSystemSid) != FALSE ||
+         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE;
+}
+
+constexpr DWORD kWriteAccessMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                                   FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+                                   WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+constexpr DWORD kContentAccessMask = kWriteAccessMask | FILE_READ_DATA | FILE_EXECUTE |
+                                     FILE_READ_EA | FILE_READ_ATTRIBUTES | GENERIC_READ |
+                                     GENERIC_EXECUTE;
+
+// The entry is owned by the current user and its DACL grants no write access
+// (or, when `strict`, no content access at all) to anyone but the current
+// user and the trusted principals. A missing DACL grants everyone everything,
+// so it fails. This is the Windows reading of mode 0600 / not group-or-other
+// writable.
+inline bool ValidateHandleSecurity(const HANDLE handle, const bool strict) noexcept {
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (GetSecurityInfo(handle, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+                      &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+    return false;
+  }
+  bool valid = owner != nullptr && IsTrustedSid(owner) && [&] {
+    const std::vector<std::byte>& user = CurrentUserSid();
+    return !user.empty() && EqualSid(owner, const_cast<std::byte*>(user.data())) != FALSE;
+  }() && dacl != nullptr;
+  if (valid) {
+    ACL_SIZE_INFORMATION acl_info{};
+    valid = GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) != FALSE;
+    for (DWORD index = 0; valid && index < acl_info.AceCount; ++index) {
+      void* raw_ace = nullptr;
+      if (GetAce(dacl, index, &raw_ace) == FALSE) {
+        valid = false;
+        break;
+      }
+      const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+      if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+        continue;
+      }
+      const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+      const DWORD mask = strict ? kContentAccessMask : kWriteAccessMask;
+      if ((ace->Mask & mask) != 0 &&
+          !IsTrustedSid(static_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) {
+        valid = false;
+      }
+    }
+  }
+  LocalFree(descriptor);
+  return valid;
+}
+
+// A protected DACL granting the current user full access and nobody else
+// anything: the creation mode 0600 (files) / 0700 (directories) of Windows.
+class UserOnlySecurity final {
+ public:
+  UserOnlySecurity() noexcept {
+    const std::vector<std::byte>& user = CurrentUserSid();
+    if (user.empty()) {
+      return;
+    }
+    const DWORD acl_size = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
+                           GetLengthSid(const_cast<std::byte*>(user.data()));
+    acl_.resize(acl_size);
+    auto* acl = reinterpret_cast<ACL*>(acl_.data());
+    if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
+        AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS,
+                            const_cast<std::byte*>(user.data())) == FALSE ||
+        InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) == FALSE ||
+        SetSecurityDescriptorOwner(&descriptor_, const_cast<std::byte*>(user.data()), FALSE) ==
+            FALSE ||
+        SetSecurityDescriptorDacl(&descriptor_, TRUE, acl, FALSE) == FALSE ||
+        SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == FALSE) {
+      return;
+    }
+    attributes_.nLength = sizeof(attributes_);
+    attributes_.lpSecurityDescriptor = &descriptor_;
+    attributes_.bInheritHandle = FALSE;
+    valid_ = true;
+  }
+  UserOnlySecurity(const UserOnlySecurity&) = delete;
+  UserOnlySecurity& operator=(const UserOnlySecurity&) = delete;
+
+  [[nodiscard]] bool valid() const noexcept { return valid_; }
+  [[nodiscard]] SECURITY_ATTRIBUTES* attributes() noexcept {
+    return valid_ ? &attributes_ : nullptr;
+  }
+
+ private:
+  std::vector<std::byte> acl_;
+  SECURITY_DESCRIPTOR descriptor_{};
+  SECURITY_ATTRIBUTES attributes_{};
+  bool valid_ = false;
+};
+
+struct FileIdentity final {
+  DWORD volume = 0;
+  DWORD index_high = 0;
+  DWORD index_low = 0;
+  bool operator==(const FileIdentity&) const = default;
+};
+
+inline bool IdentityOf(const HANDLE handle, FileIdentity& identity) noexcept {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileInformationByHandle(handle, &info) == FALSE) {
+    return false;
+  }
+  identity = FileIdentity{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+  return true;
+}
+
+// The entry at `path` is the same file `handle` pins, reached without
+// following a reparse point, so a swapped name cannot pass for it.
+inline bool EntryMatchesHandle(const std::wstring& path, const HANDLE handle) noexcept {
+  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (entry == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  FileIdentity entry_identity;
+  FileIdentity handle_identity;
+  const bool matches = IdentityOf(entry, entry_identity) && IdentityOf(handle, handle_identity) &&
+                       entry_identity == handle_identity;
+  CloseHandle(entry);
+  return matches;
+}
+
+inline bool ValidateRegularFileHandle(const HANDLE handle, const bool strict) noexcept {
+  BY_HANDLE_FILE_INFORMATION info{};
+  return GetFileInformationByHandle(handle, &info) != FALSE &&
+         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+         (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && info.nNumberOfLinks == 1 &&
+         ValidateHandleSecurity(handle, strict);
+}
+
+inline bool ValidateDirectoryHandle(const HANDLE handle, const bool allow_reparse_root) noexcept {
+  BY_HANDLE_FILE_INFORMATION info{};
+  return GetFileInformationByHandle(handle, &info) != FALSE &&
+         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+         (allow_reparse_root || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) &&
+         ValidateHandleSecurity(handle, false);
+}
+
+inline std::wstring AbsoluteWidePath(const std::filesystem::path& path) {
+  std::error_code error;
+  const std::filesystem::path absolute = std::filesystem::absolute(path, error);
+  return error ? path.wstring() : absolute.wstring();
+}
+
+}  // namespace evidence_detail
+#endif
+
+// One entry of a guarded directory, as much as a caller may act on.
+struct EvidenceEntryInfo final {
+  std::uint64_t size = 0;
+  bool regular = false;
+  // A regular file the current user owns, with one link and no write access
+  // for anyone else: EvidenceGuard::SafeFile's reading on each platform.
+  bool safe = false;
+};
+
+[[nodiscard]] inline bool CloseEvidenceDescriptor(const int descriptor) noexcept {
+#if defined(_WIN32)
+  evidence_detail::UnregisterDescriptor(descriptor);
+  return _close(descriptor) == 0;
+#else
+  return close(descriptor) == 0;
+#endif
+}
+
+[[nodiscard]] inline std::ptrdiff_t ReadEvidenceDescriptor(const int descriptor,
+                                                           void* const buffer,
+                                                           const std::size_t size) noexcept {
+#if defined(_WIN32)
+  const unsigned capped =
+      static_cast<unsigned>(std::min<std::size_t>(size, std::numeric_limits<unsigned>::max()));
+  return static_cast<std::ptrdiff_t>(_read(descriptor, buffer, capped));
+#else
+  return static_cast<std::ptrdiff_t>(read(descriptor, buffer, size));
+#endif
+}
+
+[[nodiscard]] inline std::ptrdiff_t WriteEvidenceDescriptor(const int descriptor,
+                                                            const void* const buffer,
+                                                            const std::size_t size) noexcept {
+#if defined(_WIN32)
+  const unsigned capped =
+      static_cast<unsigned>(std::min<std::size_t>(size, std::numeric_limits<unsigned>::max()));
+  return static_cast<std::ptrdiff_t>(_write(descriptor, buffer, capped));
+#else
+  return static_cast<std::ptrdiff_t>(write(descriptor, buffer, size));
+#endif
+}
+
+// Flushes a file descriptor to the medium. A directory descriptor is flushed
+// too where the platform has that operation; Windows has no directory flush,
+// and NTFS journals directory metadata, so a directory succeeds there and the
+// file flushes around it carry the durability claim.
+[[nodiscard]] inline bool SyncEvidenceDescriptor(const int descriptor) noexcept {
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath entry;
+  if (evidence_detail::LookupDescriptor(descriptor, entry) && entry.directory) {
+    return true;
+  }
+  const HANDLE handle = evidence_detail::HandleFromDescriptor(descriptor);
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return false;
+  }
+  if (FlushFileBuffers(handle) != FALSE) {
+    return true;
+  }
+  const DWORD error = GetLastError();
+  if (error != ERROR_ACCESS_DENIED || entry.path.empty()) {
+    evidence_detail::SetErrnoFromWin32(error);
+    return false;
+  }
+  // FlushFileBuffers needs write access, and a descriptor opened read-only to
+  // prove durability (the manifest, a finished stream) has none. Flush the
+  // same file through a write handle, proving by identity it is the same.
+  const HANDLE writer = CreateFileW(entry.path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (writer == INVALID_HANDLE_VALUE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  evidence_detail::FileIdentity writer_identity;
+  evidence_detail::FileIdentity handle_identity;
+  const bool same = evidence_detail::IdentityOf(writer, writer_identity) &&
+                    evidence_detail::IdentityOf(handle, handle_identity) &&
+                    writer_identity == handle_identity;
+  const bool flushed = same && FlushFileBuffers(writer) != FALSE;
+  if (!flushed) {
+    evidence_detail::SetErrnoFromWin32(same ? GetLastError() : ERROR_ACCESS_DENIED);
+  }
+  CloseHandle(writer);
+  return flushed;
+#else
+  return fsync(descriptor) == 0;
+#endif
+}
+
+[[nodiscard]] inline bool TruncateEvidenceDescriptor(const int descriptor,
+                                                     const std::uint64_t size) noexcept {
+#if defined(_WIN32)
+  const HANDLE handle = evidence_detail::HandleFromDescriptor(descriptor);
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return false;
+  }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(size);
+  if (SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) == FALSE ||
+      SetEndOfFile(handle) == FALSE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  return true;
+#else
+  return ftruncate(descriptor, static_cast<off_t>(size)) == 0;
+#endif
+}
+
+[[nodiscard]] inline bool ReadEvidenceAt(const int descriptor,
+                                         const std::span<std::byte> output,
+                                         const std::uint64_t offset) noexcept {
+#if defined(_WIN32)
+  const HANDLE handle = evidence_detail::HandleFromDescriptor(descriptor);
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return false;
+  }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(offset);
+  if (SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) == FALSE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  std::size_t done = 0;
+  while (done < output.size()) {
+    DWORD count = 0;
+    const DWORD wanted = static_cast<DWORD>(std::min<std::size_t>(output.size() - done, 1U << 30U));
+    if (ReadFile(handle, output.data() + done, wanted, &count, nullptr) == FALSE || count == 0) {
+      evidence_detail::SetErrnoFromWin32(GetLastError());
+      return false;
+    }
+    done += count;
+  }
+  return true;
+#else
+  std::size_t done = 0;
+  while (done < output.size()) {
+    const ssize_t count = pread(descriptor, output.data() + done, output.size() - done,
+                                static_cast<off_t>(offset + done));
+    if (count > 0) {
+      done += static_cast<std::size_t>(count);
+      continue;
+    }
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count == 0) {
+      errno = EIO;
+    }
+    return false;
+  }
+  return true;
+#endif
+}
+
+[[nodiscard]] inline bool WriteEvidenceAt(const int descriptor,
+                                          const std::span<const std::byte> input,
+                                          const std::uint64_t offset) noexcept {
+#if defined(_WIN32)
+  const HANDLE handle = evidence_detail::HandleFromDescriptor(descriptor);
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return false;
+  }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(offset);
+  if (SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) == FALSE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  std::size_t done = 0;
+  while (done < input.size()) {
+    DWORD count = 0;
+    const DWORD wanted = static_cast<DWORD>(std::min<std::size_t>(input.size() - done, 1U << 30U));
+    if (WriteFile(handle, input.data() + done, wanted, &count, nullptr) == FALSE || count == 0) {
+      evidence_detail::SetErrnoFromWin32(GetLastError());
+      return false;
+    }
+    done += count;
+  }
+  return true;
+#else
+  std::size_t done = 0;
+  while (done < input.size()) {
+    const ssize_t count = pwrite(descriptor, input.data() + done, input.size() - done,
+                                 static_cast<off_t>(offset + done));
+    if (count > 0) {
+      done += static_cast<std::size_t>(count);
+      continue;
+    }
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count == 0) {
+      errno = EIO;
+    }
+    return false;
+  }
+  return true;
+#endif
+}
+
+[[nodiscard]] inline bool EvidenceDescriptorSize(const int descriptor,
+                                                 std::uint64_t& size) noexcept {
+#if defined(_WIN32)
+  const HANDLE handle = evidence_detail::HandleFromDescriptor(descriptor);
+  LARGE_INTEGER file_size{};
+  if (handle == INVALID_HANDLE_VALUE || GetFileSizeEx(handle, &file_size) == FALSE ||
+      file_size.QuadPart < 0) {
+    errno = EIO;
+    return false;
+  }
+  size = static_cast<std::uint64_t>(file_size.QuadPart);
+  return true;
+#else
+  struct stat metadata {};
+  if (fstat(descriptor, &metadata) != 0 || metadata.st_size < 0) {
+    return false;
+  }
+  size = static_cast<std::uint64_t>(metadata.st_size);
+  return true;
+#endif
+}
+
+// False with errno ENOENT when the entry is absent; a present but unsafe
+// entry returns true with `safe` false, so absence and refusal stay distinct.
+[[nodiscard]] inline bool StatEvidenceEntry(const int directory,
+                                            const std::string& name,
+                                            EvidenceEntryInfo& info) noexcept {
+  info = EvidenceEntryInfo{};
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath parent;
+  if (!evidence_detail::LookupDescriptor(directory, parent) || !parent.directory ||
+      !evidence_detail::WindowsSafeName(name)) {
+    errno = EINVAL;
+    return false;
+  }
+  const std::wstring path =
+      evidence_detail::JoinWide(parent.path, evidence_detail::Utf8ToWide(name));
+  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (entry == INVALID_HANDLE_VALUE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION metadata{};
+  const bool read = GetFileInformationByHandle(entry, &metadata) != FALSE;
+  if (read) {
+    info.size = (static_cast<std::uint64_t>(metadata.nFileSizeHigh) << 32U) | metadata.nFileSizeLow;
+    info.regular = (metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                   (metadata.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    info.safe = info.regular && metadata.nNumberOfLinks == 1 &&
+                evidence_detail::ValidateHandleSecurity(entry, false);
+  }
+  CloseHandle(entry);
+  if (!read) {
+    errno = EIO;
+  }
+  return read;
+#else
+  struct stat metadata {};
+  if (fstatat(directory, name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+    return false;
+  }
+  info.regular = S_ISREG(metadata.st_mode);
+  info.size = metadata.st_size < 0 ? 0 : static_cast<std::uint64_t>(metadata.st_size);
+  info.safe = info.regular && metadata.st_uid == geteuid() && metadata.st_nlink == 1 &&
+              metadata.st_size >= 0 && (metadata.st_mode & 0022) == 0;
+  return true;
+#endif
+}
+
+[[nodiscard]] inline bool ListEvidenceDirectory(const int directory,
+                                                std::vector<std::string>& names) {
+  names.clear();
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath parent;
+  if (!evidence_detail::LookupDescriptor(directory, parent) || !parent.directory) {
+    errno = EINVAL;
+    return false;
+  }
+  WIN32_FIND_DATAW found{};
+  const HANDLE search =
+      FindFirstFileW(evidence_detail::JoinWide(parent.path, L"*").c_str(), &found);
+  if (search == INVALID_HANDLE_VALUE) {
+    if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+      return true;
+    }
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  bool valid = true;
+  for (;;) {
+    const std::wstring name(found.cFileName);
+    if (name != L"." && name != L"..") {
+      std::string utf8 = evidence_detail::WideToUtf8(name);
+      if (utf8.empty()) {
+        valid = false;
+        break;
+      }
+      names.push_back(std::move(utf8));
+    }
+    if (FindNextFileW(search, &found) == FALSE) {
+      valid = GetLastError() == ERROR_NO_MORE_FILES;
+      break;
+    }
+  }
+  FindClose(search);
+  return valid;
+#else
+  const int iterator = dup(directory);
+  DIR* const entries = iterator < 0 ? nullptr : fdopendir(iterator);
+  if (entries == nullptr) {
+    if (iterator >= 0) {
+      close(iterator);
+    }
+    return false;
+  }
+  bool valid = true;
+  for (;;) {
+    errno = 0;
+    const dirent* const entry = readdir(entries);
+    if (entry == nullptr) {
+      valid = errno == 0;
+      break;
+    }
+    const std::string name(entry->d_name);
+    if (name != "." && name != "..") {
+      names.push_back(name);
+    }
+  }
+  closedir(entries);
+  return valid;
+#endif
+}
+
+[[nodiscard]] inline bool RemoveEvidenceEntry(const int directory,
+                                              const std::string& name) noexcept {
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath parent;
+  if (!evidence_detail::LookupDescriptor(directory, parent) || !parent.directory ||
+      !evidence_detail::WindowsSafeName(name)) {
+    errno = EINVAL;
+    return false;
+  }
+  const std::wstring path =
+      evidence_detail::JoinWide(parent.path, evidence_detail::Utf8ToWide(name));
+  if (DeleteFileW(path.c_str()) == FALSE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  return true;
+#else
+  return unlinkat(directory, name.c_str(), 0) == 0;
+#endif
+}
+
+enum class EvidenceLinkResult : std::uint8_t { kLinked, kExists, kFailed };
+
+// Publishes `from` under a second name without replacing anything: the blob
+// commit of the artifact store. kExists is the deduplication answer, not an
+// error the caller must guess from errno.
+[[nodiscard]] inline EvidenceLinkResult LinkEvidenceEntry(const int from_directory,
+                                                          const std::string& from_name,
+                                                          const int to_directory,
+                                                          const std::string& to_name) noexcept {
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath from_parent;
+  evidence_detail::RegisteredPath to_parent;
+  if (!evidence_detail::LookupDescriptor(from_directory, from_parent) || !from_parent.directory ||
+      !evidence_detail::LookupDescriptor(to_directory, to_parent) || !to_parent.directory ||
+      !evidence_detail::WindowsSafeName(from_name) || !evidence_detail::WindowsSafeName(to_name)) {
+    errno = EINVAL;
+    return EvidenceLinkResult::kFailed;
+  }
+  const std::wstring from =
+      evidence_detail::JoinWide(from_parent.path, evidence_detail::Utf8ToWide(from_name));
+  const std::wstring to =
+      evidence_detail::JoinWide(to_parent.path, evidence_detail::Utf8ToWide(to_name));
+  if (CreateHardLinkW(to.c_str(), from.c_str(), nullptr) != FALSE) {
+    return EvidenceLinkResult::kLinked;
+  }
+  const DWORD error = GetLastError();
+  evidence_detail::SetErrnoFromWin32(error);
+  return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? EvidenceLinkResult::kExists
+                                                                     : EvidenceLinkResult::kFailed;
+#else
+  if (linkat(from_directory, from_name.c_str(), to_directory, to_name.c_str(), 0) == 0) {
+    return EvidenceLinkResult::kLinked;
+  }
+  return errno == EEXIST ? EvidenceLinkResult::kExists : EvidenceLinkResult::kFailed;
+#endif
+}
+
+// Bytes available to this user on the volume holding `directory`, so a
+// root-only reserve never counts as space evidence may use.
+[[nodiscard]] inline bool AvailableEvidenceBytes(const int directory,
+                                                 std::uint64_t& bytes) noexcept {
+#if defined(_WIN32)
+  evidence_detail::RegisteredPath parent;
+  if (!evidence_detail::LookupDescriptor(directory, parent) || !parent.directory) {
+    errno = EINVAL;
+    return false;
+  }
+  ULARGE_INTEGER available{};
+  if (GetDiskFreeSpaceExW(parent.path.c_str(), &available, nullptr, nullptr) == FALSE) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+    return false;
+  }
+  bytes = available.QuadPart;
+  return true;
+#else
+  struct statvfs volume {};
+  if (fstatvfs(directory, &volume) != 0) {
+    return false;
+  }
+  const std::uint64_t blocks = volume.f_bavail;
+  const std::uint64_t block_size = volume.f_frsize;
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  bytes = block_size != 0 && blocks > kMax / block_size ? kMax : blocks * block_size;
+  return true;
+#endif
+}
 
 // Cooperative store ownership, not authentication or protection from another
 // same-user program. The immutable guard must never be removed or replaced.
@@ -25,21 +832,106 @@ class EvidenceGuard final {
   EvidenceGuard() = default;
   ~EvidenceGuard() {
     if (descriptor_ >= 0) {
+#if defined(_WIN32)
+      OVERLAPPED overlapped{};
+      static_cast<void>(UnlockFileEx(evidence_detail::HandleFromDescriptor(descriptor_), 0,
+                                     MAXDWORD, MAXDWORD, &overlapped));
+#else
       static_cast<void>(flock(descriptor_, LOCK_UN));
-      close(descriptor_);
+#endif
+      static_cast<void>(CloseEvidenceDescriptor(descriptor_));
     }
     if (directory_ >= 0) {
-      close(directory_);
+      static_cast<void>(CloseEvidenceDescriptor(directory_));
     }
   }
   EvidenceGuard(const EvidenceGuard&) = delete;
   EvidenceGuard& operator=(const EvidenceGuard&) = delete;
 
   [[nodiscard]] bool Acquire(const std::filesystem::path& root, const std::string& name) noexcept {
-    if (descriptor_ >= 0 || name.empty() || name == "." || name == ".." ||
-        name.find('/') != std::string::npos) {
+    if (descriptor_ >= 0 || !SafeName(name)) {
       return false;
     }
+#if defined(_WIN32)
+    if (!evidence_detail::WindowsSafeName(name)) {
+      return false;
+    }
+    // An explicitly configured root may be a symlink or junction; all entries
+    // below it, including the guard itself, must be direct entries.
+    const std::wstring root_path = evidence_detail::AbsoluteWidePath(root);
+    const HANDLE directory =
+        CreateFileW(root_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) {
+      return false;
+    }
+    if (!evidence_detail::ValidateDirectoryHandle(directory, true)) {
+      CloseHandle(directory);
+      return false;
+    }
+    const std::wstring guard_path =
+        evidence_detail::JoinWide(root_path, evidence_detail::Utf8ToWide(name));
+    evidence_detail::UserOnlySecurity security;
+    HANDLE guard = CreateFileW(guard_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, security.attributes(),
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool created = guard != INVALID_HANDLE_VALUE;
+    if (!created &&
+        (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS)) {
+      guard = CreateFileW(guard_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
+    if (guard == INVALID_HANDLE_VALUE || !security.valid()) {
+      if (guard != INVALID_HANDLE_VALUE) {
+        CloseHandle(guard);
+      }
+      CloseHandle(directory);
+      return false;
+    }
+    OVERLAPPED overlapped{};
+    bool valid = evidence_detail::ValidateRegularFileHandle(guard, true) &&
+                 LockFileEx(guard, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD,
+                            MAXDWORD, &overlapped) != FALSE;
+    if (valid && created) {
+      DWORD written = 0;
+      valid = WriteFile(guard, kMarker.data(), static_cast<DWORD>(kMarker.size()), &written,
+                        nullptr) != FALSE &&
+              written == kMarker.size() && FlushFileBuffers(guard) != FALSE;
+    }
+    if (valid) {
+      LARGE_INTEGER start{};
+      std::array<char, kMarker.size()> marker{};
+      DWORD count = 0;
+      valid = SetFilePointerEx(guard, start, nullptr, FILE_BEGIN) != FALSE &&
+              ReadFile(guard, marker.data(), static_cast<DWORD>(marker.size()), &count, nullptr) !=
+                  FALSE &&
+              count == marker.size() && std::string_view(marker.data(), marker.size()) == kMarker &&
+              evidence_detail::EntryMatchesHandle(guard_path, guard);
+    }
+    if (!valid) {
+      OVERLAPPED unlock{};
+      static_cast<void>(UnlockFileEx(guard, 0, MAXDWORD, MAXDWORD, &unlock));
+      CloseHandle(directory);
+      CloseHandle(guard);
+      return false;
+    }
+    descriptor_ = evidence_detail::WrapHandle(guard, guard_path, false);
+    directory_ = evidence_detail::WrapHandle(directory, root_path, true);
+    if (descriptor_ < 0 || directory_ < 0) {
+      if (descriptor_ >= 0) {
+        static_cast<void>(CloseEvidenceDescriptor(descriptor_));
+        descriptor_ = -1;
+      }
+      if (directory_ >= 0) {
+        static_cast<void>(CloseEvidenceDescriptor(directory_));
+        directory_ = -1;
+      }
+      return false;
+    }
+    return true;
+#else
     // An explicitly configured root may be a symlink; all entries below this
     // pinned directory, including the guard itself, must be direct entries.
     const int directory = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
@@ -91,24 +983,75 @@ class EvidenceGuard final {
     descriptor_ = descriptor;
     directory_ = directory;
     return true;
+#endif
   }
 
   [[nodiscard]] int Directory() const noexcept { return directory_; }
   [[nodiscard]] static bool SafeName(const std::string_view name) noexcept {
     return !name.empty() && name != "." && name != ".." && name.find('/') == std::string_view::npos;
   }
+#if !defined(_WIN32)
   [[nodiscard]] static bool SafeFile(const struct stat& metadata) noexcept {
     return S_ISREG(metadata.st_mode) && metadata.st_uid == geteuid() && metadata.st_nlink == 1 &&
            (metadata.st_mode & 0022) == 0;
   }
+#endif
   // Do not pass O_TRUNC: validation must precede the first mutation. The caller
   // owns the returned descriptor and all I/O remains anchored to this inode.
   [[nodiscard]] static int OpenFile(const int directory,
                                     const std::string& name,
                                     const int flags) noexcept {
     if (!SafeName(name) || (flags & O_TRUNC) != 0) {
+      errno = EINVAL;
       return -1;
     }
+#if defined(_WIN32)
+    evidence_detail::RegisteredPath parent;
+    if (!evidence_detail::LookupDescriptor(directory, parent) || !parent.directory ||
+        !evidence_detail::WindowsSafeName(name)) {
+      errno = EINVAL;
+      return -1;
+    }
+    DWORD access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    switch (flags & O_ACCMODE) {
+      case O_RDONLY:
+        access |= GENERIC_READ;
+        break;
+      case O_WRONLY:
+        access |= (flags & O_APPEND) != 0 ? FILE_APPEND_DATA : GENERIC_WRITE;
+        break;
+      case O_RDWR:
+        access |= GENERIC_READ | GENERIC_WRITE;
+        break;
+      default:
+        errno = EINVAL;
+        return -1;
+    }
+    const DWORD disposition =
+        (flags & O_CREAT) != 0 ? ((flags & O_EXCL) != 0 ? CREATE_NEW : OPEN_ALWAYS) : OPEN_EXISTING;
+    const std::wstring path =
+        evidence_detail::JoinWide(parent.path, evidence_detail::Utf8ToWide(name));
+    evidence_detail::UserOnlySecurity security;
+    if ((flags & O_CREAT) != 0 && !security.valid()) {
+      errno = EIO;
+      return -1;
+    }
+    const HANDLE handle =
+        CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    (flags & O_CREAT) != 0 ? security.attributes() : nullptr, disposition,
+                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      evidence_detail::SetErrnoFromWin32(GetLastError());
+      return -1;
+    }
+    if (!evidence_detail::ValidateRegularFileHandle(handle, false) ||
+        !evidence_detail::EntryMatchesHandle(path, handle)) {
+      CloseHandle(handle);
+      errno = EACCES;
+      return -1;
+    }
+    return evidence_detail::WrapHandle(handle, path, false);
+#else
     const int fd =
         openat(directory, name.c_str(), flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) {
@@ -123,6 +1066,7 @@ class EvidenceGuard final {
       return -1;
     }
     return fd;
+#endif
   }
 
  private:
@@ -157,7 +1101,7 @@ class EvidenceFileBuffer final : public std::streambuf {
       return true;
     }
     const bool flushed = sync() == 0;
-    const bool closed = close(descriptor_) == 0;
+    const bool closed = CloseEvidenceDescriptor(descriptor_);
     descriptor_ = -1;
     setp(nullptr, nullptr);
     setg(nullptr, nullptr, nullptr);
@@ -177,7 +1121,8 @@ class EvidenceFileBuffer final : public std::streambuf {
     const char* begin = pbase();
     const char* const end = pptr();
     while (begin != end) {
-      const ssize_t count = write(descriptor_, begin, static_cast<std::size_t>(end - begin));
+      const std::ptrdiff_t count =
+          WriteEvidenceDescriptor(descriptor_, begin, static_cast<std::size_t>(end - begin));
       if (count < 0 && errno == EINTR) {
         continue;
       }
@@ -211,9 +1156,9 @@ class EvidenceFileBuffer final : public std::streambuf {
     if (writing_ || descriptor_ < 0) {
       return traits_type::eof();
     }
-    ssize_t count;
+    std::ptrdiff_t count;
     do {
-      count = read(descriptor_, buffer_.data(), buffer_.size());
+      count = ReadEvidenceDescriptor(descriptor_, buffer_.data(), buffer_.size());
     } while (count < 0 && errno == EINTR);
     if (count <= 0) {
       failed_ = count < 0;
@@ -262,7 +1207,7 @@ class EvidenceDirectory final {
  public:
   ~EvidenceDirectory() {
     if (descriptor_ >= 0) {
-      close(descriptor_);
+      static_cast<void>(CloseEvidenceDescriptor(descriptor_));
     }
   }
   EvidenceDirectory() = default;
@@ -272,6 +1217,37 @@ class EvidenceDirectory final {
     if (descriptor_ >= 0 || !EvidenceGuard::SafeName(name)) {
       return false;
     }
+#if defined(_WIN32)
+    evidence_detail::RegisteredPath parent_entry;
+    if (!evidence_detail::LookupDescriptor(parent, parent_entry) || !parent_entry.directory ||
+        !evidence_detail::WindowsSafeName(name)) {
+      return false;
+    }
+    const std::wstring path =
+        evidence_detail::JoinWide(parent_entry.path, evidence_detail::Utf8ToWide(name));
+    evidence_detail::UserOnlySecurity security;
+    if (!security.valid()) {
+      return false;
+    }
+    if (CreateDirectoryW(path.c_str(), security.attributes()) == FALSE &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+      return false;
+    }
+    const HANDLE handle =
+        CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE ||
+        !evidence_detail::ValidateDirectoryHandle(handle, false) ||
+        !evidence_detail::EntryMatchesHandle(path, handle)) {
+      if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+      }
+      return false;
+    }
+    descriptor_ = evidence_detail::WrapHandle(handle, path, true);
+    return descriptor_ >= 0;
+#else
     if (mkdirat(parent, name.c_str(), 0700) != 0 && errno != EEXIST) {
       return false;
     }
@@ -288,6 +1264,7 @@ class EvidenceDirectory final {
     }
     descriptor_ = fd;
     return true;
+#endif
   }
   [[nodiscard]] int Descriptor() const noexcept { return descriptor_; }
 
