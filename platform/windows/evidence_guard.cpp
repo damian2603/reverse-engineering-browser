@@ -54,9 +54,7 @@ class ScopedHandle final {
     return *this;
   }
   [[nodiscard]] HANDLE get() const noexcept { return value_; }
-  [[nodiscard]] HANDLE release() noexcept {
-    return std::exchange(value_, INVALID_HANDLE_VALUE);
-  }
+  [[nodiscard]] HANDLE release() noexcept { return std::exchange(value_, INVALID_HANDLE_VALUE); }
 
  private:
   HANDLE value_ = INVALID_HANDLE_VALUE;
@@ -133,15 +131,15 @@ bool Utf8ToWide(const std::string_view input, std::wstring& output) {
     return false;
   }
   const int input_size = static_cast<int>(input.size());
-  const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                           input.data(), input_size, nullptr, 0);
+  const int required =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size, nullptr, 0);
   if (required <= 0) {
     SetErrnoFromLastError();
     return false;
   }
   output.resize(static_cast<std::size_t>(required));
-  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size,
-                          output.data(), required) != required) {
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), input_size, output.data(),
+                          required) != required) {
     SetErrnoFromLastError();
     output.clear();
     return false;
@@ -163,8 +161,8 @@ bool PrivateSecurityDescriptor(const std::wstring& sid,
                                SECURITY_ATTRIBUTES& attributes) {
   const std::wstring sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")";
   PSECURITY_DESCRIPTOR raw = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &raw, nullptr)) {
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw,
+                                                            nullptr)) {
     SetErrnoFromLastError();
     return false;
   }
@@ -191,10 +189,9 @@ bool IsSystemOrAdministratorsSid(const PSID sid) noexcept {
   return false;
 }
 
-constexpr ACCESS_MASK kWriteRights =
-    GENERIC_WRITE | GENERIC_ALL | WRITE_DAC | WRITE_OWNER | DELETE |
-    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
-    FILE_DELETE_CHILD;
+constexpr ACCESS_MASK kWriteRights = GENERIC_WRITE | GENERIC_ALL | WRITE_DAC | WRITE_OWNER |
+                                     DELETE | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_FILE |
+                                     FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD;
 
 bool ValidateSecurity(const HANDLE handle,
                       const std::wstring& expected_sid,
@@ -202,10 +199,9 @@ bool ValidateSecurity(const HANDLE handle,
   PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
   PSID owner = nullptr;
   PACL dacl = nullptr;
-  const DWORD status = GetSecurityInfo(
-      handle, SE_FILE_OBJECT,
-      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-      &owner, nullptr, &dacl, nullptr, &raw_descriptor);
+  const DWORD status = GetSecurityInfo(handle, SE_FILE_OBJECT,
+                                       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                       &owner, nullptr, &dacl, nullptr, &raw_descriptor);
   if (status != ERROR_SUCCESS) {
     errno = Win32ToErrno(status);
     return false;
@@ -224,8 +220,8 @@ bool ValidateSecurity(const HANDLE handle,
   SECURITY_DESCRIPTOR_CONTROL control = 0;
   DWORD revision = 0;
   if (owner == nullptr || !EqualSid(owner, expected) ||
-      !GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) ||
-      !present || checked_dacl == nullptr || dacl == nullptr ||
+      !GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) || !present ||
+      checked_dacl == nullptr || dacl == nullptr ||
       !GetSecurityDescriptorControl(raw_descriptor, &control, &revision)) {
     errno = EACCES;
     return false;
@@ -250,8 +246,7 @@ bool ValidateSecurity(const HANDLE handle,
     }
     const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
     const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
-    if (!EqualSid(ace_sid, expected) ||
-        (allowed->Mask & GENERIC_ALL) == 0) {
+    if (!EqualSid(ace_sid, expected) || (allowed->Mask & GENERIC_ALL) == 0) {
       errno = EACCES;
       return false;
     }
@@ -281,8 +276,8 @@ bool ValidateSecurity(const HANDLE handle,
     }
     const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
     const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
-    if ((allowed->Mask & kWriteRights) != 0 &&
-        !EqualSid(ace_sid, expected) && !IsSystemOrAdministratorsSid(ace_sid)) {
+    if ((allowed->Mask & kWriteRights) != 0 && !EqualSid(ace_sid, expected) &&
+        !IsSystemOrAdministratorsSid(ace_sid)) {
       errno = EACCES;
       return false;
     }
@@ -290,17 +285,15 @@ bool ValidateSecurity(const HANDLE handle,
   return true;
 }
 
-bool ValidateDirectoryHandle(const HANDLE handle,
-                             const std::wstring& sid,
-                             const bool private_acl) {
+bool ValidateDirectoryHandle(const HANDLE handle, const std::wstring& sid, const bool private_acl) {
   if (handle == nullptr || handle == INVALID_HANDLE_VALUE ||
       GetFileType(handle) != FILE_TYPE_DISK) {
     errno = EBADF;
     return false;
   }
   FILE_ATTRIBUTE_TAG_INFO attributes{};
-  if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo,
-                                     &attributes, sizeof(attributes))) {
+  if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes,
+                                    sizeof(attributes))) {
     SetErrnoFromLastError();
     return false;
   }
@@ -326,8 +319,8 @@ bool ValidateEvidenceFile(const HANDLE handle,
     return false;
   }
   FILE_ATTRIBUTE_TAG_INFO attributes{};
-  if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo,
-                                     &attributes, sizeof(attributes))) {
+  if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes,
+                                    sizeof(attributes))) {
     SetErrnoFromLastError();
     return false;
   }
@@ -376,9 +369,7 @@ bool FinalPath(const HANDLE directory, std::wstring& path) {
   return true;
 }
 
-bool ChildPath(const HANDLE directory,
-               const std::wstring_view name,
-               std::wstring& path) {
+bool ChildPath(const HANDLE directory, const std::wstring_view name, std::wstring& path) {
   if (!FinalPath(directory, path)) {
     return false;
   }
@@ -447,13 +438,11 @@ bool ReadWholeFile(const HANDLE handle, const std::span<std::byte> bytes) {
   return true;
 }
 
-bool OpenRootDirectory(const std::filesystem::path& root,
-                       const std::wstring& sid,
-                       HANDLE& output) {
-  HANDLE raw = CreateFileW(
-      root.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+bool OpenRootDirectory(const std::filesystem::path& root, const std::wstring& sid, HANDLE& output) {
+  HANDLE raw = CreateFileW(root.c_str(),
+                           FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (raw == INVALID_HANDLE_VALUE) {
     SetErrnoFromLastError();
     return false;
@@ -479,8 +468,8 @@ bool FileSystemSupportsWriteThroughNames(const HANDLE directory) noexcept {
       return false;
     }
     wchar_t filesystem[MAX_PATH + 1]{};
-    if (!GetVolumeInformationW(volume_path, nullptr, 0, nullptr, nullptr, nullptr,
-                               filesystem, static_cast<DWORD>(std::size(filesystem)))) {
+    if (!GetVolumeInformationW(volume_path, nullptr, 0, nullptr, nullptr, nullptr, filesystem,
+                               static_cast<DWORD>(std::size(filesystem)))) {
       SetErrnoFromLastError();
       return false;
     }
@@ -511,8 +500,7 @@ bool EvidenceGuard::SafeName(const std::string_view name) noexcept {
   }
 
   const std::string_view stem = name.substr(0, name.find('.'));
-  const auto equal_ascii = [](const std::string_view left,
-                              const std::string_view right) noexcept {
+  const auto equal_ascii = [](const std::string_view left, const std::string_view right) noexcept {
     if (left.size() != right.size()) {
       return false;
     }
@@ -527,16 +515,15 @@ bool EvidenceGuard::SafeName(const std::string_view name) noexcept {
     }
     return true;
   };
-  if (equal_ascii(stem, "CON") || equal_ascii(stem, "PRN") ||
-      equal_ascii(stem, "AUX") || equal_ascii(stem, "NUL") ||
-      equal_ascii(stem, "CONIN$") || equal_ascii(stem, "CONOUT$")) {
+  if (equal_ascii(stem, "CON") || equal_ascii(stem, "PRN") || equal_ascii(stem, "AUX") ||
+      equal_ascii(stem, "NUL") || equal_ascii(stem, "CONIN$") || equal_ascii(stem, "CONOUT$")) {
     return false;
   }
   if (stem.size() == 4) {
     const std::string_view prefix = stem.substr(0, 3);
     const char digit = stem[3];
-    if ((equal_ascii(prefix, "COM") || equal_ascii(prefix, "LPT")) &&
-        digit >= '1' && digit <= '9') {
+    if ((equal_ascii(prefix, "COM") || equal_ascii(prefix, "LPT")) && digit >= '1' &&
+        digit <= '9') {
       return false;
     }
   }
@@ -555,119 +542,118 @@ EvidenceGuard::~EvidenceGuard() {
   }
 }
 
-bool EvidenceGuard::Acquire(const std::filesystem::path& root,
-                            const std::string& name) noexcept {
+bool EvidenceGuard::Acquire(const std::filesystem::path& root, const std::string& name) noexcept {
   try {
-  if (descriptor_ != INVALID_HANDLE_VALUE || directory_ != INVALID_HANDLE_VALUE ||
-      !SafeName(name)) {
-    errno = EINVAL;
-    return false;
-  }
-  std::wstring sid;
-  if (!CurrentSid(sid)) {
-    return false;
-  }
-  HANDLE raw_directory = INVALID_HANDLE_VALUE;
-  if (!OpenRootDirectory(root, sid, raw_directory)) {
-    return false;
-  }
-  ScopedHandle directory(raw_directory);
-
-  std::wstring wide_name;
-  std::wstring target_path;
-  if (!Utf8ToWide(name, wide_name) || !ChildPath(raw_directory, wide_name, target_path)) {
-    return false;
-  }
-
-  // Publish a newly created immutable lock file through a same-volume
-  // write-through rename. If another process already created it, validate and
-  // lock that file instead. No caller deletes or replaces the published guard.
-  HANDLE raw_guard = CreateFileW(
-      target_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
-      nullptr, OPEN_EXISTING,
-      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-  bool created = false;
-  FILE_ID_INFO expected_identity{};
-  if (raw_guard == INVALID_HANDLE_VALUE &&
-      (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
-    std::wstring temporary_path;
-    if (!ChildPath(raw_directory, TemporaryName(L".reb-evidence-guard"), temporary_path)) {
+    if (descriptor_ != INVALID_HANDLE_VALUE || directory_ != INVALID_HANDLE_VALUE ||
+        !SafeName(name)) {
+      errno = EINVAL;
       return false;
     }
-    ScopedLocalMemory descriptor;
-    SECURITY_ATTRIBUTES security{};
-    if (!PrivateSecurityDescriptor(sid, descriptor, security)) {
+    std::wstring sid;
+    if (!CurrentSid(sid)) {
       return false;
     }
-    HANDLE temporary = CreateFileW(
-        temporary_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-        FILE_SHARE_READ, &security, CREATE_NEW,
+    HANDLE raw_directory = INVALID_HANDLE_VALUE;
+    if (!OpenRootDirectory(root, sid, raw_directory)) {
+      return false;
+    }
+    ScopedHandle directory(raw_directory);
+
+    std::wstring wide_name;
+    std::wstring target_path;
+    if (!Utf8ToWide(name, wide_name) || !ChildPath(raw_directory, wide_name, target_path)) {
+      return false;
+    }
+
+    // Publish a newly created immutable lock file through a same-volume
+    // write-through rename. If another process already created it, validate and
+    // lock that file instead. No caller deletes or replaces the published guard.
+    HANDLE raw_guard = CreateFileW(
+        target_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (temporary == INVALID_HANDLE_VALUE) {
+    bool created = false;
+    FILE_ID_INFO expected_identity{};
+    if (raw_guard == INVALID_HANDLE_VALUE &&
+        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
+      std::wstring temporary_path;
+      if (!ChildPath(raw_directory, TemporaryName(L".reb-evidence-guard"), temporary_path)) {
+        return false;
+      }
+      ScopedLocalMemory descriptor;
+      SECURITY_ATTRIBUTES security{};
+      if (!PrivateSecurityDescriptor(sid, descriptor, security)) {
+        return false;
+      }
+      HANDLE temporary = CreateFileW(
+          temporary_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
+          &security, CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+      if (temporary == INVALID_HANDLE_VALUE) {
+        SetErrnoFromLastError();
+        return false;
+      }
+      ScopedHandle temp_handle(temporary);
+      constexpr std::string_view marker = "REB_EVIDENCE_GUARD_V1\n";
+      if (!ValidateEvidenceFile(temporary, sid, true, &expected_identity) ||
+          !WriteWholeFile(temporary, marker)) {
+        temp_handle = ScopedHandle();
+        (void)DeleteFileW(temporary_path.c_str());
+        return false;
+      }
+      temp_handle = ScopedHandle();
+      if (!MoveFileExW(temporary_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        const DWORD move_error = GetLastError();
+        (void)DeleteFileW(temporary_path.c_str());
+        if (move_error != ERROR_ALREADY_EXISTS && move_error != ERROR_FILE_EXISTS) {
+          errno = Win32ToErrno(move_error);
+          return false;
+        }
+      } else {
+        created = true;
+      }
+      raw_guard = CreateFileW(
+          target_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
+          nullptr, OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    }
+    if (raw_guard == INVALID_HANDLE_VALUE) {
       SetErrnoFromLastError();
       return false;
     }
-    ScopedHandle temp_handle(temporary);
-    constexpr std::string_view marker = "REB_EVIDENCE_GUARD_V1\n";
-    if (!ValidateEvidenceFile(temporary, sid, true, &expected_identity) ||
-        !WriteWholeFile(temporary, marker)) {
-      temp_handle = ScopedHandle();
-      (void)DeleteFileW(temporary_path.c_str());
+    ScopedHandle guard(raw_guard);
+    FILE_ID_INFO identity{};
+    if (!ValidateEvidenceFile(raw_guard, sid, true, &identity)) {
       return false;
     }
-    temp_handle = ScopedHandle();
-    if (!MoveFileExW(temporary_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
-      const DWORD move_error = GetLastError();
-      (void)DeleteFileW(temporary_path.c_str());
-      if (move_error != ERROR_ALREADY_EXISTS && move_error != ERROR_FILE_EXISTS) {
-        errno = Win32ToErrno(move_error);
-        return false;
-      }
-    } else {
-      created = true;
+    if (created && !SameFileId(expected_identity, identity)) {
+      errno = EACCES;
+      return false;
     }
-    raw_guard = CreateFileW(
-        target_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
-  }
-  if (raw_guard == INVALID_HANDLE_VALUE) {
-    SetErrnoFromLastError();
-    return false;
-  }
-  ScopedHandle guard(raw_guard);
-  FILE_ID_INFO identity{};
-  if (!ValidateEvidenceFile(raw_guard, sid, true, &identity)) {
-    return false;
-  }
-  if (created && !SameFileId(expected_identity, identity)) {
-    errno = EACCES;
-    return false;
-  }
-  constexpr std::string_view marker = "REB_EVIDENCE_GUARD_V1\n";
-  LARGE_INTEGER marker_size{};
-  if (!GetFileSizeEx(raw_guard, &marker_size) ||
-      marker_size.QuadPart != static_cast<LONGLONG>(marker.size())) {
-    errno = EACCES;
-    return false;
-  }
-  std::array<std::byte, marker.size()> actual{};
-  if (!ReadWholeFile(raw_guard, actual) ||
-      std::memcmp(actual.data(), marker.data(), marker.size()) != 0) {
-    errno = EACCES;
-    return false;
-  }
+    constexpr std::string_view marker = "REB_EVIDENCE_GUARD_V1\n";
+    LARGE_INTEGER marker_size{};
+    if (!GetFileSizeEx(raw_guard, &marker_size) ||
+        marker_size.QuadPart != static_cast<LONGLONG>(marker.size())) {
+      errno = EACCES;
+      return false;
+    }
+    std::array<std::byte, marker.size()> actual{};
+    if (!ReadWholeFile(raw_guard, actual) ||
+        std::memcmp(actual.data(), marker.data(), marker.size()) != 0) {
+      errno = EACCES;
+      return false;
+    }
 
-  lock_operation_ = {};
-  if (!LockFileEx(raw_guard, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                  0, 1, 0, &lock_operation_)) {
-    SetErrnoFromLastError();
-    return false;
-  }
-  locked_ = true;
-  descriptor_ = guard.release();
-  directory_ = directory.release();
-  return true;
+    lock_operation_ = {};
+    if (!LockFileEx(raw_guard, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                    &lock_operation_)) {
+      SetErrnoFromLastError();
+      return false;
+    }
+    locked_ = true;
+    descriptor_ = guard.release();
+    directory_ = directory.release();
+    return true;
   } catch (...) {
     errno = ENOMEM;
     return false;
@@ -696,9 +682,8 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
     if (mode != EvidenceOpenMode::kReadOnly) {
       access |= GENERIC_WRITE;
     }
-    const DWORD share_mode = mode == EvidenceOpenMode::kReadOnly
-                                 ? FILE_SHARE_READ | FILE_SHARE_WRITE
-                                 : FILE_SHARE_READ;
+    const DWORD share_mode =
+        mode == EvidenceOpenMode::kReadOnly ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
     HANDLE raw = CreateFileW(
         target_path.c_str(), access, share_mode, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
@@ -718,10 +703,9 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
         return INVALID_HANDLE_VALUE;
       }
       HANDLE temporary = CreateFileW(
-          temporary_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-          FILE_SHARE_READ, &security, CREATE_NEW,
-          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
-          nullptr);
+          temporary_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
+          &security, CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
       if (temporary == INVALID_HANDLE_VALUE) {
         SetErrnoFromLastError();
         return INVALID_HANDLE_VALUE;
@@ -754,14 +738,12 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
 
       raw = CreateFileW(
           target_path.c_str(), access, share_mode, nullptr, OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
-          nullptr);
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
       open_error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
       opened = ScopedHandle(raw);
       if (raw != INVALID_HANDLE_VALUE && published) {
         FILE_ID_INFO actual{};
-        if (!ValidateEvidenceFile(raw, sid, false, &actual) ||
-            !SameFileId(expected, actual)) {
+        if (!ValidateEvidenceFile(raw, sid, false, &actual) || !SameFileId(expected, actual)) {
           errno = EACCES;
           return INVALID_HANDLE_VALUE;
         }
@@ -789,8 +771,7 @@ EvidenceNativeHandle EvidenceGuard::OpenFile(const EvidenceNativeHandle director
   }
 }
 
-bool EvidenceGuard::SupportsDurableNamePublication(
-    const EvidenceNativeHandle directory) noexcept {
+bool EvidenceGuard::SupportsDurableNamePublication(const EvidenceNativeHandle directory) noexcept {
   return FileSystemSupportsWriteThroughNames(directory);
 }
 
@@ -805,8 +786,7 @@ void EvidenceFileBuffer::RecordError(const DWORD error) noexcept {
 }
 
 bool EvidenceFileBuffer::Open(const EvidenceNativeHandle handle, const bool writing) noexcept {
-  if (handle == nullptr || handle == INVALID_HANDLE_VALUE ||
-      handle_ != INVALID_HANDLE_VALUE) {
+  if (handle == nullptr || handle == INVALID_HANDLE_VALUE || handle_ != INVALID_HANDLE_VALUE) {
     errno = EINVAL;
     return false;
   }
@@ -848,7 +828,8 @@ int EvidenceFileBuffer::sync() {
     DWORD written = 0;
     if (!WriteFile(handle_, begin, requested, &written, nullptr)) {
       const DWORD error = GetLastError();
-      if (last_error_ == 0) last_error_ = Win32ToErrno(error);
+      if (last_error_ == 0)
+        last_error_ = Win32ToErrno(error);
       RecordError(error);
       const std::size_t remaining = static_cast<std::size_t>(end - begin);
       std::memmove(buffer_.data(), begin, remaining);
@@ -970,8 +951,7 @@ bool EvidenceFileBuffer::WriteAt(const std::span<const std::byte> input,
     errno = EBADF;
     return false;
   }
-  if (!writing_ ||
-      offset > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) ||
+  if (!writing_ || offset > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) ||
       input.size() > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) - offset) {
     errno = EINVAL;
     return false;
@@ -1037,8 +1017,7 @@ EvidenceDirectory::~EvidenceDirectory() {
   }
 }
 
-bool EvidenceDirectory::Open(const EvidenceNativeHandle parent,
-                             const std::string& name) noexcept {
+bool EvidenceDirectory::Open(const EvidenceNativeHandle parent, const std::string& name) noexcept {
   try {
     if (handle_ != INVALID_HANDLE_VALUE || parent == INVALID_HANDLE_VALUE ||
         !EvidenceGuard::SafeName(name)) {
@@ -1058,10 +1037,11 @@ bool EvidenceDirectory::Open(const EvidenceNativeHandle parent,
     }
     const std::wstring target_path = parent_path + wide_name;
 
-    HANDLE raw = CreateFileW(
-        target_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    HANDLE raw =
+        CreateFileW(target_path.c_str(),
+                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     DWORD open_error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     ScopedHandle opened(raw);
     bool created_private = false;
@@ -1094,10 +1074,10 @@ bool EvidenceDirectory::Open(const EvidenceNativeHandle parent,
         created_private = true;
       }
 
-      raw = CreateFileW(
-          target_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      raw = CreateFileW(target_path.c_str(),
+                        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
       open_error = raw == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
       opened = ScopedHandle(raw);
     }

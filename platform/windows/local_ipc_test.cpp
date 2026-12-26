@@ -5,18 +5,18 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include "local_ipc.hpp"
-#include "stop_signal.hpp"
-#include "reb/evidence_guard.hpp"
 #include "../../services/stop_record.hpp"
+#include "reb/evidence_guard.hpp"
+#include "stop_signal.hpp"
 
 #include <windows.h>
 
 #include <array>
-#include <filesystem>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -193,13 +193,10 @@ void TestInvalidPipeName() {
   Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
 }
 
-
 void TestEvidenceGuardAndFiles() {
   std::array<wchar_t, 32768> path_buffer{};
-  const DWORD path_size =
-      GetTempPathW(static_cast<DWORD>(path_buffer.size()), path_buffer.data());
-  Check(path_size > 0 && path_size < path_buffer.size(),
-        "GetTempPathW(evidence test) failed");
+  const DWORD path_size = GetTempPathW(static_cast<DWORD>(path_buffer.size()), path_buffer.data());
+  Check(path_size > 0 && path_size < path_buffer.size(), "GetTempPathW(evidence test) failed");
   std::wstring root(path_buffer.data(), path_size);
   if (!root.empty() && root.back() != L'\\') {
     root.push_back(L'\\');
@@ -229,8 +226,8 @@ void TestEvidenceGuardAndFiles() {
             "EvidenceGuard rejects a second concurrent writer");
     }
 
-    HANDLE raw = reb::EvidenceGuard::OpenFile(
-        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kWriteCreate);
+    HANDLE raw = reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                              reb::EvidenceOpenMode::kWriteCreate);
     Check(raw != INVALID_HANDLE_VALUE, "EvidenceGuard creates a private evidence file");
     reb::EvidenceFile output;
     output.Open(raw, true);
@@ -245,16 +242,15 @@ void TestEvidenceGuardAndFiles() {
     Check(output.Size(size) && size == 12, "EvidenceFile reports the exact stream size");
     Check(output.Truncate(0), "EvidenceFile truncates only after flushing pending bytes");
 
-    const std::array<std::byte, 6> payload = {
-        std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
-        std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
+    const std::array<std::byte, 6> payload = {std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+                                              std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
     Check(output.WriteAt(payload, 0), "EvidenceFile writes bytes at an explicit offset");
     Check(output.Flush(true), "EvidenceFile durably flushes explicit-offset writes");
     Check(output.Size(size) && size == payload.size(),
           "EvidenceFile size reflects the truncated-and-rewritten bytes");
 
-    HANDLE live_read_handle = reb::EvidenceGuard::OpenFile(
-        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly);
+    HANDLE live_read_handle = reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                                           reb::EvidenceOpenMode::kReadOnly);
     Check(live_read_handle != INVALID_HANDLE_VALUE,
           "EvidenceGuard allows a reader while the writer remains open");
     reb::EvidenceFile live_reader;
@@ -272,13 +268,13 @@ void TestEvidenceGuardAndFiles() {
     Check(CreateHardLinkW(hardlink_path.c_str(), events_path.c_str(), nullptr) != FALSE,
           "CreateHardLinkW(evidence hardlink test) succeeded");
     hardlink_created = true;
-    HANDLE aliased = reb::EvidenceGuard::OpenFile(
-        guard.Directory(), "events-hardlink.bin", reb::EvidenceOpenMode::kReadOnly);
+    HANDLE aliased = reb::EvidenceGuard::OpenFile(guard.Directory(), "events-hardlink.bin",
+                                                  reb::EvidenceOpenMode::kReadOnly);
     Check(aliased == INVALID_HANDLE_VALUE,
           "EvidenceGuard rejects evidence files with more than one hard link");
 
-    HANDLE read_handle = reb::EvidenceGuard::OpenFile(
-        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly);
+    HANDLE read_handle = reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                                      reb::EvidenceOpenMode::kReadOnly);
     Check(read_handle != INVALID_HANDLE_VALUE,
           "EvidenceGuard reopens the original single-link evidence file");
     reb::EvidenceFile input;
@@ -297,12 +293,10 @@ void TestEvidenceGuardAndFiles() {
   }
 
   if (hardlink_created) {
-    Check(DeleteFileW(hardlink_path.c_str()) != FALSE,
-          "DeleteFileW(evidence hardlink) succeeded");
+    Check(DeleteFileW(hardlink_path.c_str()) != FALSE, "DeleteFileW(evidence hardlink) succeeded");
   }
   if (events_created) {
-    Check(DeleteFileW(events_path.c_str()) != FALSE,
-          "DeleteFileW(evidence output) succeeded");
+    Check(DeleteFileW(events_path.c_str()) != FALSE, "DeleteFileW(evidence output) succeeded");
   }
   if (blobs_created) {
     Check(RemoveDirectoryW(blobs_path.c_str()) != FALSE,
@@ -313,7 +307,6 @@ void TestEvidenceGuardAndFiles() {
   Check(RemoveDirectoryW(root.c_str()) != FALSE,
         "RemoveDirectoryW(evidence root) succeeded after handles closed");
 }
-
 
 std::wstring TestEvidenceDirectoryPath() {
   std::array<wchar_t, 32768> buffer{};
@@ -342,8 +335,7 @@ void TestPortableStopRecordFile() {
       reb::services::StopRecordFile record;
       Check(record.Open(guard.Directory(), "broker-stop.json", running),
             "StopRecordFile writes the fixed-size running record");
-      Check(record.Finish(stopped, true),
-            "StopRecordFile overwrites and flushes the final record");
+      Check(record.Finish(stopped, true), "StopRecordFile overwrites and flushes the final record");
     }
 
     const std::string earlier =
@@ -357,8 +349,7 @@ void TestPortableStopRecordFile() {
         "DeleteFileW(StopRecordFile) succeeded");
   Check(DeleteFileW((root + L"\\store.lock").c_str()) != FALSE,
         "DeleteFileW(StopRecord guard) succeeded");
-  Check(RemoveDirectoryW(root.c_str()) != FALSE,
-        "RemoveDirectoryW(StopRecord root) succeeded");
+  Check(RemoveDirectoryW(root.c_str()) != FALSE, "RemoveDirectoryW(StopRecord root) succeeded");
 }
 
 void TestSecureTokenFile() {

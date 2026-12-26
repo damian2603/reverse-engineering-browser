@@ -18,9 +18,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
-#include <span>
 
 #include "reb/evidence_guard.hpp"
 
@@ -42,7 +42,7 @@ enum class SyncLevel : std::uint8_t {
 // the periodic sync during capture uses fsync. A volume or platform without
 // F_FULLFSYNC still takes fsync, and the result says which one happened.
 [[nodiscard]] inline SyncLevel DurableSync(const EvidenceNativeHandle descriptor,
-                                            const bool full) noexcept {
+                                           const bool full) noexcept {
 #if defined(_WIN32)
   static_cast<void>(full);
   if (descriptor == INVALID_HANDLE_VALUE) {
@@ -172,8 +172,7 @@ class StopRecordFile final {
   }
 
   [[nodiscard]] bool Finish(const std::string& record, const bool full) noexcept {
-    return IsOpen() && Write(record) &&
-           DurableSync(file_.Descriptor(), full) != SyncLevel::kFailed;
+    return IsOpen() && Write(record) && DurableSync(file_.Descriptor(), full) != SyncLevel::kFailed;
   }
 
   [[nodiscard]] bool IsOpen() const noexcept {
@@ -191,8 +190,7 @@ class StopRecordFile final {
     if (!file.Size(file_size)) {
       return {};
     }
-    const std::size_t length =
-        static_cast<std::size_t>(std::min<std::uint64_t>(file_size, kSize));
+    const std::size_t length = static_cast<std::size_t>(std::min<std::uint64_t>(file_size, kSize));
     std::string text(length, '\0');
     if (!file.ReadAt(std::as_writable_bytes(std::span(text)), 0)) {
       return {};

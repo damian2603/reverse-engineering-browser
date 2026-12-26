@@ -27,12 +27,12 @@
 #include <thread>
 #include <vector>
 
+#include "../services/stop_record.hpp"
 #include "reb/local_ipc.hpp"
 #include "reb/recorder.hpp"
 #include "reb/recording_ipc.hpp"
 #include "reb/recording_verify.hpp"
 #include "recording_process_support.hpp"
-#include "../services/stop_record.hpp"
 
 namespace {
 
@@ -244,20 +244,18 @@ void TestTypedLocalIpcClientConnect() {
   Check(client_ok, client_error.empty() ? "typed local IPC client exchange" : client_error);
 }
 
-
 void TestPortableEvidenceFileApi() {
   const TempDirectory directory("evidence-portable");
   reb::EvidenceGuard guard;
   Check(guard.Acquire(directory.path(), "store.lock"),
         "portable evidence guard acquires its store lock");
-  Check(reb::SyncEvidenceDirectory(guard.Directory()),
-        "portable evidence directory sync succeeds");
+  Check(reb::SyncEvidenceDirectory(guard.Directory()), "portable evidence directory sync succeeds");
 
   const std::string file_path = directory.path() + "/events.bin";
   const std::string alias_path = directory.path() + "/events-alias.bin";
   reb::EvidenceFile output;
-  output.Open(reb::EvidenceGuard::OpenFile(
-                  guard.Directory(), "events.bin", reb::EvidenceOpenMode::kWriteCreate),
+  output.Open(reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                           reb::EvidenceOpenMode::kWriteCreate),
               true);
   Check(static_cast<bool>(output), "portable EvidenceFile opens a new store file");
   output << "partial-data";
@@ -265,15 +263,14 @@ void TestPortableEvidenceFileApi() {
   Check(static_cast<bool>(output), "portable EvidenceFile stream writes its buffered data");
   Check(output.Truncate(0), "portable EvidenceFile truncates after flushing its stream buffer");
 
-  const std::array<std::byte, 6> payload = {
-      std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
-      std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
+  const std::array<std::byte, 6> payload = {std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+                                            std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
   Check(output.WriteAt(payload, 0), "portable EvidenceFile supports explicit-offset writes");
   Check(output.Flush(true), "portable EvidenceFile flushes explicit-offset data");
   {
     reb::EvidenceFile live_reader;
-    live_reader.Open(reb::EvidenceGuard::OpenFile(
-                         guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly),
+    live_reader.Open(reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                                  reb::EvidenceOpenMode::kReadOnly),
                      false);
     std::array<std::byte, 6> live_bytes{};
     Check(live_reader && live_reader.ReadAt(live_bytes, 0) && live_bytes == payload,
@@ -288,17 +285,18 @@ void TestPortableEvidenceFileApi() {
 
   Check(link(file_path.c_str(), alias_path.c_str()) == 0,
         "create a second hardlink for the portable evidence test");
-  const int aliased = reb::EvidenceGuard::OpenFile(
-      guard.Directory(), "events-alias.bin", reb::EvidenceOpenMode::kReadOnly);
+  const int aliased = reb::EvidenceGuard::OpenFile(guard.Directory(), "events-alias.bin",
+                                                   reb::EvidenceOpenMode::kReadOnly);
   Check(aliased < 0, "portable EvidenceGuard rejects files with multiple hardlinks");
   static_cast<void>(unlink(alias_path.c_str()));
 
   reb::EvidenceFile input;
-  input.Open(reb::EvidenceGuard::OpenFile(
-                 guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly),
+  input.Open(reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
+                                          reb::EvidenceOpenMode::kReadOnly),
              false);
   std::array<std::byte, 6> actual{};
-  Check(input && input.ReadAt(actual, 0), "portable EvidenceFile reads bytes at an explicit offset");
+  Check(input && input.ReadAt(actual, 0),
+        "portable EvidenceFile reads bytes at an explicit offset");
   Check(actual == payload, "portable EvidenceFile preserves the exact byte content");
   input.close();
 
@@ -306,7 +304,6 @@ void TestPortableEvidenceFileApi() {
   Check(child.Open(guard.Directory(), "blobs"), "portable EvidenceDirectory creates a child store");
   Check(child.Descriptor() >= 0, "portable EvidenceDirectory pins the child descriptor");
 }
-
 
 void TestPortableStopRecordFile() {
   const TempDirectory directory("stop-record-portable");
@@ -327,8 +324,7 @@ void TestPortableStopRecordFile() {
   std::uint64_t accepted = 0;
   Check(reb::services::StopRecordFile::FindCount(earlier, "stats", "accepted", accepted),
         "portable StopRecordFile reads its earlier JSON count");
-  Check(accepted == 7,
-        "portable StopRecordFile preserves the final count and JSON representation");
+  Check(accepted == 7, "portable StopRecordFile preserves the final count and JSON representation");
 }
 
 // -- The socket a service listens on ---------------------------------------------

@@ -234,7 +234,8 @@ class EvidenceFileBuffer final : public std::streambuf {
         continue;
       }
       if (count <= 0) {
-        if (count == 0) errno = EIO;
+        if (count == 0)
+          errno = EIO;
         return false;
       }
       done += static_cast<std::size_t>(count);
@@ -263,7 +264,8 @@ class EvidenceFileBuffer final : public std::streambuf {
         continue;
       }
       if (count <= 0) {
-        if (count == 0) errno = EIO;
+        if (count == 0)
+          errno = EIO;
         return false;
       }
       done += static_cast<std::size_t>(count);
@@ -421,8 +423,7 @@ class EvidenceDirectory final {
   EvidenceNativeHandle descriptor_ = kInvalidEvidenceHandle;
 };
 
-[[nodiscard]] inline bool SyncEvidenceDirectory(
-    const EvidenceNativeHandle directory) noexcept {
+[[nodiscard]] inline bool SyncEvidenceDirectory(const EvidenceNativeHandle directory) noexcept {
   return directory >= 0 && fsync(directory) == 0;
 }
 

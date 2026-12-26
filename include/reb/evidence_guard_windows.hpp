@@ -40,8 +40,7 @@ class EvidenceGuard final {
   EvidenceGuard(const EvidenceGuard&) = delete;
   EvidenceGuard& operator=(const EvidenceGuard&) = delete;
 
-  [[nodiscard]] bool Acquire(const std::filesystem::path& root,
-                             const std::string& name) noexcept;
+  [[nodiscard]] bool Acquire(const std::filesystem::path& root, const std::string& name) noexcept;
   [[nodiscard]] EvidenceNativeHandle Directory() const noexcept { return directory_; }
 
   [[nodiscard]] static bool SafeName(std::string_view name) noexcept;
@@ -52,8 +51,7 @@ class EvidenceGuard final {
   // directory-fsync contract; file names created by this backend are published
   // using same-volume MOVEFILE_WRITE_THROUGH. This reports whether the volume
   // supports that publication strategy, not an fsync(dirfd) equivalent.
-  [[nodiscard]] static bool SupportsDurableNamePublication(
-      EvidenceNativeHandle directory) noexcept;
+  [[nodiscard]] static bool SupportsDurableNamePublication(EvidenceNativeHandle directory) noexcept;
 
  private:
   HANDLE descriptor_ = INVALID_HANDLE_VALUE;
@@ -80,8 +78,7 @@ class EvidenceFileBuffer final : public std::streambuf {
   [[nodiscard]] bool Truncate(std::uint64_t size) noexcept;
   [[nodiscard]] bool Size(std::uint64_t& size) const noexcept;
   [[nodiscard]] bool ReadAt(std::span<std::byte> output, std::uint64_t offset) const noexcept;
-  [[nodiscard]] bool WriteAt(std::span<const std::byte> input,
-                             std::uint64_t offset) noexcept;
+  [[nodiscard]] bool WriteAt(std::span<const std::byte> input, std::uint64_t offset) noexcept;
   [[nodiscard]] bool Flush(bool full) noexcept;
 
  protected:
@@ -115,8 +112,7 @@ class EvidenceFile final : public std::iostream {
   [[nodiscard]] bool ReadAt(std::span<std::byte> output, std::uint64_t offset) const noexcept {
     return buffer_.ReadAt(output, offset);
   }
-  [[nodiscard]] bool WriteAt(std::span<const std::byte> input,
-                             std::uint64_t offset) noexcept {
+  [[nodiscard]] bool WriteAt(std::span<const std::byte> input, std::uint64_t offset) noexcept {
     return buffer_.WriteAt(input, offset);
   }
   [[nodiscard]] bool Flush(bool full) noexcept { return buffer_.Flush(full); }
