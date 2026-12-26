@@ -374,6 +374,7 @@ fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> 
     })
 }
 
+#[cfg(unix)]
 struct ResponseHeader {
     id: u64,
     status: Status,
@@ -382,6 +383,7 @@ struct ResponseHeader {
     payload_len: usize,
 }
 
+#[cfg(unix)]
 fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
     let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
     let version = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
