@@ -164,12 +164,13 @@ ArtifactReceiver::ArtifactReceiver(std::filesystem::path store_directory,
   if (!manifest) {
     throw std::runtime_error("Unable to close the inspected artifact manifest");
   }
+  manifest.clear();
   manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kReadOnly),
                 false);
   if (!manifest) {
     throw std::runtime_error("Unable to reopen the artifact manifest");
   }
-    std::string line;
+  std::string line;
   while (std::getline(manifest, line)) {
     std::uint64_t artifact_id = 0;
     std::uint64_t session_id = 0;

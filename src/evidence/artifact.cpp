@@ -409,7 +409,7 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
                        "Artifact metadata is not valid printable UTF-8");
   }
 
-  const int directory = evidence_guard_.Directory();
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
   const std::string temporary_name = StreamFileName(header.artifact_id);
   EvidenceFile temporary;
   temporary.Open(EvidenceGuard::OpenFile(directory, temporary_name, EvidenceOpenMode::kWriteCreateExclusive),

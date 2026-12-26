@@ -177,7 +177,7 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
     DropStream(frame.artifact_id);
     return Reject(ArtifactReceiveStatus::kInvalid, "Artifact checkpoint SHA-256 mismatch");
   }
-  const int directory = evidence_guard_.Directory();
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
   const std::string snapshot_name = StreamFileName(snapshot_id);
   EvidenceFile source;
   source.Open(EvidenceGuard::OpenFile(directory, open.temporary_name, EvidenceOpenMode::kReadOnly), false);
@@ -279,10 +279,6 @@ void ArtifactReceiver::AbortStream(const std::uint64_t artifact_id,
     stored = static_cast<bool>(blob);
     blob.close();
     stored = stored && static_cast<bool>(blob);
-  }
-  if (stored) {
-      close(blob);
-    }
   }
   if (stored) {
     SaturatingAdd(stats_.streams_aborted_stored, 1);
