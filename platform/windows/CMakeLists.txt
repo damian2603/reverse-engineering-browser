@@ -13,6 +13,7 @@ enable_testing()
 
 add_library(reb_windows_local_ipc STATIC
   local_ipc.cpp
+  evidence_guard.cpp
   stop_signal.cpp
   ../../src/transport/local_ipc.cpp
 )

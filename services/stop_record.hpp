@@ -1,9 +1,17 @@
 #ifndef REB_SERVICES_STOP_RECORD_HPP_
 #define REB_SERVICES_STOP_RECORD_HPP_
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -12,6 +20,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <span>
 
 #include "reb/evidence_guard.hpp"
 
@@ -32,7 +41,23 @@ enum class SyncLevel : std::uint8_t {
 // a cost of milliseconds to seconds. `full` is for the end of a session, once;
 // the periodic sync during capture uses fsync. A volume or platform without
 // F_FULLFSYNC still takes fsync, and the result says which one happened.
-[[nodiscard]] inline SyncLevel DurableSync(const int descriptor, const bool full) noexcept {
+[[nodiscard]] inline SyncLevel DurableSync(const EvidenceNativeHandle descriptor,
+                                            const bool full) noexcept {
+#if defined(_WIN32)
+  static_cast<void>(full);
+  if (descriptor == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return SyncLevel::kFailed;
+  }
+  if (!FlushFileBuffers(descriptor)) {
+    errno = EIO;
+    return SyncLevel::kFailed;
+  }
+  // FlushFileBuffers is the documented per-file flush on Windows. The
+  // backend publishes new names with MOVEFILE_WRITE_THROUGH; there is no
+  // documented, unprivileged directory-handle flush equivalent.
+  return SyncLevel::kFsync;
+#else
   if (descriptor < 0) {
     return SyncLevel::kFailed;
   }
@@ -43,6 +68,7 @@ enum class SyncLevel : std::uint8_t {
 #endif
   static_cast<void>(full);
   return fsync(descriptor) == 0 ? SyncLevel::kFsync : SyncLevel::kFailed;
+#endif
 }
 
 // Builds one JSON object a field at a time. Strings are escaped; the callers
@@ -127,79 +153,53 @@ class StopRecordFile final {
   static constexpr std::size_t kSize = 4096;
 
   StopRecordFile() = default;
-  ~StopRecordFile() {
-    if (descriptor_ >= 0) {
-      close(descriptor_);
-    }
-  }
   StopRecordFile(const StopRecordFile&) = delete;
   StopRecordFile& operator=(const StopRecordFile&) = delete;
 
-  // Creates or reuses `name` in `directory`, and replaces its content with
-  // `running`, the record that stands until the service says otherwise. A
-  // service that dies before Finish leaves exactly this record behind. False
-  // when the file cannot be opened, written or synced.
-  [[nodiscard]] bool Open(const int directory,
+  [[nodiscard]] bool Open(const EvidenceNativeHandle directory,
                           const std::string& name,
                           const std::string& running) {
-    if (descriptor_ >= 0) {
+    if (IsOpen()) {
       return false;
     }
-    descriptor_ = EvidenceGuard::OpenFile(directory, name, O_WRONLY | O_CREAT);
-    if (descriptor_ < 0) {
+    file_.Open(EvidenceGuard::OpenFile(directory, name, EvidenceOpenMode::kWriteCreate), true);
+    if (!file_ || !file_.Truncate(kSize) || !Write(running) ||
+        DurableSync(file_.Descriptor(), false) == SyncLevel::kFailed) {
+      file_.close();
       return false;
     }
-    if (ftruncate(descriptor_, static_cast<off_t>(kSize)) != 0 || !Write(running) ||
-        DurableSync(descriptor_, false) == SyncLevel::kFailed) {
-      close(descriptor_);
-      descriptor_ = -1;
-      return false;
-    }
-    // The directory entry too: a record nobody can find says nothing.
-    return fsync(directory) == 0;
+    return SyncEvidenceDirectory(directory);
   }
 
-  // Replaces the content with `record` and flushes it. `full` asks the drive,
-  // once, at the end. False when the record is too large or a write or sync
-  // failed; errno then names the failure.
   [[nodiscard]] bool Finish(const std::string& record, const bool full) noexcept {
-    return descriptor_ >= 0 && Write(record) &&
-           DurableSync(descriptor_, full) != SyncLevel::kFailed;
+    return IsOpen() && Write(record) &&
+           DurableSync(file_.Descriptor(), full) != SyncLevel::kFailed;
   }
 
-  [[nodiscard]] bool IsOpen() const noexcept { return descriptor_ >= 0; }
+  [[nodiscard]] bool IsOpen() const noexcept {
+    return file_.Descriptor() != kInvalidEvidenceHandle;
+  }
 
-  // What an earlier run left in `name`, read before Open replaces it: the text
-  // of one regular file the current user owns, at most kSize bytes, never
-  // through a link. Empty when there is none or it is not safe to read. A
-  // restarted service reads it so the evidence an earlier run left (streams it
-  // was killed holding) is carried into the new record instead of erased.
-  [[nodiscard]] static std::string ReadEarlier(const int directory, const std::string& name) {
-    const int descriptor = EvidenceGuard::OpenFile(directory, name, O_RDONLY);
-    if (descriptor < 0) {
+  [[nodiscard]] static std::string ReadEarlier(const EvidenceNativeHandle directory,
+                                               const std::string& name) {
+    EvidenceFile file;
+    file.Open(EvidenceGuard::OpenFile(directory, name, EvidenceOpenMode::kReadOnly), false);
+    if (!file) {
       return {};
     }
-    std::string text(kSize, '\0');
-    std::size_t length = 0;
-    while (length < text.size()) {
-      const ssize_t count = read(descriptor, text.data() + length, text.size() - length);
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      if (count <= 0) {
-        break;
-      }
-      length += static_cast<std::size_t>(count);
+    std::uint64_t file_size = 0;
+    if (!file.Size(file_size)) {
+      return {};
     }
-    close(descriptor);
-    text.resize(length);
+    const std::size_t length =
+        static_cast<std::size_t>(std::min<std::uint64_t>(file_size, kSize));
+    std::string text(length, '\0');
+    if (!file.ReadAt(std::as_writable_bytes(std::span(text)), 0)) {
+      return {};
+    }
     return text;
   }
 
-  // The whole number after `"key":` inside the object named `group` of a
-  // record this writer made. False when the group or the key is absent or the
-  // value is not digits: a reader never invents a zero for a count it cannot
-  // find.
   [[nodiscard]] static bool FindCount(const std::string_view record,
                                       const std::string_view group,
                                       const std::string_view key,
@@ -244,26 +244,16 @@ class StopRecordFile final {
       errno = EFBIG;
       return false;
     }
-    std::array<char, kSize> block;
-    block.fill(' ');
-    std::memcpy(block.data(), record.data(), record.size());
-    block[kSize - 1] = '\n';
-    std::size_t written = 0;
-    while (written < block.size()) {
-      const ssize_t count = pwrite(descriptor_, block.data() + written, block.size() - written,
-                                   static_cast<off_t>(written));
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      if (count <= 0) {
-        return false;
-      }
-      written += static_cast<std::size_t>(count);
+    std::array<std::byte, kSize> block{};
+    block.fill(std::byte{' '});
+    if (!record.empty()) {
+      std::memcpy(block.data(), record.data(), record.size());
     }
-    return true;
+    block[kSize - 1] = std::byte{'\n'};
+    return file_.WriteAt(block, 0);
   }
 
-  int descriptor_ = -1;
+  EvidenceFile file_;
 };
 
 }  // namespace reb::services

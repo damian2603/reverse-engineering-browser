@@ -1,6 +1,10 @@
 #ifndef REB_EVIDENCE_GUARD_HPP_
 #define REB_EVIDENCE_GUARD_HPP_
 
+#if defined(_WIN32)
+#include "reb/evidence_guard_windows.hpp"
+#else
+
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -11,12 +15,19 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <span>
 #include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
 
 namespace reb {
+
+using EvidenceNativeHandle = int;
+inline constexpr EvidenceNativeHandle kInvalidEvidenceHandle = -1;
+
+enum class EvidenceOpenMode { kReadOnly, kWriteCreate, kWriteAppend };
 
 // Cooperative store ownership, not authentication or protection from another
 // same-user program. The immutable guard must never be removed or replaced.
@@ -93,7 +104,7 @@ class EvidenceGuard final {
     return true;
   }
 
-  [[nodiscard]] int Directory() const noexcept { return directory_; }
+  [[nodiscard]] EvidenceNativeHandle Directory() const noexcept { return directory_; }
   [[nodiscard]] static bool SafeName(const std::string_view name) noexcept {
     return !name.empty() && name != "." && name != ".." && name.find('/') == std::string_view::npos;
   }
@@ -103,6 +114,24 @@ class EvidenceGuard final {
   }
   // Do not pass O_TRUNC: validation must precede the first mutation. The caller
   // owns the returned descriptor and all I/O remains anchored to this inode.
+  [[nodiscard]] static int OpenFile(const int directory,
+                                    const std::string& name,
+                                    const EvidenceOpenMode mode) noexcept {
+    int flags = O_RDONLY;
+    switch (mode) {
+      case EvidenceOpenMode::kReadOnly:
+        flags = O_RDONLY;
+        break;
+      case EvidenceOpenMode::kWriteCreate:
+        flags = O_WRONLY | O_CREAT;
+        break;
+      case EvidenceOpenMode::kWriteAppend:
+        flags = O_WRONLY | O_APPEND | O_CREAT;
+        break;
+    }
+    return OpenFile(directory, name, flags);
+  }
+
   [[nodiscard]] static int OpenFile(const int directory,
                                     const std::string& name,
                                     const int flags) noexcept {
@@ -168,6 +197,92 @@ class EvidenceFileBuffer final : public std::streambuf {
   // The errno of the first write that failed, else 0. A stream's failbit says
   // a write failed; this says why, for the reason a service records.
   [[nodiscard]] int LastError() const noexcept { return last_error_; }
+  [[nodiscard]] bool Truncate(const std::uint64_t size) noexcept {
+    if (descriptor_ < 0) {
+      errno = EBADF;
+      return false;
+    }
+    if (size > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+      errno = EINVAL;
+      return false;
+    }
+    if (sync() != 0) {
+      return false;
+    }
+    return ftruncate(descriptor_, static_cast<off_t>(size)) == 0;
+  }
+  [[nodiscard]] bool Size(std::uint64_t& size) const noexcept {
+    struct stat metadata {};
+    if (descriptor_ < 0 || fstat(descriptor_, &metadata) != 0 || metadata.st_size < 0) {
+      return false;
+    }
+    size = static_cast<std::uint64_t>(metadata.st_size);
+    return true;
+  }
+  [[nodiscard]] bool ReadAt(const std::span<std::byte> output,
+                            const std::uint64_t offset) const noexcept {
+    const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+    if (descriptor_ < 0 || offset > maximum || output.size() > maximum - offset) {
+      errno = EINVAL;
+      return false;
+    }
+    std::size_t done = 0;
+    while (done < output.size()) {
+      const ssize_t count = pread(descriptor_, output.data() + done, output.size() - done,
+                                  static_cast<off_t>(offset + done));
+      if (count < 0 && errno == EINTR) {
+        continue;
+      }
+      if (count <= 0) {
+        if (count == 0) errno = EIO;
+        return false;
+      }
+      done += static_cast<std::size_t>(count);
+    }
+    return true;
+  }
+  [[nodiscard]] bool WriteAt(const std::span<const std::byte> input,
+                             const std::uint64_t offset) noexcept {
+    if (descriptor_ < 0) {
+      errno = EBADF;
+      return false;
+    }
+    const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > maximum || input.size() > maximum - offset) {
+      errno = EINVAL;
+      return false;
+    }
+    if (sync() != 0) {
+      return false;
+    }
+    std::size_t done = 0;
+    while (done < input.size()) {
+      const ssize_t count = pwrite(descriptor_, input.data() + done, input.size() - done,
+                                   static_cast<off_t>(offset + done));
+      if (count < 0 && errno == EINTR) {
+        continue;
+      }
+      if (count <= 0) {
+        if (count == 0) errno = EIO;
+        return false;
+      }
+      done += static_cast<std::size_t>(count);
+    }
+    return true;
+  }
+  [[nodiscard]] bool Flush(const bool full) noexcept {
+    if (descriptor_ < 0 || sync() != 0) {
+      return false;
+    }
+#if defined(F_FULLFSYNC)
+    if (full && fcntl(descriptor_, F_FULLFSYNC) == 0) {
+      return true;
+    }
+#else
+    static_cast<void>(full);
+#endif
+    return fsync(descriptor_) == 0;
+  }
 
  protected:
   int sync() override {
@@ -253,6 +368,17 @@ class EvidenceFile final : public std::iostream {
   [[nodiscard]] int Descriptor() const noexcept { return buffer_.Descriptor(); }
   [[nodiscard]] bool Failed() const noexcept { return buffer_.Failed(); }
   [[nodiscard]] int LastError() const noexcept { return buffer_.LastError(); }
+  [[nodiscard]] bool Truncate(const std::uint64_t size) noexcept { return buffer_.Truncate(size); }
+  [[nodiscard]] bool Size(std::uint64_t& size) const noexcept { return buffer_.Size(size); }
+  [[nodiscard]] bool ReadAt(const std::span<std::byte> output,
+                            const std::uint64_t offset) const noexcept {
+    return buffer_.ReadAt(output, offset);
+  }
+  [[nodiscard]] bool WriteAt(const std::span<const std::byte> input,
+                             const std::uint64_t offset) noexcept {
+    return buffer_.WriteAt(input, offset);
+  }
+  [[nodiscard]] bool Flush(const bool full) noexcept { return buffer_.Flush(full); }
 
  private:
   EvidenceFileBuffer buffer_;
@@ -289,12 +415,18 @@ class EvidenceDirectory final {
     descriptor_ = fd;
     return true;
   }
-  [[nodiscard]] int Descriptor() const noexcept { return descriptor_; }
+  [[nodiscard]] EvidenceNativeHandle Descriptor() const noexcept { return descriptor_; }
 
  private:
-  int descriptor_ = -1;
+  EvidenceNativeHandle descriptor_ = kInvalidEvidenceHandle;
 };
+
+[[nodiscard]] inline bool SyncEvidenceDirectory(
+    const EvidenceNativeHandle directory) noexcept {
+  return directory >= 0 && fsync(directory) == 0;
+}
 
 }  // namespace reb
 
+#endif  // !defined(_WIN32)
 #endif  // REB_EVIDENCE_GUARD_HPP_

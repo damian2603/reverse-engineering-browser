@@ -32,6 +32,7 @@
 #include "reb/recording_ipc.hpp"
 #include "reb/recording_verify.hpp"
 #include "recording_process_support.hpp"
+#include "../services/stop_record.hpp"
 
 namespace {
 
@@ -241,6 +242,93 @@ void TestTypedLocalIpcClientConnect() {
   Check(server.WriteExact(reply, 5'000, error), "reply to typed local IPC client: " + error);
   client.join();
   Check(client_ok, client_error.empty() ? "typed local IPC client exchange" : client_error);
+}
+
+
+void TestPortableEvidenceFileApi() {
+  const TempDirectory directory("evidence-portable");
+  reb::EvidenceGuard guard;
+  Check(guard.Acquire(directory.path(), "store.lock"),
+        "portable evidence guard acquires its store lock");
+  Check(reb::SyncEvidenceDirectory(guard.Directory()),
+        "portable evidence directory sync succeeds");
+
+  const std::string file_path = directory.path() + "/events.bin";
+  const std::string alias_path = directory.path() + "/events-alias.bin";
+  reb::EvidenceFile output;
+  output.Open(reb::EvidenceGuard::OpenFile(
+                  guard.Directory(), "events.bin", reb::EvidenceOpenMode::kWriteCreate),
+              true);
+  Check(static_cast<bool>(output), "portable EvidenceFile opens a new store file");
+  output << "partial-data";
+  output.flush();
+  Check(static_cast<bool>(output), "portable EvidenceFile stream writes its buffered data");
+  Check(output.Truncate(0), "portable EvidenceFile truncates after flushing its stream buffer");
+
+  const std::array<std::byte, 6> payload = {
+      std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+      std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
+  Check(output.WriteAt(payload, 0), "portable EvidenceFile supports explicit-offset writes");
+  Check(output.Flush(true), "portable EvidenceFile flushes explicit-offset data");
+  {
+    reb::EvidenceFile live_reader;
+    live_reader.Open(reb::EvidenceGuard::OpenFile(
+                         guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly),
+                     false);
+    std::array<std::byte, 6> live_bytes{};
+    Check(live_reader && live_reader.ReadAt(live_bytes, 0) && live_bytes == payload,
+          "portable EvidenceFile allows a reader while its writer remains open");
+  }
+  std::uint64_t size = 0;
+  Check(output.Size(size) && size == payload.size(),
+        "portable EvidenceFile reports the expected size");
+  output.close();
+  Check(output.Descriptor() == reb::kInvalidEvidenceHandle,
+        "portable EvidenceFile releases the file handle on close");
+
+  Check(link(file_path.c_str(), alias_path.c_str()) == 0,
+        "create a second hardlink for the portable evidence test");
+  const int aliased = reb::EvidenceGuard::OpenFile(
+      guard.Directory(), "events-alias.bin", reb::EvidenceOpenMode::kReadOnly);
+  Check(aliased < 0, "portable EvidenceGuard rejects files with multiple hardlinks");
+  static_cast<void>(unlink(alias_path.c_str()));
+
+  reb::EvidenceFile input;
+  input.Open(reb::EvidenceGuard::OpenFile(
+                 guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly),
+             false);
+  std::array<std::byte, 6> actual{};
+  Check(input && input.ReadAt(actual, 0), "portable EvidenceFile reads bytes at an explicit offset");
+  Check(actual == payload, "portable EvidenceFile preserves the exact byte content");
+  input.close();
+
+  reb::EvidenceDirectory child;
+  Check(child.Open(guard.Directory(), "blobs"), "portable EvidenceDirectory creates a child store");
+  Check(child.Descriptor() >= 0, "portable EvidenceDirectory pins the child descriptor");
+}
+
+
+void TestPortableStopRecordFile() {
+  const TempDirectory directory("stop-record-portable");
+  reb::EvidenceGuard guard;
+  Check(guard.Acquire(directory.path(), "store.lock"),
+        "portable StopRecordFile acquires the store guard");
+  const std::string running = R"({"status":"running","stats":{"accepted":1}})";
+  const std::string stopped = R"({"status":"stopped","stats":{"accepted":7}})";
+  {
+    reb::services::StopRecordFile record;
+    Check(record.Open(guard.Directory(), "broker-stop.json", running),
+          "portable StopRecordFile writes the fixed-size running record");
+    Check(record.Finish(stopped, true),
+          "portable StopRecordFile overwrites and syncs the final record");
+  }
+  const std::string earlier =
+      reb::services::StopRecordFile::ReadEarlier(guard.Directory(), "broker-stop.json");
+  std::uint64_t accepted = 0;
+  Check(reb::services::StopRecordFile::FindCount(earlier, "stats", "accepted", accepted),
+        "portable StopRecordFile reads its earlier JSON count");
+  Check(accepted == 7,
+        "portable StopRecordFile preserves the final count and JSON representation");
 }
 
 // -- The socket a service listens on ---------------------------------------------
@@ -1569,6 +1657,8 @@ int main(const int argc, char* argv[]) {
     void (*run)();
   };
   const Step steps[] = {
+      {"portable evidence file API", TestPortableEvidenceFileApi},
+      {"portable stop record file", TestPortableStopRecordFile},
       {"typed IPC resumes partial hello and stop cancellation",
        TestTypedLocalIpcPartialHelloAndCancellation},
       {"typed IPC authenticated client connect", TestTypedLocalIpcClientConnect},

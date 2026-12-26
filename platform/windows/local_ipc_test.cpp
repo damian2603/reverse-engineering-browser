@@ -6,10 +6,13 @@
 #endif
 #include "local_ipc.hpp"
 #include "stop_signal.hpp"
+#include "reb/evidence_guard.hpp"
+#include "../../services/stop_record.hpp"
 
 #include <windows.h>
 
 #include <array>
+#include <filesystem>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -188,6 +191,159 @@ void TestInvalidPipeName() {
   Check(!NamedPipe::CreateServer(L"\\\\.\\pipe\\bad name", server, error),
         "invalid Named Pipe name was accepted");
   Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
+}
+
+
+void TestEvidenceGuardAndFiles() {
+  std::array<wchar_t, 32768> path_buffer{};
+  const DWORD path_size =
+      GetTempPathW(static_cast<DWORD>(path_buffer.size()), path_buffer.data());
+  Check(path_size > 0 && path_size < path_buffer.size(),
+        "GetTempPathW(evidence test) failed");
+  std::wstring root(path_buffer.data(), path_size);
+  if (!root.empty() && root.back() != L'\\') {
+    root.push_back(L'\\');
+  }
+  root += L"reb-evidence-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+          std::to_wstring(GetTickCount64());
+  Check(CreateDirectoryW(root.c_str(), nullptr) != FALSE,
+        "CreateDirectoryW(evidence test root) failed");
+
+  const std::wstring events_path = root + L"\\events.bin";
+  const std::wstring hardlink_path = root + L"\\events-hardlink.bin";
+  const std::wstring blobs_path = root + L"\\blobs";
+  bool events_created = false;
+  bool hardlink_created = false;
+  bool blobs_created = false;
+
+  {
+    reb::EvidenceGuard guard;
+    Check(guard.Acquire(std::filesystem::path(root), "store.lock"),
+          "EvidenceGuard acquired a private store lock");
+    Check(reb::SyncEvidenceDirectory(guard.Directory()),
+          "EvidenceGuard volume supports write-through name publication");
+
+    {
+      reb::EvidenceGuard contender;
+      Check(!contender.Acquire(std::filesystem::path(root), "store.lock"),
+            "EvidenceGuard rejects a second concurrent writer");
+    }
+
+    HANDLE raw = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kWriteCreate);
+    Check(raw != INVALID_HANDLE_VALUE, "EvidenceGuard creates a private evidence file");
+    reb::EvidenceFile output;
+    output.Open(raw, true);
+    Check(static_cast<bool>(output), "EvidenceFile accepts its owned Windows handle");
+
+    output << "partial-data";
+    output.flush();
+    Check(static_cast<bool>(output), "EvidenceFile buffered write succeeds");
+    Check(output.Flush(true), "EvidenceFile flushes buffered content to the volume");
+
+    std::uint64_t size = 0;
+    Check(output.Size(size) && size == 12, "EvidenceFile reports the exact stream size");
+    Check(output.Truncate(0), "EvidenceFile truncates only after flushing pending bytes");
+
+    const std::array<std::byte, 6> payload = {
+        std::byte{0x52}, std::byte{0x45}, std::byte{0x42},
+        std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
+    Check(output.WriteAt(payload, 0), "EvidenceFile writes bytes at an explicit offset");
+    Check(output.Flush(true), "EvidenceFile durably flushes explicit-offset writes");
+    Check(output.Size(size) && size == payload.size(),
+          "EvidenceFile size reflects the truncated-and-rewritten bytes");
+
+    HANDLE live_read_handle = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly);
+    Check(live_read_handle != INVALID_HANDLE_VALUE,
+          "EvidenceGuard allows a reader while the writer remains open");
+    reb::EvidenceFile live_reader;
+    live_reader.Open(live_read_handle, false);
+    std::array<std::byte, 6> live_bytes{};
+    Check(live_reader.ReadAt(live_bytes, 0) && live_bytes == payload,
+          "live EvidenceFile reader sees committed writer bytes");
+    live_reader.close();
+
+    output.close();
+    Check(output.Descriptor() == INVALID_HANDLE_VALUE,
+          "EvidenceFile close releases its owned Windows handle");
+    events_created = true;
+
+    Check(CreateHardLinkW(hardlink_path.c_str(), events_path.c_str(), nullptr) != FALSE,
+          "CreateHardLinkW(evidence hardlink test) succeeded");
+    hardlink_created = true;
+    HANDLE aliased = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "events-hardlink.bin", reb::EvidenceOpenMode::kReadOnly);
+    Check(aliased == INVALID_HANDLE_VALUE,
+          "EvidenceGuard rejects evidence files with more than one hard link");
+
+    HANDLE read_handle = reb::EvidenceGuard::OpenFile(
+        guard.Directory(), "events.bin", reb::EvidenceOpenMode::kReadOnly);
+    Check(read_handle != INVALID_HANDLE_VALUE,
+          "EvidenceGuard reopens the original single-link evidence file");
+    reb::EvidenceFile input;
+    input.Open(read_handle, false);
+    std::array<std::byte, 6> actual{};
+    Check(input.ReadAt(actual, 0), "EvidenceFile reads the complete file at an explicit offset");
+    Check(actual == payload, "EvidenceFile preserves evidence bytes exactly");
+    input.close();
+
+    reb::EvidenceDirectory blobs;
+    Check(blobs.Open(guard.Directory(), "blobs"),
+          "EvidenceDirectory creates and opens a private child directory");
+    Check(blobs.Descriptor() != INVALID_HANDLE_VALUE,
+          "EvidenceDirectory pins the child directory handle");
+    blobs_created = true;
+  }
+
+  if (hardlink_created) {
+    Check(DeleteFileW(hardlink_path.c_str()) != FALSE,
+          "DeleteFileW(evidence hardlink) succeeded");
+  }
+  if (events_created) {
+    Check(DeleteFileW(events_path.c_str()) != FALSE,
+          "DeleteFileW(evidence output) succeeded");
+  }
+  if (blobs_created) {
+    Check(RemoveDirectoryW(blobs_path.c_str()) != FALSE,
+          "RemoveDirectoryW(evidence child directory) succeeded");
+  }
+  Check(DeleteFileW((root + L"\\store.lock").c_str()) != FALSE,
+        "DeleteFileW(evidence guard) succeeded after lock release");
+  Check(RemoveDirectoryW(root.c_str()) != FALSE,
+        "RemoveDirectoryW(evidence root) succeeded after handles closed");
+}
+
+
+void TestPortableStopRecordFile() {
+  const std::wstring root = TestEvidenceDirectoryPath();
+  const std::string running = R"({"status":"running","stats":{"accepted":1}})";
+  const std::string stopped = R"({"status":"stopped","stats":{"accepted":7}})";
+  {
+    reb::EvidenceGuard guard;
+    Check(guard.Acquire(std::filesystem::path(root), "store.lock"),
+          "StopRecordFile obtains the store guard");
+    {
+      reb::services::StopRecordFile record;
+      Check(record.Open(guard.Directory(), "broker-stop.json", running),
+            "StopRecordFile writes the fixed-size running record");
+      Check(record.Finish(stopped, true),
+            "StopRecordFile overwrites and flushes the final record");
+    }
+
+    const std::string earlier =
+        reb::services::StopRecordFile::ReadEarlier(guard.Directory(), "broker-stop.json");
+    std::uint64_t accepted = 0;
+    Check(reb::services::StopRecordFile::FindCount(earlier, "stats", "accepted", accepted),
+          "StopRecordFile reads its earlier JSON count");
+    Check(accepted == 7, "StopRecordFile preserves the final count and JSON representation");
+  }
+  Check(DeleteFileW((root + L"\\broker-stop.json").c_str()) != FALSE,
+        "DeleteFileW(StopRecordFile) succeeded");
+  Check(DeleteFileW((root + L"\\store.lock").c_str()) != FALSE,
+        "DeleteFileW(StopRecord guard) succeeded");
+  Check(RemoveDirectoryW(root.c_str()) != FALSE,
+        "RemoveDirectoryW(StopRecord root) succeeded");
 }
 
 void TestSecureTokenFile() {
@@ -579,6 +735,8 @@ void TestAcceptTimeout() {
 
 int main() {
   TestSecureTokenFile();
+  TestEvidenceGuardAndFiles();
+  TestPortableStopRecordFile();
   TestSharedLocalIpcApi();
   TestSharedLocalIpcPartialHelloResume();
   AuthenticateCase();
