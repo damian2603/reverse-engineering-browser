@@ -63,7 +63,7 @@ const FIXES: &[Fix] = &[
                 fixed: "                bool has_unranked_parent = false;\n                for (const auto& parent : node.parent_nodes()) {\n                    if (ranks.get(parent) >= rank) {\n                        has_unranked_parent = true;\n                        break;\n                    }\n                }\n                if (has_unranked_parent) {\n                    continue;\n                }\n",
             },
             Edit {
-                upstream: "            continue_loop:\n",
+                upstream: "continue_loop:",
                 fixed: "",
             },
         ],
@@ -191,8 +191,9 @@ fn fixed(source: &Path, fix: &Fix, out: &Path) -> PathBuf {
         assert_eq!(
             text.matches(edit.upstream).count(),
             1,
-            "{} no longer holds the text build.rs fixes once; see vendor/README.md",
-            source.display()
+            "{} no longer holds the text build.rs fixes once ({:?}); see vendor/README.md",
+            source.display(),
+            edit.upstream
         );
         text = text.replacen(edit.upstream, edit.fixed, 1);
     }
