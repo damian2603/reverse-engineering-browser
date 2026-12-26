@@ -89,7 +89,9 @@ pub fn lock(session: &Path) -> Result<Option<File>> {
         } else {
             #[cfg(windows)]
             if !crate::windows_fs::is_private_directory(&folder) {
-                return Err(std::io::Error::other("replay folder is not privately owned"));
+                return Err(std::io::Error::other(
+                    "replay folder is not privately owned",
+                ));
             }
         }
 
