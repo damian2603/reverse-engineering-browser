@@ -37,8 +37,25 @@ else()
   option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
 endif()
 
+if(MSVC)
+  # Temporary diagnostic: the automation maintaining this branch cannot
+  # read Actions job logs, so surface cl.exe output as annotations.
+  # Removed once the windows-latest build is green.
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_custom_target(reb_msvc_diagnostic
+      COMMAND Python3::Interpreter
+              ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-msvc-diagnostic.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      VERBATIM)
+  endif()
+endif()
+
 function(reb_compile_options target)
   if(MSVC)
+    if(TARGET reb_msvc_diagnostic)
+      add_dependencies(${target} reb_msvc_diagnostic)
+    endif()
     # /wd4324: the wire records and the SPSC ring are alignas(64) on
     # purpose, with explicit padding the static_asserts pin down; MSVC
     # reports that deliberate padding at /W4.
