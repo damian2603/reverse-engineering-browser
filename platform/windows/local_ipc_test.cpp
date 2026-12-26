@@ -315,6 +315,21 @@ void TestEvidenceGuardAndFiles() {
 }
 
 
+std::wstring TestEvidenceDirectoryPath() {
+  std::array<wchar_t, 32768> buffer{};
+  const DWORD size = GetTempPathW(static_cast<DWORD>(buffer.size()), buffer.data());
+  Check(size > 0 && size < buffer.size(), "GetTempPathW(evidence test) failed");
+  std::wstring path(buffer.data(), size);
+  if (!path.empty() && path.back() != L'\\') {
+    path.push_back(L'\\');
+  }
+  path += L"reb-stop-record-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+          std::to_wstring(GetTickCount64());
+  Check(CreateDirectoryW(path.c_str(), nullptr) != FALSE,
+        "CreateDirectoryW(StopRecord test root) failed");
+  return path;
+}
+
 void TestPortableStopRecordFile() {
   const std::wstring root = TestEvidenceDirectoryPath();
   const std::string running = R"({"status":"running","stats":{"accepted":1}})";
