@@ -199,9 +199,9 @@ void StopSignal::SetReasonAndSignal(const StopReason reason) noexcept {
     static_cast<void>(
         InterlockedExchange(&g_stop_reason, static_cast<LONG>(StopReason::kSessionEnd)));
   } else if (reason == StopReason::kCaptureStop) {
-    static_cast<void>(InterlockedCompareExchange(
-        &g_stop_reason, static_cast<LONG>(StopReason::kCaptureStop),
-        static_cast<LONG>(StopReason::kNone)));
+    static_cast<void>(InterlockedCompareExchange(&g_stop_reason,
+                                                 static_cast<LONG>(StopReason::kCaptureStop),
+                                                 static_cast<LONG>(StopReason::kNone)));
   }
   if (event_ != nullptr) {
     static_cast<void>(SetEvent(event_));

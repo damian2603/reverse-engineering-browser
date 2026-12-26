@@ -640,10 +640,9 @@ void Drain(reb::LocalIpcConnection& connection,
   outcome.drain_attempted = true;
   outcome.drain_kind = kind;
   bool until_closed = kind == DrainKind::kSessionEnd;
-  std::uint64_t bound =
-      MonotonicTimeNs() + (until_closed                   ? DrainBoundNs(options)
-                           : kind == DrainKind::kDeadline ? kDeadlineEndBoundNs
-                                                          : kCaptureStopBoundNs);
+  std::uint64_t bound = MonotonicTimeNs() + (until_closed                   ? DrainBoundNs(options)
+                                             : kind == DrainKind::kDeadline ? kDeadlineEndBoundNs
+                                                                            : kCaptureStopBoundNs);
   const auto upgrade_to_session_end = [&]() {
     if (kind == DrainKind::kCaptureStop &&
         reb::services::StopSignal::Reason() == reb::services::StopReason::kSessionEnd) {

@@ -716,8 +716,8 @@ void TestNamedStopEventReasons() {
     Check(end_sender != nullptr, "same-user process can open session-end after capture-stop");
     Check(SetEvent(end_sender) != FALSE,
           "external session-end request can escalate an earlier capture-stop");
-    for (int attempt = 0;
-         attempt < 1'000 && stop.reason() != reb::windows::StopReason::kSessionEnd; ++attempt) {
+    for (int attempt = 0; attempt < 1'000 && stop.reason() != reb::windows::StopReason::kSessionEnd;
+         ++attempt) {
       Sleep(1);
     }
     Check(stop.reason() == reb::windows::StopReason::kSessionEnd,
