@@ -1,0 +1,80 @@
+name: Windows
+
+# The native Windows route for the standalone C++ core and services:
+# CMake + MSVC build, the portable C++ tests, and an end-to-end run of the
+# broker and artifact receiver over named pipes. The full product (Rust
+# backend, Origin Trace host, instrumented Brave) is not ported yet, so
+# this workflow proves only the boundary
+# docs/development/windows-linux-build.md describes. Path filters keep it
+# off diffs that cannot affect that boundary; the file lists itself so a
+# workflow edit is always exercised.
+
+on:
+  push:
+    branches:
+      - main
+      - windows-port-jaga
+    paths:
+      - ".github/workflows/windows.yml"
+      - "CMakeLists.txt"
+      - "apps/reb-artifact-producer/**"
+      - "apps/reb-decoder/**"
+      - "apps/reb-event-producer/**"
+      - "docs/development/windows-linux-build.md"
+      - "include/reb/**"
+      - "services/artifact-receiver/**"
+      - "services/event-broker/**"
+      - "services/*.hpp"
+      - "src/capture/**"
+      - "src/evidence/**"
+      - "src/transport/**"
+      - "tests/*_test.cpp"
+      - "tests/windows_e2e.py"
+  pull_request:
+    paths:
+      - ".github/workflows/windows.yml"
+      - "CMakeLists.txt"
+      - "apps/reb-artifact-producer/**"
+      - "apps/reb-decoder/**"
+      - "apps/reb-event-producer/**"
+      - "docs/development/windows-linux-build.md"
+      - "include/reb/**"
+      - "services/artifact-receiver/**"
+      - "services/event-broker/**"
+      - "services/*.hpp"
+      - "src/capture/**"
+      - "src/evidence/**"
+      - "src/transport/**"
+      - "tests/*_test.cpp"
+      - "tests/windows_e2e.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: test (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure the native Windows build
+        run: cmake -S . -B build-windows -A x64
+
+      - name: Build the core, services, producers and tests
+        run: cmake --build build-windows --config Release --parallel
+
+      - name: Run the portable C++ tests
+        run: ctest --test-dir build-windows -C Release --output-on-failure
+
+      - name: Run the broker and artifact receiver end to end
+        run: python tests/windows_e2e.py build-windows/Release
