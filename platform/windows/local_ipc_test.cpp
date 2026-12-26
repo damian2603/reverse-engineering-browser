@@ -10,6 +10,7 @@
 #include "stop_signal.hpp"
 
 #include <windows.h>
+#include <sddl.h>
 
 #include <array>
 #include <atomic>
@@ -193,19 +194,45 @@ void TestInvalidPipeName() {
   Check(!server.valid(), "invalid endpoint unexpectedly created a pipe");
 }
 
-void TestEvidenceGuardAndFiles() {
-  std::array<wchar_t, 32768> path_buffer{};
-  const DWORD path_size = GetTempPathW(static_cast<DWORD>(path_buffer.size()), path_buffer.data());
-  Check(path_size > 0 && path_size < path_buffer.size(), "GetTempPathW(evidence test) failed");
-  std::wstring root(path_buffer.data(), path_size);
-  if (!root.empty() && root.back() != L'\\') {
-    root.push_back(L'\\');
+std::wstring TestEvidenceDirectoryPath() {
+  std::array<wchar_t, 32768> buffer{};
+  const DWORD size = GetTempPathW(static_cast<DWORD>(buffer.size()), buffer.data());
+  Check(size > 0 && size < buffer.size(), "GetTempPathW(evidence test) failed");
+  std::wstring path(buffer.data(), size);
+  if (!path.empty() && path.back() != L'\\') {
+    path.push_back(L'\\');
   }
-  root += L"reb-evidence-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+  path += L"reb-evidence-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
           std::to_wstring(GetTickCount64());
-  Check(CreateDirectoryW(root.c_str(), nullptr) != FALSE,
-        "CreateDirectoryW(evidence test root) failed");
 
+  std::wstring sid;
+  std::string sid_error;
+  Check(reb::windows::CurrentUserSid(sid, sid_error),
+        sid_error.empty() ? "CurrentUserSid(evidence test) failed" : sid_error.c_str());
+  const std::wstring sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")";
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr) != FALSE,
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW(evidence test) failed");
+
+  SECURITY_ATTRIBUTES security{};
+  security.nLength = static_cast<DWORD>(sizeof(security));
+  security.lpSecurityDescriptor = descriptor;
+  security.bInheritHandle = FALSE;
+  const BOOL created = CreateDirectoryW(path.c_str(), &security);
+  const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
+  if (descriptor != nullptr) {
+    (void)LocalFree(descriptor);
+  }
+  Check(created != FALSE, "CreateDirectoryW(private evidence test root) failed");
+  if (!created) {
+    SetLastError(create_error);
+  }
+  return path;
+}
+
+void TestEvidenceGuardAndFiles() {
+  const std::wstring root = TestEvidenceDirectoryPath();
   const std::wstring events_path = root + L"\\events.bin";
   const std::wstring hardlink_path = root + L"\\events-hardlink.bin";
   const std::wstring blobs_path = root + L"\\blobs";
@@ -215,8 +242,12 @@ void TestEvidenceGuardAndFiles() {
 
   {
     reb::EvidenceGuard guard;
-    Check(guard.Acquire(std::filesystem::path(root), "store.lock"),
-          "EvidenceGuard acquired a private store lock");
+    const bool acquired =
+        guard.Acquire(std::filesystem::path(root), "store.lock");
+    const std::string acquire_detail =
+        "EvidenceGuard acquired a private store lock (errno=" + std::to_string(errno) +
+        ", win32=" + std::to_string(GetLastError()) + ")";
+    Check(acquired, acquire_detail.c_str());
     Check(reb::SyncEvidenceDirectory(guard.Directory()),
           "EvidenceGuard volume supports write-through name publication");
 
@@ -306,21 +337,6 @@ void TestEvidenceGuardAndFiles() {
         "DeleteFileW(evidence guard) succeeded after lock release");
   Check(RemoveDirectoryW(root.c_str()) != FALSE,
         "RemoveDirectoryW(evidence root) succeeded after handles closed");
-}
-
-std::wstring TestEvidenceDirectoryPath() {
-  std::array<wchar_t, 32768> buffer{};
-  const DWORD size = GetTempPathW(static_cast<DWORD>(buffer.size()), buffer.data());
-  Check(size > 0 && size < buffer.size(), "GetTempPathW(evidence test) failed");
-  std::wstring path(buffer.data(), size);
-  if (!path.empty() && path.back() != L'\\') {
-    path.push_back(L'\\');
-  }
-  path += L"reb-stop-record-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-          std::to_wstring(GetTickCount64());
-  Check(CreateDirectoryW(path.c_str(), nullptr) != FALSE,
-        "CreateDirectoryW(StopRecord test root) failed");
-  return path;
 }
 
 void TestPortableStopRecordFile() {
