@@ -163,9 +163,8 @@ impl LiveBrowser {
             .collect();
         let mut after = std::ptr::null_mut();
         loop {
-            let window = unsafe {
-                FindWindowExW(HWND_MESSAGE, after, class.as_ptr(), std::ptr::null())
-            };
+            let window =
+                unsafe { FindWindowExW(HWND_MESSAGE, after, class.as_ptr(), std::ptr::null()) };
             if window.is_null() {
                 return None;
             }
@@ -973,10 +972,10 @@ fn replace_wasm_budget_file(temporary: &Path, destination: &Path) -> Result<()> 
         )
     } == 0
     {
-        return Err(Error::conflict(
-            "The Wasm sample-budget reset file could not be updated.",
-        )
-        .with_code(Code::DependencyUnavailable));
+        return Err(
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable),
+        );
     }
     Ok(())
 }
