@@ -542,7 +542,11 @@ int ListenOnLocalSocket(const std::string& path, std::string& error) {
   // The listener descriptor itself is a placeholder event; the pipe instance
   // a client will take lives in the registry until AcceptLocalIpc hands it
   // over and arms the next one.
-  const HANDLE placeholder = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  // A CRT descriptor can only wrap a file, pipe or device handle, so the
+  // placeholder is the NUL device rather than an event.
+  const HANDLE placeholder =
+      CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   const int descriptor =
       placeholder == nullptr
           ? -1

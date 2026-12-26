@@ -39,6 +39,7 @@
 #include <type_traits>
 #include <vector>
 #if defined(_WIN32)
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -64,6 +65,10 @@ namespace evidence_detail {
 struct RegisteredPath final {
   std::wstring path;
   bool directory = false;
+  // Set only for synthetic descriptors (see WrapHandle): the Win32 handle
+  // itself, which no CRT descriptor wraps.
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  bool synthetic = false;
 };
 
 inline std::mutex& RegistryMutex() {
@@ -76,9 +81,13 @@ inline std::unordered_map<int, RegisteredPath>& Registry() {
   return registry;
 }
 
-inline void RegisterDescriptor(const int descriptor, std::wstring path, const bool directory) {
+inline void RegisterDescriptor(const int descriptor,
+                               std::wstring path,
+                               const bool directory,
+                               const HANDLE handle = INVALID_HANDLE_VALUE,
+                               const bool synthetic = false) {
   const std::lock_guard<std::mutex> lock(RegistryMutex());
-  Registry()[descriptor] = RegisteredPath{std::move(path), directory};
+  Registry()[descriptor] = RegisteredPath{std::move(path), directory, handle, synthetic};
 }
 
 inline bool LookupDescriptor(const int descriptor, RegisteredPath& entry) {
@@ -97,19 +106,29 @@ inline void UnregisterDescriptor(const int descriptor) {
 }
 
 inline HANDLE HandleFromDescriptor(const int descriptor) noexcept {
+  RegisteredPath entry;
+  if (LookupDescriptor(descriptor, entry) && entry.synthetic) {
+    return entry.handle;
+  }
   const std::intptr_t handle = _get_osfhandle(descriptor);
   return handle == -1 ? INVALID_HANDLE_VALUE : reinterpret_cast<HANDLE>(handle);
 }
 
 inline int WrapHandle(const HANDLE handle, std::wstring path, const bool directory) {
   const int descriptor = _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_BINARY);
-  if (descriptor < 0) {
-    CloseHandle(handle);
-    errno = EIO;
-    return -1;
+  if (descriptor >= 0) {
+    RegisterDescriptor(descriptor, std::move(path), directory);
+    return descriptor;
   }
-  RegisterDescriptor(descriptor, std::move(path), directory);
-  return descriptor;
+  // The CRT only wraps file, pipe and device handles; a directory handle
+  // is refused with ERROR_INVALID_HANDLE. Directories are never read or
+  // written through the descriptor, only looked up in the registry and
+  // closed, so give them a synthetic descriptor far above any CRT range
+  // and keep the handle in the registry.
+  static std::atomic<int> next_synthetic{1 << 28};
+  const int synthetic = next_synthetic.fetch_add(1);
+  RegisterDescriptor(synthetic, std::move(path), directory, handle, true);
+  return synthetic;
 }
 
 inline void SetErrnoFromWin32(const DWORD error) noexcept {
@@ -420,7 +439,12 @@ struct EvidenceEntryInfo final {
 
 [[nodiscard]] inline bool CloseEvidenceDescriptor(const int descriptor) noexcept {
 #if defined(_WIN32)
+  evidence_detail::RegisteredPath entry;
+  const bool registered = evidence_detail::LookupDescriptor(descriptor, entry);
   evidence_detail::UnregisterDescriptor(descriptor);
+  if (registered && entry.synthetic) {
+    return CloseHandle(entry.handle) != FALSE;
+  }
   return _close(descriptor) == 0;
 #else
   return close(descriptor) == 0;
