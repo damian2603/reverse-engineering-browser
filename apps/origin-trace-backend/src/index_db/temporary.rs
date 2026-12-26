@@ -11,13 +11,14 @@
 //! says nothing about its owner. It is removed when it holds the files of an
 //! index and nothing else, none of them changed for a day, and no process has
 //! the index open, which SQLite's own locks on it tell.
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+};
 use std::{
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, File, OpenOptions},
     io::{ErrorKind, Result},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -53,13 +54,21 @@ impl Folder {
 
     fn new_in(root: &Path) -> Result<Self> {
         let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(root)?;
-        fs::set_permissions(folder.path(), Permissions::from_mode(0o700))?;
+        #[cfg(unix)]
+        fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))?;
+        #[cfg(windows)]
+        crate::windows_platform::set_private_security(folder.path())?;
         let named = folder.path().join("owner.new");
+        #[cfg(unix)]
         let owner = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&named)?;
+        #[cfg(windows)]
+        let owner = crate::windows_platform::create_new_private_file(&named, false)?;
+        #[cfg(not(any(unix, windows)))]
+        let owner = OpenOptions::new().write(true).create_new(true).open(&named)?;
         // Without locks nobody could tell later that it is abandoned.
         if owner.try_lock().is_ok() {
             fs::rename(named, folder.path().join(OWNED))?;
@@ -103,15 +112,38 @@ fn remove_unowned(folder: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         metadata => metadata?,
     };
+    #[cfg(unix)]
     if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
         return Ok(());
     }
-    let named = folder.join(OWNED);
-    let owner = match OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&named)
+    #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
+        let Ok(dir) = crate::windows_platform::open_dir_nofollow(folder) else {
+            return Ok(());
+        };
+        let Ok(info) = crate::windows_platform::handle_info(&dir) else {
+            return Ok(());
+        };
+        if !info.is_dir()
+            || info.is_reparse_point()
+            || !crate::windows_platform::validate_handle_security(dir.as_raw_handle(), false, true)
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let named = folder.join(OWNED);
+    let mut owner_options = OpenOptions::new();
+    owner_options.write(true);
+    #[cfg(unix)]
+    owner_options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    crate::windows_platform::no_reparse(&mut owner_options);
+    let owner = match owner_options.open(&named) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return remove_unmarked(folder, metadata.modified()?);
         }
@@ -122,9 +154,27 @@ fn remove_unowned(folder: &Path) -> Result<()> {
     }
     // Another process may have removed the folder before the lock was free, and
     // a new one may have its name: this lock is then not the one in it.
-    let (locked, held) = (owner.metadata()?, named.symlink_metadata());
-    if !held.is_ok_and(|held| (held.dev(), held.ino()) == (locked.dev(), locked.ino())) {
-        return Ok(());
+    #[cfg(unix)]
+    {
+        let (locked, held) = (owner.metadata()?, named.symlink_metadata());
+        if !held.is_ok_and(|held| (held.dev(), held.ino()) == (locked.dev(), locked.ino())) {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok(locked) = crate::windows_platform::handle_info(&owner) else {
+            return Ok(());
+        };
+        let Ok(held_file) = crate::windows_platform::open_file_nofollow(&named, false) else {
+            return Ok(());
+        };
+        let Ok(held) = crate::windows_platform::handle_info(&held_file) else {
+            return Ok(());
+        };
+        if (held.volume, held.file_index) != (locked.volume, locked.file_index) {
+            return Ok(());
+        }
     }
     remove_files(folder)
 }
@@ -163,20 +213,40 @@ fn remove_unmarked(folder: &Path, mut changed: SystemTime) -> Result<()> {
 /// open in SQLite's write-ahead mode holds a shared one in it, and one in its
 /// `-shm` file, for as long as it is open.
 fn in_use(file: &Path) -> Result<bool> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(file)?;
-    // The lock that nobody else may hold any of the file for, asked for and not
-    // taken.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as _;
-    lock.l_whence = libc::SEEK_SET as _;
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(file)?;
+        // The lock that nobody else may hold any of the file for, asked for and not
+        // taken.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
     }
-    Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
+    #[cfg(windows)]
+    {
+        let file = crate::windows_platform::open_file_nofollow(file, true)?;
+        match crate::windows_platform::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let _ = crate::windows_platform::unlock(&file);
+                Ok(false)
+            }
+            Err(error) if crate::windows_platform::is_lock_contention(&error) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
+    }
 }
 
 fn remove_files(folder: &Path) -> Result<()> {
@@ -189,7 +259,8 @@ fn remove_files(folder: &Path) -> Result<()> {
     fs::remove_dir(folder)
 }
 
-#[cfg(test)]
+// Uses POSIX symlinks and PermissionsExt to test abandoned temp-folder cleanup.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{

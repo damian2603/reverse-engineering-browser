@@ -1,5 +1,6 @@
 //! Containment of the `--graph-layout-worker` process: no core dump, and a
 //! watchdog that ends it at the resident memory limit.
+#![cfg(unix)]
 use super::{MEMORY, MEMORY_EXIT};
 use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 

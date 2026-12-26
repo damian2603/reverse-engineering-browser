@@ -41,10 +41,12 @@ use refusals::{
 use running::RunningSlot;
 use serde_json::{Value, json};
 use session::{ConsoleDir, Session};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
-    io::Read,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, atomic::AtomicBool},
@@ -608,7 +610,15 @@ impl Inner {
         // authenticated wire connection. Requests and handles from before Stop
         // cannot become valid again after reconnecting to the capture browser.
         let mut random = [0u8; 8];
+        #[cfg(unix)]
         std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        #[cfg(windows)]
+        crate::windows_platform::random_bytes(&mut random)?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(
+            Error::new(503, "Secure random generator unavailable on this platform")
+                .with_code(Code::DependencyUnavailable),
+        );
         let next = u64::from_le_bytes(random).max(1).to_string();
         if next == session.id {
             return Err(Error::conflict("Console identity collision; connect again"));
@@ -624,10 +634,21 @@ impl Inner {
         Ok((*session, listing))
     }
     async fn launch(&self, address: &str, document_start: bool) -> Result<Session> {
+        #[cfg(unix)]
         let directory = tempfile::Builder::new()
             .prefix("reb-console.")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")?;
+        #[cfg(windows)]
+        let directory = {
+            let dir = tempfile::Builder::new()
+                .prefix("reb-console.")
+                .tempdir_in(std::env::temp_dir())?;
+            crate::windows_platform::set_private_security(dir.path())?;
+            dir
+        };
+        #[cfg(not(any(unix, windows)))]
+        let directory = tempfile::Builder::new().prefix("reb-console.").tempdir()?;
         let bridge = self.spawn_bridge(directory.path()).await?;
         let mut browser = Command::new(self.browser.as_ref().unwrap());
         browser

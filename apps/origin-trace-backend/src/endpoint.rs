@@ -50,7 +50,16 @@ pub fn has_live_publisher(file: &File) -> bool {
         // without locks decides nothing.
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if crate::windows_platform::try_lock_shared(file).is_ok() {
+            let _ = crate::windows_platform::unlock(file);
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         true
@@ -67,14 +76,23 @@ fn parent(path: &Path) -> &Path {
 struct Serialized(File);
 impl Serialized {
     fn acquire(directory: &Path) -> io::Result<Self> {
-        let directory = File::open(directory)?;
         #[cfg(unix)]
-        {
+        let directory = {
             use std::os::fd::AsRawFd;
+            let directory = File::open(directory)?;
             if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-        }
+            directory
+        };
+        #[cfg(windows)]
+        let directory = {
+            let directory = crate::windows_platform::open_dir_nofollow(directory)?;
+            crate::windows_platform::lock_exclusive(&directory)?;
+            directory
+        };
+        #[cfg(not(any(unix, windows)))]
+        let directory = File::open(directory)?;
         Ok(Self(directory))
     }
 }
@@ -101,10 +119,18 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
             return Err(io::Error::last_os_error());
         }
     }
+    #[cfg(windows)]
+    {
+        crate::windows_platform::set_private_security(temporary.path())?;
+        crate::windows_platform::try_lock_exclusive(temporary.as_file())?;
+    }
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     let file = temporary.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
     serialized.0.sync_all()?;
+    #[cfg(windows)]
+    let _ = &serialized;
     Ok(Published {
         path: path.to_owned(),
         file,
@@ -129,7 +155,21 @@ fn is_same_file(path: &Path, file: &File) -> bool {
         use std::os::unix::fs::MetadataExt;
         entry.dev() == own.dev() && entry.ino() == own.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = entry;
+        let Ok(candidate) = crate::windows_platform::open_file_nofollow(path, false) else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (
+            crate::windows_platform::handle_info(&candidate),
+            crate::windows_platform::handle_info(file),
+        ) else {
+            return false;
+        };
+        a.volume == b.volume && a.file_index == b.file_index
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         entry.len() == own.len() && entry.modified().ok() == own.modified().ok()
     }

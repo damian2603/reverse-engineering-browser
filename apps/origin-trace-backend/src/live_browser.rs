@@ -11,8 +11,9 @@ use crate::{
 };
 use base64::Engine;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::{
-    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -278,7 +279,12 @@ impl LiveBrowser {
                 .spawn()?;
             match tokio::time::timeout_at(deadline, relay.wait()).await {
                 Ok(Ok(status)) if status.success() => break,
+                #[cfg(unix)]
                 Ok(Ok(status)) if status.signal().is_some() && launches < RELAY_LAUNCHES => {
+                    launches += 1;
+                }
+                #[cfg(not(unix))]
+                Ok(Ok(status)) if !status.success() && launches < RELAY_LAUNCHES => {
                     launches += 1;
                 }
                 Ok(Ok(_)) | Ok(Err(_)) => {
@@ -825,14 +831,34 @@ fn counted_after(path: &Path, cursor: u64, counts: impl Fn(&Value) -> bool) -> R
 pub fn bump_wasm_budget_reset(path: &Path) -> Result<u64> {
     let lock_path = path.with_extension("lock");
     let lock = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&lock_path)
+        };
+        #[cfg(windows)]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            crate::windows_platform::no_reparse(&mut options);
+            let file = options.open(&lock_path);
+            if file.is_ok() {
+                let _ = crate::windows_platform::set_private_security(&lock_path);
+            }
+            file
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|_| {
+            .open(&lock_path);
+        file.map_err(|_| {
                 Error::conflict("The Wasm sample-budget reset file could not be updated.")
                     .with_code(Code::DependencyUnavailable)
             })?
@@ -859,14 +885,45 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
     let temporary = path.with_extension("tmp");
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temporary)
+        }
+        .map_err(|_| {
+            unlock_wasm_budget_reset(&lock);
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable)
+        })?;
+        #[cfg(windows)]
+        let mut file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            crate::windows_platform::no_reparse(&mut options);
+            let file = options.open(&temporary);
+            if file.is_ok() {
+                let _ = crate::windows_platform::set_private_security(&temporary);
+            }
+            file
+        }
+        .map_err(|_| {
+            unlock_wasm_budget_reset(&lock);
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable)
+        })?;
+        #[cfg(not(any(unix, windows)))]
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .mode(0o600)
             .open(&temporary)
             .map_err(|_| {
+                unlock_wasm_budget_reset(&lock);
                 Error::conflict("The Wasm sample-budget reset file could not be updated.")
                     .with_code(Code::DependencyUnavailable)
             })?;
@@ -887,12 +944,30 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
 }
 
 fn lock_wasm_budget_reset(file: &std::fs::File) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // Blocking is safe: each critical section is one small read and rename.
-    let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if status == 0 {
-        Ok(())
-    } else {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Blocking is safe: each critical section is one small read and rename.
+        let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(
+                Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                    .with_code(Code::DependencyUnavailable),
+            )
+        }
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_platform::lock_exclusive(file).map_err(|_| {
+            Error::conflict("The Wasm sample-budget reset file could not be updated.")
+                .with_code(Code::DependencyUnavailable)
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
         Err(
             Error::conflict("The Wasm sample-budget reset file could not be updated.")
                 .with_code(Code::DependencyUnavailable),
@@ -901,8 +976,17 @@ fn lock_wasm_budget_reset(file: &std::fs::File) -> Result<()> {
 }
 
 fn unlock_wasm_budget_reset(file: &std::fs::File) {
-    use std::os::unix::io::AsRawFd;
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::windows_platform::unlock(file);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
 }
 
 fn parse_wasm_budget_generation(text: &str) -> Option<u64> {
@@ -919,7 +1003,11 @@ fn alive(pid: i32) -> bool {
     {
         unsafe { libc::kill(pid, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows_platform::process_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false

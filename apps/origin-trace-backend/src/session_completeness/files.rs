@@ -185,8 +185,23 @@ pub fn writer_active(lock: &Path) -> Option<bool> {
     (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(true)
 }
 
-#[cfg(not(unix))]
-pub(super) fn writer_active(_lock: &Path) -> Option<bool> {
+#[cfg(windows)]
+pub fn writer_active(lock: &Path) -> Option<bool> {
+    let file = crate::windows_platform::open_file_nofollow(lock, false).ok()?;
+    let info = crate::windows_platform::handle_info(&file).ok()?;
+    if !info.is_regular() {
+        return None;
+    }
+    if crate::windows_platform::try_lock_shared(&file).is_ok() {
+        let _ = crate::windows_platform::unlock(&file);
+        return Some(false);
+    }
+    let error = std::io::Error::last_os_error();
+    crate::windows_platform::is_lock_contention(&error).then_some(true)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn writer_active(_lock: &Path) -> Option<bool> {
     None
 }
 
@@ -307,6 +322,7 @@ pub fn journal_clear(store: &Path, entry: &Value) -> std::io::Result<()> {
     durable(&file)?;
     // The directory entry of a new journal must survive too.
     if let Some(parent) = path.parent() {
+        #[cfg(unix)]
         durable(&File::open(parent)?)?;
     }
     Ok(())
@@ -325,7 +341,7 @@ fn durable(file: &File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;

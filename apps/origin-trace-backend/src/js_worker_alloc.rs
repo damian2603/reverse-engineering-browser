@@ -16,14 +16,17 @@ pub(crate) const REFUSED: &[u8; 8] = b"REBJSOOM";
 /// Drop inherited capabilities before reading any artifact. The worker needs
 /// only its three anonymous pipes, memory, and the already loaded executable.
 pub(crate) fn contain() -> std::io::Result<()> {
-    let descriptors = std::fs::read_dir("/dev/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|fd| *fd > 2)
-        .collect::<Vec<_>>();
-    for fd in descriptors {
-        // SAFETY: close owns no Rust object here. The directory iterator has
-        // already closed its descriptor; closing that stale number is harmless.
-        unsafe { libc::close(fd) };
+    #[cfg(unix)]
+    {
+        let descriptors = std::fs::read_dir("/dev/fd")?
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+            .collect::<Vec<_>>();
+        for fd in descriptors {
+            // SAFETY: close owns no Rust object here. The directory iterator has
+            // already closed its descriptor; closing that stale number is harmless.
+            unsafe { libc::close(fd) };
+        }
     }
     contain_network()
 }
@@ -154,7 +157,17 @@ fn physical_memory() -> Option<u64> {
     (status == 0 && bytes > 0).then_some(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn physical_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX::default();
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` has `dwLength` initialized as required by Win32.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn physical_memory() -> Option<u64> {
     // SAFETY: sysconf reads process-independent configuration values.
     let (pages, page) = unsafe {
@@ -184,10 +197,33 @@ fn refuse() -> ! {
     report[16..24].copy_from_slice(&WORK.load(Relaxed).to_le_bytes());
     // SAFETY: the fixed buffer is live for the synchronous write. No allocator,
     // locks, formatting, panic hook or destructor runs on this failure path.
+    #[cfg(unix)]
     unsafe {
         libc::write(libc::STDOUT_FILENO, report.as_ptr().cast(), report.len());
         libc::_exit(75);
     }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Storage::FileSystem::WriteFile,
+            System::{
+                Console::{GetStdHandle, STD_OUTPUT_HANDLE},
+                Threading::ExitProcess,
+            },
+        };
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut written = 0u32;
+        WriteFile(
+            stdout,
+            report.as_ptr(),
+            report.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+        ExitProcess(75);
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::process::exit(75);
 }
 fn reserve(bytes: usize) {
     // Include per-allocation metadata/alignment slack. realloc's old and new

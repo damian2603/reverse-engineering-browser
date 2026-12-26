@@ -130,7 +130,21 @@ impl Capture {
         if unsafe { libc::kill(broker.pid, libc::SIGUSR1) } != 0 {
             return Err(StopRefusal::Signal(std::io::Error::last_os_error()));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = broker;
+            let Some(socket) = self.socket.as_deref() else {
+                return Err(StopRefusal::UnconfirmedBroker);
+            };
+            // On Windows there is no SIGUSR1. The broker creates a protected
+            // named manual-reset event derived from the canonicalized --socket
+            // path (see docs/development/windows-rust-backend.md). Opening with
+            // OpenEventW never creates one, so a missing event fails closed.
+            if let Err(error) = crate::windows_platform::signal_capture_stop(socket) {
+                return Err(StopRefusal::Signal(error));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = broker;
             return Err(StopRefusal::UnconfirmedBroker);
@@ -176,7 +190,22 @@ fn writer_holds(guard: &Path) -> bool {
         }
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Ok(file) = crate::windows_platform::open_file_nofollow(guard, false) else {
+            return false;
+        };
+        if crate::windows_platform::try_lock_shared(&file).is_ok() {
+            let _ = crate::windows_platform::unlock(&file);
+            return false;
+        }
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .is_some_and(|code| {
+                code == windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = guard;
         false
@@ -245,9 +274,32 @@ fn start_time(pid: i32) -> Option<(u64, u64)> {
     Some((ticks, 0))
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(windows)]
+fn start_time(pid: i32) -> Option<(u64, u64)> {
+    crate::windows_platform::process_start_time(pid)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn start_time(_: i32) -> Option<(u64, u64)> {
     None
+}
+
+/// Derives the Windows named capture-stop event name from the UTF-16 code units
+/// of an absolute `--socket` path. Lower-cases ASCII letters and normalizes `/`
+/// to `\`, matching `PipeNameForPath` in `src/transport/local_ipc.cpp`.
+pub(crate) fn capture_stop_event_name_from_wide(units: impl IntoIterator<Item = u16>) -> String {
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    for mut ch in units {
+        if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+            ch += (b'a' - b'A') as u16;
+        }
+        if ch == b'/' as u16 {
+            ch = b'\\' as u16;
+        }
+        hash ^= u64::from(ch);
+        hash = hash.wrapping_mul(1_099_511_628_211);
+    }
+    format!("Local\\reb-capture-stop-{hash:016x}")
 }
 
 #[cfg(test)]
@@ -280,5 +332,22 @@ mod tests {
         assert!(super::start_time(own).is_some());
         assert_eq!(super::start_time(own), super::start_time(own));
         assert!(super::start_time(i32::MAX).is_none());
+    }
+
+    #[test]
+    fn capture_stop_event_name_normalizes_case_and_separators() {
+        let a = super::capture_stop_event_name_from_wide(
+            r"C:\Sessions\Run1\broker.sock".encode_utf16(),
+        );
+        let b = super::capture_stop_event_name_from_wide(
+            "c:/sessions/run1/broker.sock".encode_utf16(),
+        );
+        let c = super::capture_stop_event_name_from_wide(
+            r"C:\Sessions\Run2\broker.sock".encode_utf16(),
+        );
+        assert!(a.starts_with("Local\\reb-capture-stop-"));
+        assert_eq!(a.len(), "Local\\reb-capture-stop-".len() + 16);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

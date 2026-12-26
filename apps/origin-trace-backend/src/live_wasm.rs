@@ -6,22 +6,27 @@
 //! not invent memory bytes, return values, or dispatch samples. See
 //! protocol/live-wasm-instance-v1.md.
 mod body;
+#[cfg(unix)]
 mod client;
 mod engine;
+#[cfg(unix)]
 mod peer;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use crate::{
     error::{Cause, Code, Error, Reason, Result},
     validation,
 };
+#[cfg(unix)]
 use client::{encode_action, exchange};
 pub use engine::{Attachment, Engine};
+#[cfg(unix)]
 pub use peer::Peer;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::{io::AsRawFd, net::UnixStream};
 use std::{
-    os::unix::{io::AsRawFd, net::UnixStream},
     path::PathBuf,
     sync::atomic::AtomicU64,
     time::Duration,
@@ -242,6 +247,7 @@ fn dec(value: u64) -> String {
     value.to_string()
 }
 
+#[cfg(unix)]
 fn write_msg(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -274,6 +280,7 @@ fn write_msg(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn silence_sigpipe(stream: &UnixStream) {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
@@ -294,10 +301,12 @@ fn silence_sigpipe(stream: &UnixStream) {
     }
 }
 
+#[cfg(unix)]
 fn same_user(stream: &UnixStream) -> bool {
     peer_uid(stream).is_some_and(|uid| uid == unsafe { libc::geteuid() })
 }
 
+#[cfg(unix)]
 fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     let fd = stream.as_raw_fd();
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -369,6 +378,7 @@ impl LiveWasm {
                 }),
             );
         };
+        #[cfg(unix)]
         match exchange(socket, OP_LIST, 0, 0, 0, 0, &[]) {
             Ok(value) => checked("LiveWasmState", value),
             Err(error) if error.status == 503 => checked(
@@ -387,6 +397,24 @@ impl LiveWasm {
             ),
             Err(error) => Err(error),
         }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            checked(
+                "LiveWasmState",
+                json!({
+                    "protocol_version": 1,
+                    "availability": "unsupported",
+                    "reason": "peer_unavailable",
+                    "budget": Value::Null,
+                    "dispatch_samples_used": Value::Null,
+                    "dispatch_gaps": Value::Null,
+                    "observations_truncated": false,
+                    "observations": [],
+                    "attachments": [],
+                }),
+            )
+        }
     }
 
     pub fn action(&self, value: &Value) -> Result<Value> {
@@ -404,15 +432,27 @@ impl LiveWasm {
             validation::canonical(&value["document_token_high"], 64, false, "Document token")?;
         let low = validation::canonical(&value["document_token_low"], 64, false, "Document token")?;
         let epoch = validation::canonical(&value["document_epoch"], 64, true, "Document epoch")?;
-        let (op, payload) = encode_action(action, value)?;
-        let result = exchange(socket, op, instance, high, low, epoch, &payload)?;
-        if result["action"] != action {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The live Wasm command peer reply did not match the action. Whether the command ran is unknown.",
-            ));
+        #[cfg(not(unix))]
+        {
+            let _ = (socket, action, instance, high, low, epoch);
+            Err(Error::new(
+                503,
+                "Live Wasm command transport is not available on this platform. Nothing was sent.",
+            )
+            .with_code(Code::DependencyUnavailable))
         }
-        checked("LiveWasmResult", result)
+        #[cfg(unix)]
+        {
+            let (op, payload) = encode_action(action, value)?;
+            let result = exchange(socket, op, instance, high, low, epoch, &payload)?;
+            if result["action"] != action {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The live Wasm command peer reply did not match the action. Whether the command ran is unknown.",
+                ));
+            }
+            checked("LiveWasmResult", result)
+        }
     }
 }
 
@@ -421,10 +461,12 @@ fn checked(name: &str, value: Value) -> Result<Value> {
     Ok(value)
 }
 
+#[cfg(unix)]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
+#[cfg(unix)]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504

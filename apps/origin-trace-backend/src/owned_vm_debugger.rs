@@ -89,9 +89,14 @@ pub struct OwnedVmDebugger {
 impl OwnedVmDebugger {
     pub fn new(helper: PathBuf) -> Self {
         let mut nonce = [0u8; 16];
+        #[cfg(unix)]
         std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut nonce))
             .expect("Operating system random source");
+        #[cfg(windows)]
+        crate::windows_platform::random_bytes(&mut nonce).expect("Operating system random source");
+        #[cfg(not(any(unix, windows)))]
+        panic!("Operating system random source unavailable on this platform");
         Self::with_factory(
             Arc::new(ProcessFactory { path: helper }),
             Arc::new(MonotonicClock(tokio::time::Instant::now())),

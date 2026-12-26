@@ -10,10 +10,11 @@ use crate::{
     vm_state::{file::Unread, finder::Chosen, machine, model, view::Open},
 };
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::File,
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -129,8 +130,42 @@ impl Machines {
             )
         };
         let file = open_file(&folder.join(STATES)).map_err(missing)?;
-        let seen = file.metadata()?;
-        let stamp = (seen.ino(), seen.len(), seen.mtime(), seen.mtime_nsec());
+        #[cfg(unix)]
+        let stamp = {
+            let seen = file.metadata()?;
+            (seen.ino(), seen.len(), seen.mtime(), seen.mtime_nsec())
+        };
+        #[cfg(windows)]
+        let stamp = {
+            let info = crate::windows_platform::handle_info(&file)?;
+            let modified = file
+                .metadata()?
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            (
+                info.file_index,
+                info.size,
+                modified.as_secs() as i64,
+                i64::from(modified.subsec_nanos()),
+            )
+        };
+        #[cfg(not(any(unix, windows)))]
+        let stamp = {
+            let seen = file.metadata()?;
+            let modified = seen
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            (
+                0,
+                seen.len(),
+                modified.as_secs() as i64,
+                i64::from(modified.subsec_nanos()),
+            )
+        };
         let mut kept = self.kept.lock().unwrap();
         let known = kept
             .iter()

@@ -56,6 +56,8 @@ pub fn read_private(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>> {
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    #[cfg(windows)]
+    crate::windows_platform::no_reparse(&mut options);
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -96,12 +98,17 @@ pub fn write_private_from(path: &Path, source: &mut dyn Read) -> Result<()> {
         temporary
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(windows)]
+        crate::windows_platform::set_private_security(temporary.path())?;
         std::io::copy(source, &mut temporary)?;
         temporary.as_file().sync_all()?;
         temporary.persist(path)?;
         Ok(())
     };
     write(source).map_err(|error| refused(path, "written", error))?;
+    // Windows cannot FlushFileBuffers on a directory handle; NTFS metadata
+    // journaling plus the file flush above covers directory durability.
+    #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
 }
@@ -131,6 +138,8 @@ impl NoclobberFile {
         temporary
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(windows)]
+        crate::windows_platform::set_private_security(temporary.path())?;
         Ok(Self {
             temporary,
             path: path.to_owned(),
@@ -141,6 +150,7 @@ impl NoclobberFile {
     }
     pub fn persist(self) -> Result<()> {
         self.temporary.as_file().sync_all()?;
+        #[cfg(unix)]
         let parent = self
             .path
             .parent()
@@ -150,6 +160,7 @@ impl NoclobberFile {
         self.temporary
             .persist_noclobber(&self.path)
             .map_err(|e| Error::from(e.error))?;
+        #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
     }

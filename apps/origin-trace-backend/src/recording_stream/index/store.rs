@@ -9,11 +9,9 @@ use crate::{
     recording_stream::error::{Reason, Result, StreamError},
 };
 use rusqlite::{Connection, OpenFlags, backup::Backup};
-use std::{
-    fs::DirBuilder,
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
-};
+#[cfg(unix)]
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+use std::path::{Path, PathBuf};
 
 /// The number after the slash is the layout: one more whenever a table, or
 /// what a row means, changes.
@@ -54,7 +52,12 @@ impl Index {
     pub fn open(path: &Path) -> Result<Index> {
         if let Some(parent) = path.parent() {
             // Where the folder cannot be made, the index is kept elsewhere.
+            #[cfg(unix)]
             let _ = DirBuilder::new().recursive(true).mode(0o700).create(parent);
+            #[cfg(windows)]
+            let _ = crate::windows_platform::create_dir_all_private(parent);
+            #[cfg(not(any(unix, windows)))]
+            let _ = std::fs::create_dir_all(parent);
         }
         let mut index = Index {
             store: Store::Kept(Box::new(index_db::Indexed::new(path, "", FORMAT, SCHEMA))),

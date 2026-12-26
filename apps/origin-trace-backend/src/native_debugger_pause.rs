@@ -19,27 +19,35 @@ use crate::{
     validation,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{
     io::Read,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
-    path::{Path, PathBuf},
+    path::Path,
+};
+use std::{
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 mod engine;
+#[cfg(unix)]
 mod peer;
+#[cfg(unix)]
 mod wire;
 
 pub use engine::{
     Engine, FIXTURE_CHILD_TARGET, FIXTURE_HEAP, FIXTURE_SCRIPT_ID, FIXTURE_SCRIPT_URL,
     FIXTURE_SOURCE, FIXTURE_TARGET,
 };
+#[cfg(unix)]
 pub use peer::Peer;
 
+#[cfg(unix)]
 use wire::{
     MAGIC, MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, OP_STATE, REQUEST_HEADER, RESPONSE_HEADER,
     Status, VERSION, operation, silence_sigpipe, write_all,
@@ -111,6 +119,7 @@ impl NativeDebuggerPause {
         let Some(socket) = &self.socket else {
             return unsupported_state("browser_debugger_unsupported");
         };
+        #[cfg(unix)]
         match exchange(socket, OP_STATE, 0, 0, &[]) {
             Ok(reply) => available_state(reply).unwrap_or_else(unread_state),
             // Refused before anything was sent: nothing serves the socket.
@@ -119,12 +128,28 @@ impl NativeDebuggerPause {
             }
             Err(_) => unread_state(),
         }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            unsupported_state("peer_unavailable")
+        }
     }
 
     /// One command. Every refusal before the socket write says plainly that
     /// nothing was sent; an interrupted exchange says the outcome is unknown
     /// and is never retried.
     pub fn action(&self, value: &Value) -> Result<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = value;
+            return Err(Error::new(
+                503,
+                "The pausing debugger transport is not available on this platform. Nothing was sent.",
+            )
+            .with_code(Code::DependencyUnavailable));
+        }
+        #[cfg(unix)]
+        {
         let action = value["action"].as_str().unwrap_or_default();
         let Some(op) = operation(action) else {
             return Err(Error::bad("Native debugger action is invalid"));
@@ -177,12 +202,14 @@ impl NativeDebuggerPause {
             ));
         }
         Ok(body)
+        }
     }
 }
 
 /// A `state` reply must not claim it changed anything, and it must carry the
 /// pausing fields. Anything else is a peer that cannot be read, not an idle
 /// debugger with no breakpoints.
+#[cfg(unix)]
 fn available_state(reply: Reply) -> Option<Value> {
     if reply.status != Status::Ok || reply.resumed {
         return None;
@@ -230,10 +257,12 @@ fn available_state(reply: Reply) -> Option<Value> {
     Some(body)
 }
 
+#[cfg(unix)]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
+#[cfg(unix)]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504
@@ -252,6 +281,7 @@ struct Reply {
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> Result<Reply> {
     trusted_socket(socket)?;
     let mut stream = UnixStream::connect(socket).map_err(|_| {
@@ -386,6 +416,7 @@ fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
 
 /// Same checks as the live Wasm socket: a user-only socket in a user-only
 /// directory, neither of them a symlink.
+#[cfg(unix)]
 fn trusted_socket(path: &Path) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let parent = path
@@ -410,5 +441,5 @@ fn trusted_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

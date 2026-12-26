@@ -6,11 +6,12 @@
 //! file that has no name, mapped into memory: the system takes its pages out when
 //! it needs the room, and the file is gone with the process. The file is this
 //! process's alone, so nobody can cut it short under the mapping.
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     fs::File,
     io::{self, Write},
     ops::{Deref, DerefMut},
-    os::fd::AsRawFd,
     ptr::NonNull,
 };
 
@@ -35,6 +36,13 @@ fn as_bytes<T: Plain>(items: &[T]) -> &[u8] {
 
 struct Mapped<T> {
     at: NonNull<T>,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(windows)]
+    mapping: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    len: usize,
+    #[cfg(not(any(unix, windows)))]
     len: usize,
 }
 // SAFETY: the mapping is owned by the column, and shared only as `&[T]`.
@@ -43,8 +51,22 @@ unsafe impl<T: Plain> Sync for Mapped<T> {}
 
 impl<T> Drop for Mapped<T> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: the range `map` returned, unmapped once.
-        unsafe { libc::munmap(self.at.as_ptr().cast(), self.len * size_of::<T>()) };
+        unsafe {
+            libc::munmap(self.at.as_ptr().cast(), self.len * size_of::<T>());
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile},
+            };
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.at.as_ptr().cast(),
+            });
+            CloseHandle(self.mapping);
+        }
     }
 }
 
@@ -75,22 +97,69 @@ impl<T: Plain> Column<T> {
     }
 
     fn map(file: &File, len: usize) -> io::Result<Self> {
-        // SAFETY: `len` items were written to a file nobody else can name.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len * size_of::<T>(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if at == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        #[cfg(unix)]
+        {
+            // SAFETY: `len` items were written to a file nobody else can name.
+            let at = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len * size_of::<T>(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if at == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let at = NonNull::new(at.cast()).ok_or_else(|| io::Error::other("no mapping"))?;
+            Ok(Self(Store::File(Mapped { at, len })))
         }
-        let at = NonNull::new(at.cast()).ok_or_else(|| io::Error::other("no mapping"))?;
-        Ok(Self(Store::File(Mapped { at, len })))
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Memory::{
+                    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+                },
+            };
+            let bytes = len
+                .checked_mul(size_of::<T>())
+                .ok_or_else(|| io::Error::other("column byte size overflow"))?;
+            let size_high = ((bytes as u64) >> 32) as u32;
+            let size_low = bytes as u32;
+            // SAFETY: `file` is sized to `bytes` and owned by the caller.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    size_high,
+                    size_low,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: maps the full `bytes` region we just created.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes) };
+            let Some(at) = NonNull::new(view.Value.cast()) else {
+                let error = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                return Err(error);
+            };
+            Ok(Self(Store::File(Mapped { at, mapping, len })))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (file, len);
+            Err(io::Error::other("memory-mapped columns unavailable on this platform"))
+        }
     }
 }
 

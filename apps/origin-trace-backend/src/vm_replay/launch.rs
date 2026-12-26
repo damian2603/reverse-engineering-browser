@@ -2,9 +2,10 @@
 use super::{STATES, read_report};
 use crate::{config::Options, recording_stream::replays};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::{
     io::Read,
-    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -16,11 +17,11 @@ use std::{
 
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 const TELL_EVERY: Duration = Duration::from_millis(500);
-/// How long the launcher has to end the program it started when it is asked to.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(10);
-/// How long until it is asked again: Python loses what it hears while it starts.
+#[cfg(unix)]
 const ASK_EVERY: Duration = Duration::from_secs(1);
-/// How long a program that was killed has to be gone.
+#[cfg(unix)]
 const GONE: Duration = Duration::from_secs(5);
 /// How much of what the launcher prints is kept.
 const MOST_SAID: u64 = 1 << 20;
@@ -150,8 +151,13 @@ fn python_missing() -> Option<String> {
                 .output()
         })
         .and_then(|output| output.ok().filter(|output| output.status.success()));
+    #[cfg(unix)]
     let folder = said
         .map(|output| PathBuf::from(std::ffi::OsStr::from_bytes(output.stdout.trim_ascii_end())));
+    #[cfg(not(unix))]
+    let folder = said
+        .and_then(|output| String::from_utf8(output.stdout.trim_ascii_end().to_vec()).ok())
+        .map(PathBuf::from);
     let missing = no_python(folder.as_deref());
     if missing.is_none() {
         let _ = THERE.set(());
@@ -325,8 +331,9 @@ impl Tools {
             command.arg("--values").arg(recipe);
         }
         // A group of its own, so that all of it can be ended and nothing else.
+        #[cfg(unix)]
+        command.process_group(0);
         command
-            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -486,6 +493,7 @@ fn written(session: &Path) -> u64 {
 /// The launcher, which ends with whoever waits for it.
 struct Running(Child);
 
+#[cfg(unix)]
 impl Running {
     fn group(&self) -> libc::pid_t {
         // The kernel hands out no number above this type.
@@ -526,6 +534,22 @@ impl Running {
             std::thread::sleep(LOOK_EVERY);
         }
         status
+    }
+}
+
+#[cfg(not(unix))]
+impl Running {
+    fn over(&mut self) -> std::io::Result<bool> {
+        Ok(self.0.try_wait()?.is_some())
+    }
+
+    fn interrupt(&mut self) {
+        let _ = self.0.kill();
+    }
+
+    fn end(&mut self) -> std::io::Result<ExitStatus> {
+        let _ = self.0.kill();
+        self.0.wait()
     }
 }
 
