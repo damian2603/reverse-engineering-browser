@@ -1,8 +1,9 @@
+#if !defined(_WIN32)
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -20,8 +21,9 @@
 #include <string>
 #include <string_view>
 #include <utility>
-
+#if !defined(_WIN32)
 #include "../local_resources.hpp"
+#endif
 #include "../stop_record.hpp"
 #include "../stop_signal.hpp"
 #include "reb/artifact.hpp"
@@ -29,15 +31,12 @@
 
 namespace {
 
-using reb::services::ScopedDescriptor;
+#if !defined(_WIN32)
 using reb::services::ScopedSocketPath;
+#endif
 using reb::services::StopSignal;
 
-constexpr int kSocketTimeoutSeconds = 30;
-// macOS starts a local stream socket with 8 KiB buffers, so a 64 KiB data
-// frame would arrive in eight reads, each waking the browser's writer again.
-// Room for a whole frame lets it arrive in one.
-constexpr int kSocketBufferBytes = 1024 * 1024;
+constexpr std::uint32_t kHandshakeTimeoutMs = 30'000;
 
 // A stop is not the end of what the browser already sent. The artifacts it
 // sent before it was killed or closed sit in a connection's receive buffer, or
@@ -65,31 +64,10 @@ int StopDrainWaitMs() noexcept {
   return remaining <= 0 ? 0 : static_cast<int>(std::min<long long>(remaining, kStopQuietMs));
 }
 
-// Sets a timeout on a connection. macOS answers EINVAL to any socket option on
-// a connection whose peer has already closed, which is what a browser that
-// sent its last artifacts and went away leaves. Every read of such a
-// connection returns its buffered bytes and then end of file without waiting,
-// so the missing timeout bounds nothing, and refusing the connection would
-// drop artifacts the browser sent and counted as produced.
-bool SetTimeout(const int descriptor, const int option, const timeval& value) noexcept {
-  return setsockopt(descriptor, SOL_SOCKET, option, &value, sizeof(value)) == 0 || errno == EINVAL;
-}
-
-// A wait for `descriptor` that a stop does not end, because the drain after a
-// stop is a wait too.
-StopSignal::Wait PollReadable(const int descriptor, const int timeout_ms) noexcept {
-  pollfd wait = {descriptor, static_cast<short>(POLLIN), 0};
-  const int ready = poll(&wait, 1, timeout_ms);
-  if (ready > 0) {
-    return StopSignal::Wait::kReady;
-  }
-  if (ready == 0) {
-    return StopSignal::Wait::kTimedOut;
-  }
-  return errno == EINTR ? StopSignal::Wait::kInterrupted : StopSignal::Wait::kFailed;
-}
-
 bool InstallSignalHandlers() noexcept {
+#if defined(_WIN32)
+  return StopSignal::Install({SIGINT, SIGTERM});
+#else
   if (!StopSignal::Install({SIGINT, SIGTERM})) {
     return false;
   }
@@ -97,6 +75,7 @@ bool InstallSignalHandlers() noexcept {
   pipe_action.sa_handler = SIG_IGN;
   sigemptyset(&pipe_action.sa_mask);
   return sigaction(SIGPIPE, &pipe_action, nullptr) == 0;
+#endif
 }
 
 // How the receiver's input ended, for its stop record.
@@ -117,51 +96,59 @@ struct Options final {
   bool allow_sensitive = false;
 };
 
-class DescriptorStreamBuffer final : public std::streambuf {
+class ConnectionStreamBuffer final : public std::streambuf {
  public:
-  explicit DescriptorStreamBuffer(const int descriptor) : descriptor_(descriptor) {
+  explicit ConnectionStreamBuffer(reb::LocalIpcConnection& connection) : connection_(connection) {
     setg(buffer_.data(), buffer_.data(), buffer_.data());
   }
+  [[nodiscard]] bool Failed() const noexcept { return failed_; }
 
  protected:
-  // An authenticated connection has no receive timeout, so a stop must end
-  // the wait for the next frame even while the browser sends nothing. It ends
-  // it after the drain, not at once: bytes the browser already sent are read.
   int_type underflow() override {
     for (;;) {
-      StopSignal::Wait wait = StopSignal::Wait::kReady;
-      if (StopSignal::Requested()) {
-        const int wait_ms = StopDrainWaitMs();
-        if (wait_ms == 0) {
-          return traits_type::eof();
-        }
-        wait = PollReadable(descriptor_, wait_ms);
-      } else {
-        wait = StopSignal::Readable(descriptor_, -1);
-      }
-      if (wait == StopSignal::Wait::kInterrupted || wait == StopSignal::Wait::kStopped) {
-        // A stop that arrived during the wait takes the drain path next turn.
-        continue;
-      }
-      if (wait != StopSignal::Wait::kReady) {
+      const bool stopping = StopSignal::Requested();
+      const int wait_ms = stopping ? StopDrainWaitMs() : -1;
+      if (stopping && wait_ms == 0) return traits_type::eof();
+      std::size_t received = 0;
+      std::string error;
+      const std::uint32_t timeout_ms =
+          stopping ? static_cast<std::uint32_t>(wait_ms)
+                   : std::numeric_limits<std::uint32_t>::max();
+      const auto result = connection_.ReadSome(
+          std::span<std::byte>(reinterpret_cast<std::byte*>(buffer_.data()), buffer_.size()),
+          received, timeout_ms, error,
+          stopping ? reb::LocalIpcCancelEvent{} : StopSignal::CancelEvent());
+      if (result == reb::LocalIpcIoResult::kStopped) continue;
+      if (result == reb::LocalIpcIoResult::kTimedOut && StopSignal::Requested())
+        return traits_type::eof();
+      if (result == reb::LocalIpcIoResult::kEndOfStream) return traits_type::eof();
+      if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
+        failed_ = true;
+        if (!error.empty()) std::cerr << "Artifact connection read failed: " << error << '\n';
         return traits_type::eof();
       }
-      const ssize_t count = read(descriptor_, buffer_.data(), buffer_.size());
-      if (count > 0) {
-        setg(buffer_.data(), buffer_.data(), buffer_.data() + static_cast<std::ptrdiff_t>(count));
-        return traits_type::to_int_type(*gptr());
-      }
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      return traits_type::eof();
+      setg(buffer_.data(), buffer_.data(),
+           buffer_.data() + static_cast<std::ptrdiff_t>(received));
+      return traits_type::to_int_type(*gptr());
     }
   }
 
  private:
-  int descriptor_;
+  reb::LocalIpcConnection& connection_;
   std::array<char, 64 * 1024> buffer_{};
+  bool failed_ = false;
 };
+
+std::string SystemErrorMessage(const int error) {
+#if defined(_WIN32)
+  std::array<char, 256> buffer{};
+  if (strerror_s(buffer.data(), buffer.size(), error) == 0) return buffer.data();
+  return "system error " + std::to_string(error);
+#else
+  const char* const message = std::strerror(error);
+  return message != nullptr ? message : "unknown system error";
+#endif
+}
 
 void PrintUsage(const char* program) {
   std::cerr << "Usage: " << program
@@ -208,46 +195,29 @@ bool ParseOptions(const int argc, char* argv[], Options& options) {
   return !options.store_path.empty() && (!any_socket_option || all_socket_options);
 }
 
-bool PeerIsCurrentUser(const int descriptor) noexcept {
-#if defined(__APPLE__)
-  uid_t user_id = 0;
-  gid_t group_id = 0;
-  return getpeereid(descriptor, &user_id, &group_id) == 0 && user_id == geteuid();
-#elif defined(__linux__)
-  struct ucred credentials {};
-  socklen_t size = sizeof(credentials);
-  return getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
-         size == sizeof(credentials) && credentials.uid == geteuid();
-#else
-  return false;
-#endif
-}
-
-bool Authenticate(const int descriptor,
+bool Authenticate(reb::LocalIpcConnection& connection,
                   const std::uint64_t session_id,
-                  const reb::LocalIpcToken& expected_token) {
-  if (!PeerIsCurrentUser(descriptor)) {
-    std::cerr << "Artifact connection peer is not the current user\n";
-    return false;
-  }
-  reb::LocalIpcHello hello;
+                  const reb::LocalIpcToken& expected_token,
+                  const bool stopping) {
+  std::uint32_t client_process_id = 0;
   std::string error;
-  if (!reb::ReadExact(descriptor, std::as_writable_bytes(std::span(&hello, 1)), error)) {
-    std::cerr << "Unable to read artifact authentication: " << error << '\n';
-    return false;
+  const std::uint32_t timeout_ms =
+      stopping ? static_cast<std::uint32_t>(kStopQuietMs) : kHandshakeTimeoutMs;
+  auto result = connection.Authenticate(
+      expected_token, session_id, client_process_id, timeout_ms, error,
+      stopping ? reb::LocalIpcCancelEvent{} : StopSignal::CancelEvent());
+  if (result == reb::LocalIpcIoResult::kStopped) {
+    result = connection.Authenticate(expected_token, session_id, client_process_id,
+                                     static_cast<std::uint32_t>(kStopQuietMs), error, {});
   }
-  const bool reserved_clear = std::ranges::all_of(
-      hello.reserved, [](const std::byte value) { return value == std::byte{0}; });
-  if (hello.magic != reb::kLocalIpcMagic || hello.version != reb::kLocalIpcVersion ||
-      hello.size != sizeof(reb::LocalIpcHello) || hello.session_id != session_id ||
-      !reserved_clear || !reb::ConstantTimeTokenEquals(hello.token, expected_token)) {
-    std::cerr << "Artifact authentication rejected\n";
+  if (result != reb::LocalIpcIoResult::kComplete) {
+    std::cerr << "Artifact authentication failed: " << error << '\n';
     return false;
   }
   return true;
 }
 
-bool SendAck(const int descriptor,
+bool SendAck(reb::LocalIpcConnection& connection,
              const reb::ArtifactReceiveStatus status,
              const std::uint64_t artifact_id,
              const std::uint16_t protocol_version) {
@@ -256,42 +226,30 @@ bool SendAck(const int descriptor,
   ack.status = status;
   ack.artifact_id = artifact_id;
   std::string error;
-  if (!reb::WriteExact(descriptor, std::as_bytes(std::span(&ack, 1)), error)) {
+  if (!connection.WriteExact(std::as_bytes(std::span(&ack, 1)), kHandshakeTimeoutMs, error,
+                             StopSignal::CancelEvent())) {
     std::cerr << "Unable to acknowledge artifact: " << error << '\n';
     return false;
   }
   return true;
 }
 
-// A socket connection survives a rejection that left the stream at a frame
-// boundary: the sender has its acknowledgment and the next frame is intact.
-// Standard input has no acknowledgment, so any rejection stops it and the exit
-// status is the only signal its producer gets.
-//
-// A sender that closed or was killed after it wrote its frames can no longer
-// read acknowledgments, but the frames are in this socket and the broker has
-// counted their artifacts as produced. A failed acknowledgment therefore stops
-// the acknowledging, never the reading: the connection is read to its end and
-// then reported as not clean, which the stop record counts.
 bool ReceiveStream(std::istream& stream,
                    reb::ArtifactReceiver& receiver,
-                   const int acknowledgment_descriptor) {
-  bool acknowledging = acknowledgment_descriptor >= 0;
+                   reb::LocalIpcConnection* acknowledgment_connection) {
+  bool acknowledging = acknowledgment_connection != nullptr;
   bool acknowledgment_lost = false;
   for (;;) {
-    const reb::ArtifactReceiveStatus status = receiver.ReceiveOne(stream);
-    if (status == reb::ArtifactReceiveStatus::kEndOfStream) {
-      return !acknowledgment_lost;
-    }
-    if (acknowledging && !SendAck(acknowledgment_descriptor, status, receiver.LastArtifactId(),
-                                  receiver.ProtocolVersion())) {
+    const auto status = receiver.ReceiveOne(stream);
+    if (status == reb::ArtifactReceiveStatus::kEndOfStream) return !acknowledgment_lost;
+    if (acknowledging &&
+        !SendAck(*acknowledgment_connection, status, receiver.LastArtifactId(),
+                 receiver.ProtocolVersion())) {
       acknowledging = false;
       acknowledgment_lost = true;
     }
-    if (status == reb::ArtifactReceiveStatus::kAccepted) {
-      continue;
-    }
-    if (acknowledgment_descriptor < 0 ||
+    if (status == reb::ArtifactReceiveStatus::kAccepted) continue;
+    if (acknowledgment_connection == nullptr ||
         receiver.StreamPosition() != reb::ArtifactStreamPosition::kFrameBoundary) {
       std::cerr << "Artifact receiver stopped: " << receiver.LastError() << '\n';
       return false;
@@ -301,85 +259,43 @@ bool ReceiveStream(std::istream& stream,
   }
 }
 
-bool ReceiveSocketConnections(const int listener,
-                              const Options& options,
-                              const reb::LocalIpcToken& token,
-                              reb::ArtifactReceiver& receiver,
-                              Run& run) {
+bool ReceiveConnections(reb::LocalIpcListener& listener,
+                        const Options& options,
+                        const reb::LocalIpcToken& token,
+                        reb::ArtifactReceiver& receiver,
+                        Run& run) {
   run.reason = "stop_signal";
   for (;;) {
-    // After a stop, a browser that connected before it and was never accepted
-    // is still served: it holds artifacts the capture produced. The wait is
-    // a poll that returns at once, so the loop ends when none is pending.
     const bool stopping = StopSignal::Requested();
-    StopSignal::Wait wait = StopSignal::Wait::kReady;
-    if (stopping) {
-      wait = StopDrainWaitMs() == 0 ? StopSignal::Wait::kTimedOut : PollReadable(listener, 0);
-      if (wait == StopSignal::Wait::kTimedOut || wait == StopSignal::Wait::kFailed) {
-        return true;
-      }
-    } else {
-      wait = StopSignal::Readable(listener, -1);
-      if (wait == StopSignal::Wait::kStopped) {
-        continue;
-      }
-    }
-    if (wait == StopSignal::Wait::kInterrupted) {
-      continue;
-    }
-    const int raw_connection =
-        wait == StopSignal::Wait::kReady ? accept(listener, nullptr, nullptr) : -1;
-    if (raw_connection < 0 && errno == EINTR) {
-      continue;
-    }
-    if (raw_connection < 0) {
-      std::cerr << "Unable to accept artifact connection: " << std::strerror(errno) << '\n';
+    reb::LocalIpcConnection connection;
+    std::string error;
+    const auto accepted = listener.Accept(
+        stopping ? 0U : std::numeric_limits<std::uint32_t>::max(), connection, error,
+        stopping ? reb::LocalIpcCancelEvent{} : StopSignal::CancelEvent());
+    if (accepted == reb::LocalIpcIoResult::kStopped) continue;
+    if (accepted == reb::LocalIpcIoResult::kTimedOut && stopping) return true;
+    if (accepted != reb::LocalIpcIoResult::kComplete) {
+      std::cerr << "Unable to accept artifact connection: " << error << '\n';
       run.reason = "accept_error";
-      run.detail = std::strerror(errno);
+      run.detail = error;
       return false;
     }
-
-    const ScopedDescriptor connection(raw_connection);
-    // The handshake of a connection taken after a stop waits only as long as
-    // the drain's quiet period: the browser sends its hello as it connects.
-    const timeval timeout =
-        stopping ? timeval{0, kStopQuietMs * 1000} : timeval{kSocketTimeoutSeconds, 0};
-    if (!SetTimeout(connection.get(), SO_RCVTIMEO, timeout) ||
-        !SetTimeout(connection.get(), SO_SNDTIMEO, timeout)) {
-      std::cerr << "Unable to bound artifact connection I/O: " << std::strerror(errno)
-                << "; waiting for reconnect\n";
-      continue;
-    }
-    // Only throughput depends on it, so a refusal keeps the default buffer.
-    static_cast<void>(setsockopt(connection.get(), SOL_SOCKET, SO_RCVBUF, &kSocketBufferBytes,
-                                 sizeof(kSocketBufferBytes)));
-    if (!Authenticate(connection.get(), options.session_id, token)) {
-      std::cerr
-          << "Artifact connection closed after authentication failure; waiting for reconnect\n";
-      continue;
-    }
-    // The browser keeps one authenticated connection for the whole capture
-    // session. Bound the unauthenticated handshake, then allow that trusted
-    // local connection to remain idle between artifacts. Leaving SO_RCVTIMEO
-    // enabled disconnects the browser after 30 seconds without an artifact and
-    // makes the next Canvas readback fail even though the session is healthy.
-    const timeval no_receive_timeout{};
-    if (!SetTimeout(connection.get(), SO_RCVTIMEO, no_receive_timeout)) {
-      std::cerr << "Unable to configure authenticated artifact connection: " << std::strerror(errno)
-                << "; waiting for reconnect\n";
+    // Only the handshake is bounded. An authenticated peer may remain idle
+    // between artifacts for the full lifetime of the capture.
+    if (!Authenticate(connection, options.session_id, token, stopping)) {
+      std::cerr << "Artifact connection closed after authentication failure; waiting for reconnect\n";
       continue;
     }
     std::cerr << "Artifact receiver accepted authenticated connection\n";
     ++run.connections;
-    DescriptorStreamBuffer buffer(connection.get());
+    ConnectionStreamBuffer buffer(connection);
     std::istream stream(&buffer);
-    const bool received = ReceiveStream(stream, receiver, connection.get());
-    // A reconnecting browser reports its open streams as lost.
+    const bool received = ReceiveStream(stream, receiver, &connection) && !buffer.Failed();
     receiver.AbandonStreams();
     if (!received) {
       ++run.unsynchronized_connections;
-      std::cerr << "Artifact connection closed after an unsynchronized frame or a lost "
-                   "acknowledgment; waiting for reconnect\n";
+      std::cerr << "Artifact connection closed after an unsynchronized frame, read error, or "
+                   "lost acknowledgment; waiting for reconnect\n";
     } else {
       std::cerr << "Artifact connection closed; waiting for reconnect\n";
     }
@@ -548,7 +464,9 @@ std::string RunningRecord(const Options& options, const Recovery& recovery) {
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if !defined(_WIN32)
   umask(S_IRWXG | S_IRWXO);
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     PrintUsage(argv[0]);
@@ -583,14 +501,14 @@ int main(const int argc, char* argv[]) {
                           receiver.StoreDirectoryDescriptor(), "receiver-stop-v1.json"));
     if (!stop_record.Open(receiver.StoreDirectoryDescriptor(), "receiver-stop-v1.json",
                           RunningRecord(options, recovery))) {
-      std::cerr << "Unable to open the artifact receiver stop record: " << std::strerror(errno)
+      std::cerr << "Unable to open the artifact receiver stop record: " << SystemErrorMessage(errno)
                 << '\n';
       return 1;
     }
     Run run;
     bool received = false;
     if (options.socket_path.empty()) {
-      received = ReceiveStream(std::cin, receiver, -1);
+      received = ReceiveStream(std::cin, receiver, nullptr);
       receiver.AbandonStreams();
       if (!received) {
         run.reason = "invalid_input";
@@ -598,7 +516,7 @@ int main(const int argc, char* argv[]) {
       }
     } else {
       if (!InstallSignalHandlers()) {
-        std::cerr << "Unable to install artifact receiver signal handlers: " << std::strerror(errno)
+        std::cerr << "Unable to install artifact receiver signal handlers: " << SystemErrorMessage(errno)
                   << '\n';
         return 1;
       }
@@ -608,14 +526,16 @@ int main(const int argc, char* argv[]) {
         std::cerr << error << '\n';
         return 1;
       }
-      const ScopedDescriptor listener(reb::ListenOnLocalSocket(options.socket_path, error));
-      if (!listener.is_valid()) {
+      reb::LocalIpcListener listener;
+      if (!reb::LocalIpcListener::Listen(options.socket_path, listener, error)) {
         std::cerr << error << '\n';
         return 1;
       }
+#if !defined(_WIN32)
       const ScopedSocketPath socket_path(options.socket_path);
+#endif
       std::cerr << "Artifact receiver listening on " << options.socket_path << '\n';
-      received = ReceiveSocketConnections(listener.get(), options, token, receiver, run);
+      received = ReceiveConnections(listener, options, token, receiver, run);
     }
     PrintStats(receiver);
     const bool store_synced = receiver.SyncStore(true);
@@ -626,7 +546,7 @@ int main(const int argc, char* argv[]) {
             store_synced ? reb::services::SyncLevel::kFull : reb::services::SyncLevel::kFailed),
         true);
     if (!recorded) {
-      std::cerr << "Unable to write the artifact receiver stop record: " << std::strerror(errno)
+      std::cerr << "Unable to write the artifact receiver stop record: " << SystemErrorMessage(errno)
                 << '\n';
     }
     return clean && recorded ? 0 : 1;
