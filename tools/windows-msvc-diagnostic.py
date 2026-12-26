@@ -5,85 +5,31 @@ cl.exe/link.exe and surface the output as GitHub Actions annotations.
 The Muse GitHub app cannot read Actions job logs (403), so a failing
 windows-latest build is otherwise blind. This runs at CMake configure
 time, always exits 0, and is removed once the MSVC build is green again.
-Unlike the stage-1 version it also links, because a missing .lib (which
-a mingw cross-link masks) fails the build step just like a compile error.
+
+The translation-unit list is derived from CMakeLists.txt at run time and
+every path is verified to exist, so a stale hand-maintained list cannot
+invent failures. Each compiler/linker error line is emitted as its own
+::error:: annotation (multiline annotations are truncated in the public
+Actions view), capped per file so one broken header cannot flood the run.
 """
 
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
-CORE = [
-    "src/capture/event.cpp",
-    "src/capture/vm_dispatch.cpp",
-    "src/capture/vm_finding.cpp",
-    "src/evidence/artifact.cpp",
-    "src/evidence/artifact_manifest.cpp",
-    "src/evidence/artifact_store.cpp",
-    "src/evidence/artifact_stream.cpp",
-    "src/evidence/event_broker.cpp",
-    "src/evidence/origin_trace.cpp",
-    "src/evidence/request_signal_profile.cpp",
-    "src/transport/local_ipc.cpp",
-]
-RECORDING = [
-    "src/recording/recorder.cpp",
-    "src/recording/recorder_drain.cpp",
-    "src/recording/recorder_files.cpp",
-    "src/recording/recorder_ipc.cpp",
-    "src/recording/recorder_platform.cpp",
-    "src/recording/recording_format.cpp",
-    "src/recording/recording_inputs.cpp",
-    "src/recording/recording_verify.cpp",
-]
-APPS = [
-    "apps/reb-event-producer/main.cpp",
-    "apps/reb-artifact-producer/main.cpp",
-    "services/event-broker/main.cpp",
-    "services/artifact-receiver/main.cpp",
-    "services/recorder/main.cpp",
-    "apps/reb-recording-verify/main.cpp",
-    "apps/native-console/main.cpp",
-]
-TESTS = [
-    "tests/artifact_test.cpp",
-    "tests/debugger_observation_test.cpp",
-    "tests/debugger_pause_wire_test.cpp",
-    "tests/event_broker_test.cpp",
-    "tests/event_test.cpp",
-    "tests/js_dispatch_test.cpp",
-    "tests/js_invocation_test.cpp",
-    "tests/local_ipc_test.cpp",
-    "tests/network_scope_test.cpp",
-    "tests/tab_link_test.cpp",
-    "tests/vm_dispatch_test.cpp",
-    "tests/websocket_test.cpp",
-]
-RECORDING_TESTS = [
-    "tests/recording_ring_test.cpp",
-    "tests/recording_verify_test.cpp",
-    "tests/recording_ipc_test.cpp",
-]
-SOURCES = CORE + RECORDING + APPS + TESTS + RECORDING_TESTS
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Executable -> (extra sources beyond the app/test TU, extra libs).
-# Mirrors CMakeLists.txt link lines exactly, including which targets do
-# NOT get synchronization.lib, so a missing-lib link error reproduces.
-LINKS = {}
-for app in APPS[:4]:
-    LINKS[app] = (CORE, [])
-LINKS["services/recorder/main.cpp"] = (RECORDING + CORE, ["synchronization.lib"])
-LINKS["apps/reb-recording-verify/main.cpp"] = (
-    RECORDING + CORE,
-    ["synchronization.lib"],
-)
-LINKS["apps/native-console/main.cpp"] = (CORE, [])
-for test in TESTS:
-    LINKS[test] = (CORE, [])
-for test in RECORDING_TESTS:
-    LINKS[test] = (RECORDING + CORE, ["synchronization.lib"])
+# Sources CMakeLists.txt names but the Windows build does not compile:
+# the decoder needs zlib (REB_BUILD_DECODER is OFF on WIN32) and the
+# console I/O implementation is POSIX-only (NOT WIN32 in CMakeLists.txt).
+EXCLUDED_PREFIXES = ("src/analysis/decoder", "apps/reb-decoder/")
+EXCLUDED = {
+    "browser/integration/brave/overlay/components/"
+    "reverse_engineering_browser/common/native_console_io.cc",
+}
 
 FLAGS = [
     "/nologo",
@@ -105,6 +51,65 @@ FLAGS = [
     "/Iinclude",
     "/Ibrowser/integration/brave/overlay",
 ]
+
+MAX_ANNOTATIONS_PER_FILE = 8
+MAX_ANNOTATIONS_TOTAL = 80
+ERROR_RE = re.compile(r"(error|warning) (C|LNK)\d+|fatal error")
+
+
+def cmake_sources():
+    """Every .cpp/.cc the Windows CMake build compiles, from CMakeLists.txt."""
+    with open(os.path.join(ROOT, "CMakeLists.txt"), encoding="utf-8") as handle:
+        text = handle.read()
+    text = re.sub(r"#[^\n]*", "", text)
+    sources = []
+    for path in re.findall(r"[A-Za-z0-9_./-]+\.(?:cpp|cc)\b", text):
+        # Skip template fragments like /main.cpp from apps/${app}/main.cpp;
+        # the foreach expansions below add the real paths.
+        if path.startswith("/") or "$" in path:
+            continue
+        if path not in sources:
+            sources.append(path)
+    for apps in re.findall(r"foreach\(app ([^)]*)\)", text):
+        for app in apps.split():
+            sources.append(f"apps/{app}/main.cpp")
+    test_names = []
+    match = re.search(r"set\(reb_tests([^)]*)\)", text)
+    if match:
+        test_names += match.group(1).split()
+    for tests in re.findall(r"foreach\(test ([^)]*)\)", text):
+        test_names += [name for name in tests.split() if name != "${reb_tests}"]
+    for name in test_names:
+        sources.append(f"tests/{name}.cpp")
+    kept = []
+    for path in sources:
+        if path in EXCLUDED or path.startswith(EXCLUDED_PREFIXES):
+            continue
+        if path not in kept:
+            kept.append(path)
+    return kept
+
+
+def link_plan(sources):
+    """Executable main TU -> (extra TUs, extra libs), mirroring CMakeLists."""
+    core = [
+        s
+        for s in sources
+        if s.startswith(("src/capture/", "src/evidence/", "src/transport/"))
+    ]
+    recording = [s for s in sources if s.startswith("src/recording/")]
+    plan = {}
+    for source in sources:
+        if not source.startswith(("apps/", "services/", "tests/")):
+            continue
+        if source in (
+            "services/recorder/main.cpp",
+            "apps/reb-recording-verify/main.cpp",
+        ) or source.startswith("tests/recording_"):
+            plan[source] = (recording + core, ["synchronization.lib"])
+        else:
+            plan[source] = (core, [])
+    return plan
 
 
 def find_cl():
@@ -134,7 +139,6 @@ def find_cl():
 
 
 def msvc_dir(cl):
-    # .../VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(cl))))
 
 
@@ -150,7 +154,7 @@ def sdk_dirs():
 
 def include_args(cl):
     args = ["/I" + os.path.join(msvc_dir(cl), "include")]
-    kits, version = sdk_dirs()
+    _, version = sdk_dirs()
     if version:
         for part in ("ucrt", "um", "shared"):
             args.append("/I" + os.path.join(version, part))
@@ -163,40 +167,58 @@ def lib_args(cl):
     if version:
         ver = os.path.basename(version)
         for part in ("ucrt", "um"):
-            args.append(
-                "/LIBPATH:" + os.path.join(kits, "Lib", ver, part, "x64")
-            )
+            args.append("/LIBPATH:" + os.path.join(kits, "Lib", ver, part, "x64"))
     return args
 
 
-def annotate(line):
-    escaped = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    print(f"::error::{escaped[:900]}", flush=True)
+class Annotator:
+    def __init__(self):
+        self.total = 0
 
+    def annotate(self, line):
+        escaped = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{escaped[:900]}", flush=True)
+        self.total += 1
 
-def surface(output, seen):
-    for line in output.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if "error" in line or "warning" in line or "LNK" in line:
-            key = line.split(":", 3)[-1][:160]
-            if key not in seen and len(seen) < 60:
-                seen.add(key)
-                annotate(line)
+    def surface(self, source, output):
+        emitted = 0
+        for line in output.splitlines():
+            line = line.strip()
+            if not line or not ERROR_RE.search(line):
+                continue
+            if emitted >= MAX_ANNOTATIONS_PER_FILE:
+                break
+            if self.total >= MAX_ANNOTATIONS_TOTAL:
+                return
+            self.annotate(f"diagnostic [{source}]: {line}")
+            emitted += 1
+        if emitted == 0 and output.strip():
+            tail = [line.strip() for line in output.splitlines() if line.strip()]
+            for line in tail[-3:]:
+                if self.total < MAX_ANNOTATIONS_TOTAL:
+                    self.annotate(f"diagnostic [{source}]: {line}")
 
 
 def main():
+    os.chdir(ROOT)
+    out = Annotator()
+    sources = cmake_sources()
+    missing = [s for s in sources if not os.path.isfile(s)]
+    for source in missing:
+        out.annotate(f"diagnostic: CMakeLists.txt names a missing file: {source}")
+    sources = [s for s in sources if s not in missing]
     cl = find_cl()
     if cl is None:
-        annotate("diagnostic: cl.exe not found")
+        out.annotate("diagnostic: cl.exe not found")
         return 0
-    annotate(f"diagnostic: using {cl}")
-    seen = set()
-    failures = 0
+    out.annotate(
+        f"diagnostic: {len(sources)} translation units from CMakeLists.txt, "
+        f"{len(missing)} missing, using {cl}"
+    )
+    failures = []
     objs = {}
     with tempfile.TemporaryDirectory() as tmp:
-        for source in SOURCES:
+        for source in sources:
             obj = os.path.join(tmp, source.replace("/", "_") + ".obj")
             objs[source] = obj
             result = subprocess.run(
@@ -205,41 +227,42 @@ def main():
                 text=True,
                 errors="replace",
             )
-            output = (result.stdout or "") + (result.stderr or "")
             if result.returncode != 0:
-                failures += 1
-                annotate(f"diagnostic: compile failed: {source}")
-            surface(output, seen)
-        annotate(
-            f"diagnostic: {failures} of {len(SOURCES)} translation units failed"
+                failures.append(source)
+                out.annotate(f"diagnostic: compile failed: {source}")
+                out.surface(source, (result.stdout or "") + (result.stderr or ""))
+        out.annotate(
+            f"diagnostic: {len(failures)} of {len(sources)} translation "
+            "units failed to compile"
         )
+        plan = link_plan(sources)
         link = os.path.join(os.path.dirname(cl), "link.exe")
         link_failures = 0
-        for main_source, (extra, libs) in LINKS.items():
-            exe = os.path.join(
-                tmp, main_source.replace("/", "_") + ".exe"
-            )
+        skipped = 0
+        for main_source, (extra, libs) in plan.items():
+            needed = [main_source, *extra]
+            if any(s in failures for s in needed):
+                skipped += 1
+                continue
+            exe = os.path.join(tmp, main_source.replace("/", "_") + ".exe")
             cmd = [
                 link,
                 "/nologo",
                 "/OUT:" + exe,
-                objs[main_source],
-                *[objs[s] for s in extra],
+                *[objs[s] for s in needed],
                 "advapi32.lib",
                 "bcrypt.lib",
                 *libs,
                 *lib_args(cl),
             ]
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, errors="replace"
-            )
-            output = (result.stdout or "") + (result.stderr or "")
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
             if result.returncode != 0:
                 link_failures += 1
-                annotate(f"diagnostic: link failed: {main_source}")
-            surface(output, seen)
-        annotate(
-            f"diagnostic: {link_failures} of {len(LINKS)} links failed"
+                out.annotate(f"diagnostic: link failed: {main_source}")
+                out.surface(main_source, (result.stdout or "") + (result.stderr or ""))
+        out.annotate(
+            f"diagnostic: {link_failures} links failed, {skipped} skipped "
+            f"(missing objects), {len(plan)} executables total"
         )
     return 0
 
