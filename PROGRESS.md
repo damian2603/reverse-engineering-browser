@@ -1,8 +1,9 @@
 # Windows Port Progress
 
-**Last updated:** 2026-12-26 17:4x CET  
+**Last updated:** 2026-12-26 17:42 CET  
 **Branch:** `windows-port`  
-**Current HEAD at audit:** `f097dab426cfb89e9f1358135982e518ccc6fd6e`  
+**Last code HEAD audited:** `f097dab426cfb89e9f1358135982e518ccc6fd6e`  
+**Latest documentation commits:** `fc572ade81e79c21c207079fa807a9febdef2ad5` (progress), `48a74acd441abd46837c8ebbdad9276dd3b3ec56` (handoff), `6f82fa9c9dae722e8ac455721e863336a63b980b` (blocker inventory)  
 **Baseline / branch point:** `3928d9947b1ed11752d992c77c86f64e537eb5ea`  
 **Branch distance:** 111 commits ahead / 0 behind `main` (GitHub compare).  
 **Upstream:** https://github.com/sunghoojung/reverse-engineering-browser
@@ -13,7 +14,7 @@
 - **Current task:** WIN-RUST-010 — make the backend crate compile for native Windows without hiding or disabling Native Console functionality; then port process/session lifecycle to Win32.
 - **Overall verified product parity:** 0% end-to-end verified. This is intentionally distinct from the substantial component work below.
 - **Latest Windows workflow:** [#51975452771](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51975452771) on HEAD `f097dab`: CMake configure PASS, MSVC Release build PASS, CTest PASS, Rust backend `cargo check --locked --lib` FAIL.
-- **Latest CI issue:** Native Console C++ transport has been added and is being compiled, but the workflow's Rust backend check now exposes remaining Unix-only backend modules. The exact failing compiler output was not available through the repository metadata endpoint during this audit; retrieve the job log before editing Rust modules. Do not guess at the first compiler error.
+- **Latest CI issue:** Native Console C++ transport has been added and is being compiled, but the workflow's Rust backend check now exposes remaining Unix-only backend modules. The decoded job log was retrieved. `cargo check` fails with 77 errors spanning live_wasm, native_console, native_debugger_pause, recording_stream replay and vm_replay. The exact error groups and Windows replacement requirements are recorded in `BLOCKERS.md` (WIN-B-018).
 - **Important stale-doc correction:** the previous handoff and earlier sections in this file are historical snapshots, not current HEAD. In particular, they predate service/storage integration and the later backend/Native Console work.
 
 ## Completed and evidenced
@@ -50,7 +51,7 @@ These changes are present in source but are not yet a passing native Windows bac
 
 ## Current blockers / exact next sequence
 
-1. **WIN-RUST-010 — diagnose Rust Windows compile failure.** Obtain full log for workflow #51975452771, capture the first actionable compiler diagnostic, and fix that issue without suppressing modules or weakening Linux/macOS behavior.
+1. **WIN-RUST-010 — port the backend platform layer in vertical slices.** The current log confirms 77 errors across five areas. Start with a shared secure Windows filesystem/IPC/process abstraction, then migrate live_wasm, debugger pause, Native Console, recording replay and VM replay in dependency order. Do not try to silence all errors with broad cfg gates.
 2. **WIN-CONSOLE-020 — port Native Console Rust process/session boundary.** Replace Unix process groups with Windows Job Objects (kill-on-close, descendants contained); replace `/dev/urandom` with `getrandom`/Windows CSPRNG; replace `PermissionsExt`/mode bits with an explicit user-only NTFS ACL strategy; use Named Pipe endpoint names rather than filesystem socket paths; create and validate a private session directory; preserve cancellation, child ownership and cleanup semantics.
 3. **WIN-LEASE-030 — workspace lease and evidence filesystem.** Finish Windows ACL/reparse/hardlink-aware lease creation, exclusive ownership, atomic replace and safe cleanup; add adversarial native Windows tests.
 4. **WIN-IPC-040 — integrated service runtime.** Add a real Named Pipe client → Artifact Receiver → ACK test, plus Event Broker service runtime tests and stop/drain/final-record accounting. Preserve capture-stop vs session-end reason semantics (do not map every stop to SIGTERM).
