@@ -1149,26 +1149,51 @@ bool EvidenceFileBuffer::ReadAt(const std::span<std::byte> output,
     errno = EINVAL;
     return false;
   }
+  LARGE_INTEGER zero{};
+  LARGE_INTEGER original_position{};
+  if (!SetFilePointerEx(handle_, zero, &original_position, FILE_CURRENT)) {
+    SetErrnoFromLastError();
+    return false;
+  }
   LARGE_INTEGER position{};
   position.QuadPart = static_cast<LONGLONG>(offset);
   if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN)) {
     SetErrnoFromLastError();
     return false;
   }
+
+  DWORD read_error = ERROR_SUCCESS;
+  int read_errno = 0;
   std::size_t done = 0;
   while (done < output.size()) {
     const DWORD requested =
         static_cast<DWORD>(std::min<std::size_t>(output.size() - done, MAXDWORD));
     DWORD received = 0;
     if (!ReadFile(handle_, output.data() + done, requested, &received, nullptr)) {
-      SetErrnoFromLastError();
-      return false;
+      read_error = GetLastError();
+      break;
     }
     if (received == 0) {
-      errno = EIO;
-      return false;
+      read_errno = EIO;
+      break;
     }
     done += received;
+  }
+
+  // ReadAt is position-independent, like POSIX pread. Restore the shared
+  // synchronous file pointer even when the read itself fails.
+  if (!SetFilePointerEx(handle_, original_position, nullptr, FILE_BEGIN)) {
+    SetErrnoFromLastError();
+    return false;
+  }
+  if (read_error != ERROR_SUCCESS) {
+    SetLastError(read_error);
+    SetErrnoFromLastError();
+    return false;
+  }
+  if (read_errno != 0) {
+    errno = read_errno;
+    return false;
   }
   return true;
 }

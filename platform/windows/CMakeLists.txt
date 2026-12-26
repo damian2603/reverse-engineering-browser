@@ -51,3 +51,22 @@ target_compile_features(reb_windows_event_broker PRIVATE cxx_std_20)
 target_compile_definitions(reb_windows_event_broker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(reb_windows_event_broker PRIVATE /W4 /WX /permissive- /sdl)
 target_link_libraries(reb_windows_event_broker PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)
+
+
+# Compile all production artifact-store sources against the guarded Windows
+# file API. Runtime service wiring is a separate acceptance gate.
+add_library(reb_windows_artifact_core STATIC
+  ../../src/evidence/artifact.cpp
+  ../../src/evidence/artifact_manifest.cpp
+  ../../src/evidence/artifact_store.cpp
+  ../../src/evidence/artifact_stream.cpp
+)
+target_include_directories(reb_windows_artifact_core
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../src/evidence"
+)
+target_compile_features(reb_windows_artifact_core PRIVATE cxx_std_20)
+target_compile_definitions(reb_windows_artifact_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(reb_windows_artifact_core PRIVATE /W4 /WX /permissive- /sdl)
+target_link_libraries(reb_windows_artifact_core PRIVATE reb_windows_local_ipc Advapi32 Bcrypt)

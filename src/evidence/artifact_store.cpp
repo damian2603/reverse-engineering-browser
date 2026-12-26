@@ -303,9 +303,9 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
 
 const char* ArtifactReceiver::DiskReserveRefusal(const std::uint64_t bytes,
                                                  ArtifactReceiveStatus& status) const noexcept {
-  // Read at every admission rather than cached: fstatvfs costs well under a
-  // microsecond, about 1% of hashing and writing one 64 KiB frame, and each
-  // reading also counts what other writers on the volume used since the last.
+  // Read at every admission rather than cached: the volume query is small
+  // compared with hashing and writing a 64 KiB frame, and each read also
+  // counts what other writers on the volume used since the last.
   std::uint64_t available = 0;
   if (!EvidenceGuard::AvailableBytes(evidence_guard_.Directory(), available)) {
     status = ArtifactReceiveStatus::kIoError;
