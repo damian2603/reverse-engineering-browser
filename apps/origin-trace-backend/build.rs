@@ -175,8 +175,10 @@ fn main() {
 /// upstream revision without an edit's text stops the build, so the fix is
 /// either carried over or dropped on purpose.
 fn fixed(source: &Path, fix: &Fix, out: &Path) -> PathBuf {
+    // Normalize CRLF checkouts on Windows before applying LF upstream edits.
     let mut text = std::fs::read_to_string(source)
-        .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+        .unwrap_or_else(|error| panic!("{}: {error}", source.display()))
+        .replace("\r\n", "\n");
     for edit in fix.edits {
         assert_eq!(
             text.matches(edit.upstream).count(),
