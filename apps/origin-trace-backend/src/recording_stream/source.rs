@@ -13,10 +13,40 @@ use crate::session_completeness::recording::{REPORT_FILE, was_recorded};
 use serde_json::Value;
 use std::{
     fs::File,
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(read) => {
+                offset = offset.checked_add(read as u64).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow")
+                })?;
+                buffer = &mut buffer[read..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
 
 pub const CHUNK_HEADER_BYTES: u64 = 64;
 /// Words in every chunk of a stream but its last (16 MiB).
@@ -290,7 +320,7 @@ pub fn parse_chunk(path: &Path, number: u64) -> std::io::Result<ChunkMeta> {
         return Ok(meta);
     }
     let mut header = [0u8; CHUNK_HEADER_BYTES as usize];
-    file.read_exact_at(&mut header, 0)?;
+    read_exact_at(&file, &mut header, 0)?;
     let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
     let half = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     if &header[..8] != CHUNK_MAGIC {
@@ -533,7 +563,7 @@ impl WordSource for StreamFiles {
             let n = ((chunk.words - within) as usize).min(out.len() - done);
             let mut bytes = vec![0u8; n * 8];
             let file = self.file(chunk)?;
-            file.read_exact_at(&mut bytes, CHUNK_HEADER_BYTES + within * 8)
+            read_exact_at(&file, &mut bytes, CHUNK_HEADER_BYTES + within * 8)
                 .map_err(|error| {
                     StreamError::at_word(
                         Reason::Io,
