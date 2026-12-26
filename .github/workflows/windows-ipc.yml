@@ -22,10 +22,13 @@ jobs:
   msvc-x64:
     name: MSVC x64 — Named Pipe transport
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install the repository-pinned formatter
         shell: pwsh
@@ -34,6 +37,8 @@ jobs:
           clang-format --version
           clang-format -i services/event-broker/main.cpp services/artifact-receiver/main.cpp services/stop_signal.hpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp include/reb/evidence_guard.hpp include/reb/evidence_guard_windows.hpp platform/windows/evidence_guard.cpp platform/windows/local_ipc_test.cpp src/evidence/artifact.cpp src/evidence/artifact_internal.hpp src/evidence/artifact_manifest.cpp src/evidence/artifact_sha256.hpp src/evidence/artifact_store.cpp src/evidence/artifact_stream.cpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustfmt --edition 2024 apps/origin-trace-backend/src/capture.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Commit repository-formatted services and artifact sources
         if: github.event_name == 'push' && github.ref == 'refs/heads/windows-port'
@@ -41,7 +46,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add services/event-broker/main.cpp services/artifact-receiver/main.cpp services/stop_signal.hpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp include/reb/evidence_guard.hpp include/reb/evidence_guard_windows.hpp platform/windows/evidence_guard.cpp platform/windows/local_ipc_test.cpp src/evidence/artifact.cpp src/evidence/artifact_internal.hpp src/evidence/artifact_manifest.cpp src/evidence/artifact_sha256.hpp src/evidence/artifact_store.cpp src/evidence/artifact_stream.cpp
+          git add services/event-broker/main.cpp services/artifact-receiver/main.cpp services/stop_signal.hpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp include/reb/evidence_guard.hpp include/reb/evidence_guard_windows.hpp platform/windows/evidence_guard.cpp platform/windows/local_ipc_test.cpp src/evidence/artifact.cpp src/evidence/artifact_internal.hpp src/evidence/artifact_manifest.cpp src/evidence/artifact_sha256.hpp src/evidence/artifact_store.cpp src/evidence/artifact_stream.cpp apps/origin-trace-backend/src/capture.rs
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 1) {
             git commit -m "style: format Windows IPC, evidence, broker, receiver and artifact integration with clang-format 18.1.8"
@@ -60,3 +65,6 @@ jobs:
 
       - name: Run native Windows tests
         run: ctest --test-dir build/windows-ipc -C Release --output-on-failure
+
+      - name: Check the Origin Trace backend with MSVC
+        run: cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --lib
