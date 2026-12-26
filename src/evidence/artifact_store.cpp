@@ -201,8 +201,8 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   const std::string digest_hex = DigestHex(digest);
   const std::string blob_name = digest_hex + ".bin";
   bool blob_created = false;
-  if (!EvidenceGuard::PublishFileNoReplace(directory, temporary_name,
-                                           blob_directory_.Descriptor(), blob_name)) {
+  if (!EvidenceGuard::PublishFileNoReplace(directory, temporary_name, blob_directory_.Descriptor(),
+                                           blob_name)) {
     const int publish_error = errno;
     if (publish_error != EEXIST) {
       static_cast<void>(EvidenceGuard::RemoveFile(directory, temporary_name));
@@ -211,7 +211,8 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
     }
     EvidenceFile existing;
     existing.Open(EvidenceGuard::OpenFile(blob_directory_.Descriptor(), blob_name,
-                                          EvidenceOpenMode::kReadOnly), false);
+                                          EvidenceOpenMode::kReadOnly),
+                  false);
     if (!existing) {
       static_cast<void>(EvidenceGuard::RemoveFile(directory, temporary_name));
       return Reject(ArtifactReceiveStatus::kIoError, "Existing artifact blob is unsafe");
@@ -232,8 +233,7 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
       static_cast<void>(SyncEvidenceDirectory(blob_directory_.Descriptor()));
     }
   };
-  if (!SyncEvidenceDirectory(blob_directory_.Descriptor()) ||
-      !SyncEvidenceDirectory(directory)) {
+  if (!SyncEvidenceDirectory(blob_directory_.Descriptor()) || !SyncEvidenceDirectory(directory)) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably commit artifact directories");
   }
@@ -259,8 +259,8 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   const std::string manifest_line = manifest_entry.str();
 
   EvidenceFile manifest;
-  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kWriteAppend),
-                true);
+  manifest.Open(
+      EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kWriteAppend), true);
   if (!manifest) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to open safe artifact manifest");

@@ -412,13 +412,16 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
   const EvidenceNativeHandle directory = evidence_guard_.Directory();
   const std::string temporary_name = StreamFileName(header.artifact_id);
   EvidenceFile temporary;
-  temporary.Open(EvidenceGuard::OpenFile(directory, temporary_name, EvidenceOpenMode::kWriteCreateExclusive),
-                 true);
+  temporary.Open(
+      EvidenceGuard::OpenFile(directory, temporary_name, EvidenceOpenMode::kWriteCreateExclusive),
+      true);
   if (!temporary) {
     return RejectFrame(stream, 0, header.content_size, ArtifactReceiveStatus::kIoError,
                        "Unable to create safe temporary artifact file");
   }
-  const auto remove_temporary = [&] { return EvidenceGuard::RemoveFile(directory, temporary_name); };
+  const auto remove_temporary = [&] {
+    return EvidenceGuard::RemoveFile(directory, temporary_name);
+  };
   if (open) {
     stream_position_ = ArtifactStreamPosition::kFrameBoundary;
     temporary.close();

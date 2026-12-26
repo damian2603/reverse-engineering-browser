@@ -44,7 +44,7 @@ namespace {
 // manifest and the byte limit, and a request or response body is sensitive, so
 // they must not outlive the session that wrote them.
 [[nodiscard]] bool RemoveAbandonedStreamFiles(const EvidenceNativeHandle directory,
-                                                std::uint64_t& removed) {
+                                              std::uint64_t& removed) {
   std::vector<std::string> names;
   if (!EvidenceGuard::EnumerateFiles(directory, names)) {
     return false;
@@ -138,7 +138,8 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveStreamFrame(std::istream& stream,
   stream_position_ = ArtifactStreamPosition::kFrameBoundary;
   EvidenceFile chunk;
   chunk.Open(EvidenceGuard::OpenFile(evidence_guard_.Directory(), open.temporary_name,
-                                     EvidenceOpenMode::kWriteAppend), true);
+                                     EvidenceOpenMode::kWriteAppend),
+             true);
   if (!chunk) {
     DropStream(frame.artifact_id);
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to open artifact stream data file");
@@ -180,9 +181,12 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
   const EvidenceNativeHandle directory = evidence_guard_.Directory();
   const std::string snapshot_name = StreamFileName(snapshot_id);
   EvidenceFile source;
-  source.Open(EvidenceGuard::OpenFile(directory, open.temporary_name, EvidenceOpenMode::kReadOnly), false);
+  source.Open(EvidenceGuard::OpenFile(directory, open.temporary_name, EvidenceOpenMode::kReadOnly),
+              false);
   EvidenceFile copy;
-  copy.Open(EvidenceGuard::OpenFile(directory, snapshot_name, EvidenceOpenMode::kWriteCreateExclusive), true);
+  copy.Open(
+      EvidenceGuard::OpenFile(directory, snapshot_name, EvidenceOpenMode::kWriteCreateExclusive),
+      true);
   bool copied = static_cast<bool>(source) && static_cast<bool>(copy);
   std::array<char, 64 * 1024> buffer{};
   for (std::uint64_t remaining = open.size; copied && remaining > 0;) {
@@ -234,8 +238,8 @@ ArtifactReceiveStatus ArtifactReceiver::End(const std::uint64_t artifact_id,
   }
   const EvidenceNativeHandle directory = evidence_guard_.Directory();
   EvidenceFile durable_file;
-  durable_file.Open(EvidenceGuard::OpenFile(directory, open.temporary_name,
-                                            EvidenceOpenMode::kReadWrite), true);
+  durable_file.Open(
+      EvidenceGuard::OpenFile(directory, open.temporary_name, EvidenceOpenMode::kReadWrite), true);
   const bool durable = static_cast<bool>(durable_file) && durable_file.Flush(false);
   durable_file.close();
   if (!durable || !durable_file) {
@@ -273,9 +277,10 @@ void ArtifactReceiver::AbortStream(const std::uint64_t artifact_id,
   if (reason == ArtifactStreamAbortReason::kAlreadyStored && open.size != 0) {
     Sha256 bytes = open.sha256;
     EvidenceFile blob;
-    blob.Open(EvidenceGuard::OpenFile(blob_directory_.Descriptor(),
-                                      DigestHex(bytes.Final()) + ".bin",
-                                      EvidenceOpenMode::kReadOnly), false);
+    blob.Open(
+        EvidenceGuard::OpenFile(blob_directory_.Descriptor(), DigestHex(bytes.Final()) + ".bin",
+                                EvidenceOpenMode::kReadOnly),
+        false);
     stored = static_cast<bool>(blob);
     blob.close();
     stored = stored && static_cast<bool>(blob);
