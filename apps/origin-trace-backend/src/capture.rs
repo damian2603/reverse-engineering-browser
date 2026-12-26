@@ -190,10 +190,7 @@ impl Capture {
         }
         #[cfg(windows)]
         {
-            windows::broker_exited_uncleanly(
-                &self.stop_record,
-                self.session_id.unwrap_or_default(),
-            )
+            windows::broker_exited_uncleanly(&self.stop_record, self.session_id.unwrap_or_default())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -443,15 +440,9 @@ mod windows {
         let mut exit = FileTime::default();
         let mut kernel = FileTime::default();
         let mut user = FileTime::default();
-        let times_read = unsafe {
-            GetProcessTimes(
-                process,
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        } != 0;
+        let times_read =
+            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
+                != 0;
         let mut exit_code = 0;
         let status_read = unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0;
         unsafe {
@@ -494,17 +485,7 @@ mod windows {
         }
 
         let mut overlapped = Overlapped::default();
-        if unsafe {
-            LockFileEx(
-                handle,
-                LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            )
-        } != 0
-        {
+        if unsafe { LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut overlapped) } != 0 {
             // We acquired a shared lock: no broker owns the exclusive range.
             let _ = unsafe { UnlockFileEx(handle, 0, 1, 0, &mut overlapped) };
             return false;
