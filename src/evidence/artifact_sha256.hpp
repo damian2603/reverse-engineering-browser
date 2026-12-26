@@ -60,7 +60,8 @@ class Sha256 final {
     const std::uint64_t bit_size = static_cast<std::uint64_t>(total_size_) * 8U;
     block_[block_size_++] = 0x80U;
     if (block_size_ > 56) {
-      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.end(), std::uint8_t{0});
+      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.end(),
+                std::uint8_t{0});
       Transform(block_.data(), 1);
       block_size_ = 0;
     }

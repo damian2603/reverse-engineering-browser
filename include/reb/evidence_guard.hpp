@@ -259,8 +259,7 @@ class EvidenceGuard final {
     return true;
   }
 
-  [[nodiscard]] static bool AvailableBytes(const int directory,
-                                           std::uint64_t& available) noexcept {
+  [[nodiscard]] static bool AvailableBytes(const int directory, std::uint64_t& available) noexcept {
     struct statvfs volume {};
     if (directory < 0 || fstatvfs(directory, &volume) != 0) {
       return false;
@@ -268,8 +267,7 @@ class EvidenceGuard final {
     const std::uint64_t blocks = static_cast<std::uint64_t>(volume.f_bavail);
     const std::uint64_t block_size = static_cast<std::uint64_t>(volume.f_frsize);
     constexpr std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
-    available = block_size != 0 && blocks > maximum / block_size ? maximum
-                                                                  : blocks * block_size;
+    available = block_size != 0 && blocks > maximum / block_size ? maximum : blocks * block_size;
     return true;
   }
 

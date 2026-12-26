@@ -401,16 +401,15 @@ void TestEvidenceGuardAndFiles() {
     std::vector<std::string> root_entries;
     Check(reb::EvidenceGuard::EnumerateFiles(guard.Directory(), root_entries),
           "EvidenceGuard enumerates the private evidence directory");
-    Check(std::find(root_entries.begin(), root_entries.end(), "artifact.tmp") !=
-              root_entries.end(),
+    Check(std::find(root_entries.begin(), root_entries.end(), "artifact.tmp") != root_entries.end(),
           "evidence directory enumeration includes the temporary artifact");
 
     std::uint64_t available_bytes = 0;
     Check(reb::EvidenceGuard::AvailableBytes(guard.Directory(), available_bytes),
           "EvidenceGuard reads the volume's available byte count");
 
-    Check(reb::EvidenceGuard::PublishFileNoReplace(
-              guard.Directory(), "artifact.tmp", blobs.Descriptor(), "published.bin"),
+    Check(reb::EvidenceGuard::PublishFileNoReplace(guard.Directory(), "artifact.tmp",
+                                                   blobs.Descriptor(), "published.bin"),
           "EvidenceGuard publishes an artifact without replacing a destination");
     Check(!reb::EvidenceGuard::InspectFile(guard.Directory(), "artifact.tmp", artifact_info) &&
               errno == ENOENT,
@@ -433,8 +432,8 @@ void TestEvidenceGuardAndFiles() {
     Check(static_cast<bool>(duplicate), "second temporary artifact closes successfully");
 
     errno = 0;
-    Check(!reb::EvidenceGuard::PublishFileNoReplace(
-              guard.Directory(), "duplicate.tmp", blobs.Descriptor(), "published.bin") &&
+    Check(!reb::EvidenceGuard::PublishFileNoReplace(guard.Directory(), "duplicate.tmp",
+                                                    blobs.Descriptor(), "published.bin") &&
               errno == EEXIST,
           "publication refuses to overwrite an existing artifact");
     Check(reb::EvidenceGuard::InspectFile(guard.Directory(), "duplicate.tmp", artifact_info) &&

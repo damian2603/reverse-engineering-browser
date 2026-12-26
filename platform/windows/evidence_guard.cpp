@@ -837,10 +837,10 @@ bool EvidenceGuard::RemoveFile(const EvidenceNativeHandle directory,
         !ValidateDirectoryHandle(directory, sid, false)) {
       return false;
     }
-    HANDLE raw = CreateFileW(target_path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                             OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    HANDLE raw =
+        CreateFileW(target_path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (raw == INVALID_HANDLE_VALUE) {
       SetErrnoFromLastError();
       return false;
@@ -895,9 +895,9 @@ bool EvidenceGuard::EnumerateFiles(const EvidenceNativeHandle directory,
       if (wide == L"." || wide == L"..") {
         continue;
       }
-      const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
-                                               static_cast<int>(wide.size()), nullptr, 0,
-                                               nullptr, nullptr);
+      const int required =
+          WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+                              static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
       if (required <= 0) {
         const DWORD error = GetLastError();
         FindClose(raw_find);
@@ -907,8 +907,8 @@ bool EvidenceGuard::EnumerateFiles(const EvidenceNativeHandle directory,
       }
       std::string name(static_cast<std::size_t>(required), '\0');
       if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
-                              static_cast<int>(wide.size()), name.data(), required,
-                              nullptr, nullptr) != required) {
+                              static_cast<int>(wide.size()), name.data(), required, nullptr,
+                              nullptr) != required) {
         const DWORD error = GetLastError();
         FindClose(raw_find);
         SetLastError(error);

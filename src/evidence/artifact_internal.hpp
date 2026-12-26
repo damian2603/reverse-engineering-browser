@@ -27,7 +27,8 @@ std::uint64_t CompleteManifestBytes(const EvidenceFile& manifest, std::uint64_t 
 bool TruncateManifest(EvidenceNativeHandle directory, std::uint64_t size) noexcept;
 
 std::string StreamFileName(std::uint64_t artifact_id);
-[[nodiscard]] bool RemoveAbandonedStreamFiles(EvidenceNativeHandle directory, std::uint64_t& removed);
+[[nodiscard]] bool RemoveAbandonedStreamFiles(EvidenceNativeHandle directory,
+                                              std::uint64_t& removed);
 
 }  // namespace artifact_detail
 

@@ -74,8 +74,8 @@ class StopSignal final {
 
 #include <atomic>
 #include <cerrno>
-#include <cstring>
 #include <csignal>
+#include <cstring>
 #include <initializer_list>
 
 namespace reb::services {
