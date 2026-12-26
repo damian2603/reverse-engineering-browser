@@ -203,6 +203,7 @@ bool ValidateSecurity(const HANDLE handle,
                                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                        &owner, nullptr, &dacl, nullptr, &raw_descriptor);
   if (status != ERROR_SUCCESS) {
+    SetLastError(status);
     errno = Win32ToErrno(status);
     return false;
   }
@@ -219,10 +220,15 @@ bool ValidateSecurity(const HANDLE handle,
   PACL checked_dacl = nullptr;
   SECURITY_DESCRIPTOR_CONTROL control = 0;
   DWORD revision = 0;
-  if (owner == nullptr || !EqualSid(owner, expected) ||
-      !GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) || !present ||
-      checked_dacl == nullptr || dacl == nullptr ||
+  if (owner == nullptr || !EqualSid(owner, expected)) {
+    SetLastError(ERROR_INVALID_OWNER);
+    errno = EACCES;
+    return false;
+  }
+  if (!GetSecurityDescriptorDacl(raw_descriptor, &present, &checked_dacl, &defaulted) ||
+      !present || checked_dacl == nullptr || dacl == nullptr ||
       !GetSecurityDescriptorControl(raw_descriptor, &control, &revision)) {
+    SetLastError(ERROR_INVALID_ACL);
     errno = EACCES;
     return false;
   }
@@ -231,6 +237,7 @@ bool ValidateSecurity(const HANDLE handle,
     if ((control & SE_DACL_PROTECTED) == 0 ||
         !GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) ||
         acl_info.AceCount != 1) {
+      SetLastError(ERROR_INVALID_ACL);
       errno = EACCES;
       return false;
     }
@@ -241,12 +248,14 @@ bool ValidateSecurity(const HANDLE handle,
     }
     const auto* const header = static_cast<const ACE_HEADER*>(raw_ace);
     if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || header->AceFlags != 0) {
+      SetLastError(ERROR_INVALID_ACL);
       errno = EACCES;
       return false;
     }
     const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
     const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
     if (!EqualSid(ace_sid, expected) || (allowed->Mask & GENERIC_ALL) == 0) {
+      SetLastError(ERROR_ACCESS_DENIED);
       errno = EACCES;
       return false;
     }
@@ -271,6 +280,7 @@ bool ValidateSecurity(const HANDLE handle,
     if (ace_header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
       // Object/callback ACEs have different layouts and may grant rights. Do
       // not guess their meaning in a security boundary: reject the ACL.
+      SetLastError(ERROR_INVALID_ACL);
       errno = EACCES;
       return false;
     }
@@ -278,6 +288,7 @@ bool ValidateSecurity(const HANDLE handle,
     const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
     if ((allowed->Mask & kWriteRights) != 0 && !EqualSid(ace_sid, expected) &&
         !IsSystemOrAdministratorsSid(ace_sid)) {
+      SetLastError(ERROR_ACCESS_DENIED);
       errno = EACCES;
       return false;
     }
