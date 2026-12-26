@@ -559,23 +559,37 @@ struct EvidenceEntryInfo final {
     errno = EBADF;
     return false;
   }
-  LARGE_INTEGER position{};
-  position.QuadPart = static_cast<LONGLONG>(offset);
-  if (SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) == FALSE) {
+  // pread leaves the descriptor offset alone; the seek below must not
+  // move the caller's stream position, or a manifest scan for the last
+  // newline would leave the following getline at end of file.
+  LARGE_INTEGER saved{};
+  if (SetFilePointerEx(handle, LARGE_INTEGER{}, &saved, FILE_CURRENT) == FALSE) {
     evidence_detail::SetErrnoFromWin32(GetLastError());
     return false;
   }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(offset);
+  bool ok = SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) != FALSE;
   std::size_t done = 0;
-  while (done < output.size()) {
+  while (ok && done < output.size()) {
     DWORD count = 0;
     const DWORD wanted = static_cast<DWORD>(std::min<std::size_t>(output.size() - done, 1U << 30U));
     if (ReadFile(handle, output.data() + done, wanted, &count, nullptr) == FALSE || count == 0) {
       evidence_detail::SetErrnoFromWin32(GetLastError());
-      return false;
+      ok = false;
+      break;
     }
     done += count;
   }
-  return true;
+  if (!ok && done == 0) {
+    evidence_detail::SetErrnoFromWin32(GetLastError());
+  }
+  const DWORD failure = GetLastError();
+  static_cast<void>(SetFilePointerEx(handle, saved, nullptr, FILE_BEGIN));
+  if (!ok) {
+    evidence_detail::SetErrnoFromWin32(failure);
+  }
+  return ok;
 #else
   std::size_t done = 0;
   while (done < output.size()) {
@@ -606,23 +620,30 @@ struct EvidenceEntryInfo final {
     errno = EBADF;
     return false;
   }
-  LARGE_INTEGER position{};
-  position.QuadPart = static_cast<LONGLONG>(offset);
-  if (SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) == FALSE) {
+  LARGE_INTEGER saved{};
+  if (SetFilePointerEx(handle, LARGE_INTEGER{}, &saved, FILE_CURRENT) == FALSE) {
     evidence_detail::SetErrnoFromWin32(GetLastError());
     return false;
   }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(offset);
+  bool ok = SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) != FALSE;
   std::size_t done = 0;
-  while (done < input.size()) {
+  while (ok && done < input.size()) {
     DWORD count = 0;
     const DWORD wanted = static_cast<DWORD>(std::min<std::size_t>(input.size() - done, 1U << 30U));
     if (WriteFile(handle, input.data() + done, wanted, &count, nullptr) == FALSE || count == 0) {
-      evidence_detail::SetErrnoFromWin32(GetLastError());
-      return false;
+      ok = false;
+      break;
     }
     done += count;
   }
-  return true;
+  const DWORD failure = GetLastError();
+  static_cast<void>(SetFilePointerEx(handle, saved, nullptr, FILE_BEGIN));
+  if (!ok) {
+    evidence_detail::SetErrnoFromWin32(failure);
+  }
+  return ok;
 #else
   std::size_t done = 0;
   while (done < input.size()) {
