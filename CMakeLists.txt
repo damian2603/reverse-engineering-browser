@@ -50,7 +50,8 @@ if(MSVC AND REB_MSVC_DIAGNOSTIC)
   # configure passes REB_MSVC_DIAGNOSTIC=OFF so it cannot recurse. This
   # comes out once the windows-latest build is green again; do not
   # remove it on a compile-only pass, the build step must go green.
-  # Kept for the SEH fault-guard fix until that run confirms it.
+  # Kept until build, ctest and e2e are all green on windows-latest;
+  # the diagnostic now also runs nested ctest/e2e and annotates them.
   find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
   if(REB_DIAGNOSTIC_PYTHON)
     execute_process(

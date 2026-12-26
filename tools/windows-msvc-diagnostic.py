@@ -257,6 +257,69 @@ def nested_build(out, cmake):
                 (build.stdout or "") + (build.stderr or ""),
                 cap=60,
             )
+            return
+        nested_tests(out, cmake, build_dir)
+
+
+def nested_tests(out, cmake, build_dir):
+    """Run ctest and the e2e smoke in the nested tree, annotating failures.
+
+    The workflow ctest step prints --output-on-failure to the job log
+    only, which this automation cannot read, so reproduce it here and
+    surface per-test results plus the failing tests' own output lines.
+    """
+    ctest = os.path.join(os.path.dirname(cmake), "ctest.exe")
+    if not os.path.isfile(ctest):
+        ctest = "ctest"
+    result = subprocess.run(
+        [ctest, "--test-dir", build_dir, "-C", "Release",
+         "--output-on-failure"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=900,
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    out.annotate(f"diagnostic: nested ctest exit {result.returncode}")
+    for line in output.splitlines():
+        if re.search(r"Test\s+#\d+:.*\b(Passed|Failed|Timeout)\b", line):
+            out.annotate(f"diagnostic [ctest]: {line.strip()}")
+    if result.returncode != 0:
+        interesting = re.compile(
+            r"assert|fail|error|expected|actual|terminate|abort|exception|"
+            r"denied|refused|timeout|not held|mismatch",
+            re.IGNORECASE,
+        )
+        emitted = 0
+        for line in output.splitlines():
+            line = line.strip()
+            if not line or not interesting.search(line):
+                continue
+            if re.search(r"Test\s+#\d+:", line):
+                continue
+            if emitted >= 60:
+                break
+            out.annotate(f"diagnostic [ctest-output]: {line}")
+            emitted += 1
+        if emitted == 0:
+            tail = [l.strip() for l in output.splitlines() if l.strip()]
+            for line in tail[-20:]:
+                out.annotate(f"diagnostic [ctest-output]: {line}")
+    e2e = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tests", "windows_e2e.py"),
+         os.path.join(build_dir, "Release")],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=600,
+    )
+    out.annotate(f"diagnostic: nested e2e exit {e2e.returncode}")
+    if e2e.returncode != 0:
+        tail = [l.strip() for l in
+                ((e2e.stdout or "") + (e2e.stderr or "")).splitlines()
+                if l.strip()]
+        for line in tail[-30:]:
+            out.annotate(f"diagnostic [e2e-output]: {line}")
 
 
 def main():
