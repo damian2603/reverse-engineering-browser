@@ -12,9 +12,8 @@ use super::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -55,15 +54,27 @@ impl Replay {
 }
 
 /// A small file of a replay's folder, `None` when there is none that can be read.
-fn read(path: &Path) -> Option<Value> {
-    let file: File = OpenOptions::new()
+#[cfg(unix)]
+fn open_run_file(path: &Path) -> std::io::Result<File> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is no regular file"));
     }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_run_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_fs::open_regular_file(path)
+}
+
+fn read(path: &Path) -> Option<Value> {
+    let file = open_run_file(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MOST_RUN + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MOST_RUN {
