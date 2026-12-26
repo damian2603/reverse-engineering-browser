@@ -347,6 +347,10 @@ void TestEvidenceGuardAndFiles() {
                                                   reb::EvidenceOpenMode::kReadOnly);
     Check(aliased == INVALID_HANDLE_VALUE,
           "EvidenceGuard rejects evidence files with more than one hard link");
+    const BOOL removed_hardlink = DeleteFileW(hardlink_path.c_str());
+    Check(removed_hardlink != FALSE,
+          "DeleteFileW(evidence hardlink) restores the original single-link file");
+    hardlink_created = removed_hardlink == FALSE;
 
     HANDLE read_handle = reb::EvidenceGuard::OpenFile(guard.Directory(), "events.bin",
                                                       reb::EvidenceOpenMode::kReadOnly);
