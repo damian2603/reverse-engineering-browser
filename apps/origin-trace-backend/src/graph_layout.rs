@@ -217,7 +217,6 @@ fn millis(duration: Duration) -> u64 {
 /// Entry for the contained worker process: one request on stdin, then one
 /// reply line per graph, flushed as each layout finishes.
 pub(crate) fn worker_main() -> i32 {
-    use std::os::fd::FromRawFd;
     if crate::js_worker_alloc::contain().is_err() {
         return 70;
     }
@@ -226,13 +225,80 @@ pub(crate) fn worker_main() -> i32 {
     }
     // Triskel's debug paths print to stdout. Keep the reply on a private
     // descriptor and send stray output to stderr, which the server discards.
-    // SAFETY: dup and dup2 only duplicate descriptors this process owns.
-    let reply = unsafe { libc::dup(libc::STDOUT_FILENO) };
-    if reply < 0 || unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
-        return 71;
-    }
-    // SAFETY: reply is a fresh descriptor that nothing else owns.
-    let mut reply = std::io::BufWriter::new(unsafe { std::fs::File::from_raw_fd(reply) });
+    #[cfg(unix)]
+    let mut reply = {
+        use std::os::fd::FromRawFd;
+        // SAFETY: dup and dup2 only duplicate descriptors this process owns.
+        let descriptor = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        if descriptor < 0 || unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+            return 71;
+        }
+        // SAFETY: descriptor is a fresh descriptor that nothing else owns.
+        std::io::BufWriter::new(unsafe { std::fs::File::from_raw_fd(descriptor) })
+    };
+    #[cfg(windows)]
+    let mut reply = {
+        use std::{
+            ffi::c_void,
+            os::windows::io::{FromRawHandle, RawHandle},
+        };
+        #[link(name = "ucrt")]
+        unsafe extern "C" {
+            fn _dup(descriptor: i32) -> i32;
+            fn _dup2(source: i32, target: i32) -> i32;
+            fn _get_osfhandle(descriptor: i32) -> isize;
+            fn _close(descriptor: i32) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn DuplicateHandle(
+                source_process: *mut c_void,
+                source: *mut c_void,
+                target_process: *mut c_void,
+                target: *mut *mut c_void,
+                access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
+        }
+        // Duplicate CRT stdout before redirecting it: the C++ library uses
+        // the CRT descriptor, not just the Win32 standard handle.
+        let descriptor = unsafe { _dup(1) };
+        if descriptor < 0 {
+            return 71;
+        }
+        if unsafe { _dup2(2, 1) } != 0 {
+            unsafe { _close(descriptor) };
+            return 71;
+        }
+        let raw = unsafe { _get_osfhandle(descriptor) };
+        if raw == -1 {
+            unsafe { _close(descriptor) };
+            return 71;
+        }
+        let process = unsafe { GetCurrentProcess() };
+        let mut duplicate = std::ptr::null_mut();
+        let copied = unsafe {
+            DuplicateHandle(
+                process,
+                raw as *mut c_void,
+                process,
+                &mut duplicate,
+                0,
+                0,
+                2, // DUPLICATE_SAME_ACCESS
+            )
+        };
+        unsafe { _close(descriptor) };
+        if copied == 0 || duplicate.is_null() {
+            return 71;
+        }
+        // SAFETY: DuplicateHandle returned an independently owned handle.
+        std::io::BufWriter::new(unsafe {
+            std::fs::File::from_raw_handle(duplicate as RawHandle)
+        })
+    };
     if watch_memory().is_err() {
         return 71;
     }

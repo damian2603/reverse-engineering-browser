@@ -1,15 +1,9 @@
-//! Containment of the `--graph-layout-worker` process: no core dump, and a
-//! watchdog that ends it at the resident memory limit.
+//! Containment of the `--graph-layout-worker` process: no interactive crash
+//! dialog and a watchdog that ends it at the resident memory limit.
 use super::{MEMORY, MEMORY_EXIT};
 use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 
-/// The worker writes no core dump. A crash is this graph's outcome, and a
-/// dump would hold an image of the request's graphs. On Linux a piped
-/// `core_pattern` (Apport, systemd-coredump) ignores `RLIMIT_CORE` and keeps
-/// the crashed process, with its reply pipe open, until the helper returns,
-/// so the crash and the graphs after it would wait on the helper. A process
-/// that is not dumpable is never dumped, so it ends at once and its signal
-/// names the crash.
+#[cfg(unix)]
 pub(super) fn no_core_dump() -> std::io::Result<()> {
     let none = libc::rlimit {
         rlim_cur: 0,
@@ -30,21 +24,33 @@ pub(super) fn no_core_dump() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn no_core_dump() -> std::io::Result<()> {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    // Windows does not create POSIX core files. Suppress crash and critical
+    // error dialogs so a failed disposable worker closes its reply pipe.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    Ok(())
+}
+
 pub(super) fn watch_memory() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("memory watchdog".to_owned())
-        .spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_millis(20));
-                if resident_peak() > MEMORY.load(Relaxed) {
-                    // SAFETY: _exit ends the process without unwinding or locks.
-                    unsafe { libc::_exit(MEMORY_EXIT) };
-                }
+        .spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(20));
+            if resident_peak() > MEMORY.load(Relaxed) {
+                terminate_worker();
             }
         })
         .map(drop)
 }
 
+#[cfg(unix)]
 fn resident_peak() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the zeroed struct it is given.
@@ -58,5 +64,82 @@ fn resident_peak() -> u64 {
         peak
     } else {
         peak.saturating_mul(1024)
+    }
+}
+
+#[cfg(windows)]
+fn resident_peak() -> u64 {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCountersEx,
+            size: u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    let mut counters = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+        private_usage: 0,
+    };
+    // SAFETY: the structure matches PROCESS_MEMORY_COUNTERS_EX and is writable.
+    if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        )
+    } == 0
+    {
+        return 0;
+    }
+    counters.peak_working_set_size as u64
+}
+
+#[cfg(unix)]
+fn terminate_worker() -> ! {
+    // SAFETY: _exit ends the disposable worker without unwinding or locks.
+    unsafe { libc::_exit(MEMORY_EXIT) }
+}
+
+#[cfg(windows)]
+fn terminate_worker() -> ! {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+    }
+    // SAFETY: the current process is the isolated graph-layout worker.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), MEMORY_EXIT as u32);
+        std::hint::unreachable_unchecked()
     }
 }
