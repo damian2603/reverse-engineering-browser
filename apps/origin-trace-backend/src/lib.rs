@@ -82,6 +82,8 @@ pub mod vm_pack;
 mod vm_reachability;
 mod vm_replay;
 mod vm_request_links;
+#[cfg(windows)]
+mod windows_fs;
 mod vm_state;
 pub mod wasm;
 mod wasm_annotations;
