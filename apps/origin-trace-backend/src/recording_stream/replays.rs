@@ -11,11 +11,11 @@ use super::{
 };
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{File, OpenOptions},
     io::Read,
-    #[cfg(unix)]
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 

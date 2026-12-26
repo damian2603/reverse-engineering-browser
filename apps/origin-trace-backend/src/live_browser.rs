@@ -896,7 +896,6 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
                 .open(&temporary)
         }
         .map_err(|_| {
-            unlock_wasm_budget_reset(&lock);
             Error::conflict("The Wasm sample-budget reset file could not be updated.")
                 .with_code(Code::DependencyUnavailable)
         })?;
@@ -912,7 +911,6 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
             file
         }
         .map_err(|_| {
-            unlock_wasm_budget_reset(&lock);
             Error::conflict("The Wasm sample-budget reset file could not be updated.")
                 .with_code(Code::DependencyUnavailable)
         })?;
@@ -923,7 +921,6 @@ fn bump_wasm_budget_reset_locked(path: &Path) -> Result<u64> {
             .truncate(true)
             .open(&temporary)
             .map_err(|_| {
-                unlock_wasm_budget_reset(&lock);
                 Error::conflict("The Wasm sample-budget reset file could not be updated.")
                     .with_code(Code::DependencyUnavailable)
             })?;

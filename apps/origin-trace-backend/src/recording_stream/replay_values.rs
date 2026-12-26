@@ -9,11 +9,11 @@
 use super::error::{Reason, Result, StreamError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
     path::Path,
     time::Instant,
 };

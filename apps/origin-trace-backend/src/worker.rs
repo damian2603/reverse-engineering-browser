@@ -207,6 +207,7 @@ pub async fn run_cancel(
         }=>result,
     };
     match result {
+        Ok(Ok(((), bytes, stderr, status))) => {
             #[cfg(unix)]
             let signal = std::os::unix::process::ExitStatusExt::signal(&status);
             #[cfg(not(unix))]
@@ -223,6 +224,7 @@ pub async fn run_cancel(
                     .max(1)
                     .min(u128::from(u64::MAX)) as u64,
             })
+        }
         Ok(Err(error)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
