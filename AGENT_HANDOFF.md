@@ -182,3 +182,10 @@ Confirmed areas: `live_wasm` UnixStream/uid checks; `native_console` Unix socket
 Documentation commits after the last code audit: `fc572ade81e79c21c207079fa807a9febdef2ad5` (PROGRESS), `48a74acd441abd46837c8ebbdad9276dd3b3ec56` (handoff), `6f82fa9c9dae722e8ac455721e863336a63b980b` (BLOCKERS), `4a7e24ba02544203a7509a79727d6a2908a928ce` (PROGRESS diagnostic update), `62ce693ec72212d886b5489b8cba024598ed8b4d` (WINDOWS_PARITY).
 
 **Current branch HEAD after these documentation commits:** `62ce693ec72212d886b5489b8cba024598ed8b4d`. Latest *code* HEAD tested by Windows CI remains `f097dab426cfb89e9f1358135982e518ccc6fd6e`; documentation-only commits do not change the tested source tree. No source fix has yet been claimed for the 77 Rust errors.
+
+
+## Latest code continuation — 2026-12-26
+
+Current code HEAD before this handoff refresh: `09fb2d955952e63d9826adb08c3d3c11b79d0a5c`. Read `PROGRESS.md` and `BLOCKERS.md` first. The original 77-error CI log predates the following landed changes: Windows positional reads for recording stream chunks; a Win32 reparse-safe regular-file opener; Windows file-open paths for replay values, replay metadata and VM replay reports/states; tests for positional read cursor preservation and short EOF. These are not verified yet. Latest run for that code is #51978528355; retrieve its completed result and job log before further code edits.
+
+Remaining high-priority platform layers are Live Wasm IPC, Native Debugger Pause IPC, Native Console Rust bridge/process lifecycle, and VM replay launcher supervision. Do not disable these modules. Preserve security guarantees and Unix behavior. Native process trees require Windows Job Objects; local IPC requires authenticated current-user Named Pipes; secure files require handle-based reparse/ACL validation. After the new cargo-check result, work from its actual first errors, not from stale 77-error output.
