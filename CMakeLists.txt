@@ -41,6 +41,21 @@ else()
   option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
 endif()
 
+if(MSVC)
+  # Temporary diagnostic: the automation maintaining this branch cannot
+  # read Actions job logs, so surface cl.exe/link.exe output as
+  # annotations. It runs at configure time so its workflow commands reach
+  # the step output unprefixed, and comes out once the windows-latest
+  # build is green again.
+  find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
+  if(REB_DIAGNOSTIC_PYTHON)
+    execute_process(
+      COMMAND ${REB_DIAGNOSTIC_PYTHON}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-msvc-diagnostic.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
+endif()
+
 function(reb_compile_options target)
   if(MSVC)
     # /wd4324: the wire records and the SPSC ring are alignas(64) on
