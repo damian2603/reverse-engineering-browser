@@ -35,6 +35,7 @@
 #include <streambuf>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <vector>
 #if defined(_WIN32)
@@ -304,8 +305,9 @@ class UserOnlySecurity final {
     if (user.empty()) {
       return;
     }
-    const DWORD acl_size = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-                           GetLengthSid(const_cast<std::byte*>(user.data()));
+    const DWORD acl_size =
+        static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
+                           GetLengthSid(const_cast<std::byte*>(user.data())));
     acl_.resize(acl_size);
     auto* acl = reinterpret_cast<ACL*>(acl_.data());
     if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
@@ -1013,7 +1015,9 @@ class EvidenceGuard final {
       return -1;
     }
     DWORD access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    switch (flags & O_ACCMODE) {
+    // MSVC's <fcntl.h> has no O_ACCMODE; the access-mode bits are the
+    // three oldnames, and O_RDWR is 2 there rather than O_RDONLY|O_WRONLY.
+    switch (flags & (O_RDONLY | O_WRONLY | O_RDWR)) {
       case O_RDONLY:
         access |= GENERIC_READ;
         break;
