@@ -695,7 +695,7 @@ impl Recording {
 #[cfg(test)]
 mod positional_read_tests {
     use super::read_exact_at;
-    use std::io::{Read, Seek, SeekFrom};
+    use std::{fs::File, io::{Read, Seek, SeekFrom}};
 
     #[test]
     fn positional_reads_do_not_change_the_shared_file_cursor() {
