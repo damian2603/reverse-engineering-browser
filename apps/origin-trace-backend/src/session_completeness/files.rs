@@ -321,8 +321,8 @@ pub fn journal_clear(store: &Path, entry: &Value) -> std::io::Result<()> {
     file.write_all(&line)?;
     durable(&file)?;
     // The directory entry of a new journal must survive too.
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        #[cfg(unix)]
         durable(&File::open(parent)?)?;
     }
     Ok(())

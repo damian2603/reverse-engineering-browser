@@ -4,6 +4,7 @@
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 pub(super) const MAGIC: u32 = 0x4442_4552;
@@ -122,12 +123,14 @@ impl Status {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn write_all(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     stream.write_all(bytes)?;
     stream.flush()
 }
 
+#[cfg(unix)]
 pub(super) fn silence_sigpipe(stream: &UnixStream) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {

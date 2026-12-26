@@ -29,6 +29,29 @@ impl Drop for ProcessGroup {
 pub(crate) struct ProcessGroup(#[allow(dead_code)] Option<crate::windows_platform::JobObject>);
 #[cfg(not(any(unix, windows)))]
 pub(crate) struct ProcessGroup;
+
+impl ProcessGroup {
+    pub(crate) fn from_child(child: &tokio::process::Child) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            child.id().map(Self)
+        }
+        #[cfg(windows)]
+        {
+            let pid = child.id()?;
+            let job = crate::windows_platform::JobObject::new().ok();
+            if let Some(job) = &job {
+                let _ = job.assign_pid(pid);
+            }
+            Some(Self(job))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Some(Self)
+        }
+    }
+}
 pub struct Output {
     pub bytes: Vec<u8>,
     pub stderr: Vec<u8>,

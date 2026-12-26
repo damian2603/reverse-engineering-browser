@@ -27,6 +27,7 @@ mod inputs_rules;
 mod js_cases;
 #[cfg(unix)]
 mod js_folder;
+#[cfg(unix)]
 mod js_folder_cases;
 mod js_fuzz;
 mod js_ref;

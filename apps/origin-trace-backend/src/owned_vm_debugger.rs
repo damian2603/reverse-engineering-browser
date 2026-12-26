@@ -2,7 +2,9 @@
 //! command channel. In particular, inspecting or exporting it cannot dispatch.
 use crate::error::{Cause, Code, Error, Reason, Result};
 use serde_json::Value;
-use std::{future::Future, io::Read, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::io::Read;
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,

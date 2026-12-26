@@ -761,27 +761,36 @@ impl LiveBrowser {
             )
             .with_code(Code::DependencyUnavailable));
         };
+        #[cfg(not(unix))]
+        {
+            let _ = launcher;
+            Err(Error::conflict(
+                "Stopping a live-session launcher is not supported on this platform.",
+            )
+            .with_code(Code::DependencyUnavailable))
+        }
         // The launcher is this process's parent. A different parent means the
         // launcher is gone and the PID may now name an unrelated process.
         #[cfg(unix)]
-        if unsafe { libc::getppid() } != launcher {
-            return Err(Error::conflict(
-                "The live-session launcher is no longer running; nothing was stopped.",
-            )
-            .with_code(Code::TargetUnavailable));
-        }
-        tokio::spawn(async move {
-            tokio::time::sleep(END_GRACE).await;
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(launcher, libc::SIGTERM);
+        {
+            if unsafe { libc::getppid() } != launcher {
+                return Err(Error::conflict(
+                    "The live-session launcher is no longer running; nothing was stopped.",
+                )
+                .with_code(Code::TargetUnavailable));
             }
-        });
-        let mut result = json!({"ok": true, "action": "end", "ending": true});
-        if self.ending.swap(true, Ordering::Relaxed) {
-            result["already_ending"] = json!(true);
+            tokio::spawn(async move {
+                tokio::time::sleep(END_GRACE).await;
+                unsafe {
+                    libc::kill(launcher, libc::SIGTERM);
+                }
+            });
+            let mut result = json!({"ok": true, "action": "end", "ending": true});
+            if self.ending.swap(true, Ordering::Relaxed) {
+                result["already_ending"] = json!(true);
+            }
+            Ok(result)
         }
-        Ok(result)
     }
 }
 

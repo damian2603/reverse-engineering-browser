@@ -157,7 +157,7 @@ fn is_same_file(path: &Path, file: &File) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = entry;
+        let _ = (entry, own);
         let Ok(candidate) = crate::windows_platform::open_file_nofollow(path, false) else {
             return false;
         };
@@ -177,7 +177,9 @@ fn is_same_file(path: &Path, file: &File) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PublishedEndpoint, has_live_publisher};
+    use super::PublishedEndpoint;
+    #[cfg(unix)]
+    use super::has_live_publisher;
 
     #[test]
     fn retiring_old_session_does_not_remove_replacement_endpoint() {

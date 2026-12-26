@@ -14,10 +14,11 @@
 //! both sides share, `engine` the contract peer's fixture document, and `peer`
 //! the socket server that hosts it.
 
-use crate::{
-    error::{Cause, Code, Error, Reason, Result},
-    validation,
-};
+#[cfg(unix)]
+use crate::error::Cause;
+use crate::error::{Code, Error, Result};
+#[cfg(unix)]
+use crate::{error::Reason, validation};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::{
@@ -27,17 +28,14 @@ use std::{
         net::UnixStream,
     },
     path::Path,
-};
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
     time::Duration,
 };
+use std::{path::PathBuf, sync::atomic::AtomicU64};
 
 mod engine;
 #[cfg(unix)]
 mod peer;
-#[cfg(unix)]
 mod wire;
 
 pub use engine::{
@@ -273,8 +271,9 @@ fn uncertain(cause: Cause, message: &str) -> Error {
     Error::new(status, message).with_reason(Reason::uncertain(cause))
 }
 
+#[cfg(unix)]
 struct Reply {
-    status: Status,
+    status: wire::Status,
     paused: bool,
     resumed: bool,
     body: Value,

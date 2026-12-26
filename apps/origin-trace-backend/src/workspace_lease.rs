@@ -1,8 +1,10 @@
 //! Cooperative workspace transaction lock. The stable sidecar is never renamed
 //! or removed; locking the atomically replaced data file would split ownership.
+#[cfg(not(windows))]
+use crate::error::Code;
 use crate::{
     durable,
-    error::{Code, Error, Result},
+    error::{Error, Result},
 };
 use std::path::Path;
 

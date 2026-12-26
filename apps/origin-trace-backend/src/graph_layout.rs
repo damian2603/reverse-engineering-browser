@@ -20,11 +20,13 @@ mod triskel;
 mod worker;
 
 use crate::error::{Error, Result};
+#[cfg(unix)]
 use drawing::lay_out;
 use exchange::{encode, in_worker};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::{
-    io::{Read, Write},
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
 };

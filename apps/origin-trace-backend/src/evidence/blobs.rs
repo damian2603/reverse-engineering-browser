@@ -2,7 +2,9 @@
 //! directory, byte ranges, and a stream hashed as it is read.
 #[cfg(not(unix))]
 use super::regular_file;
-use super::{escapes, named, open_sized};
+#[cfg(unix)]
+use super::named;
+use super::{escapes, open_sized};
 use crate::error::{Code, Error, Result, check_cancelled};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

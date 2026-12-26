@@ -14,8 +14,10 @@ mod peer;
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(unix)]
+use crate::error::{Cause, Reason};
 use crate::{
-    error::{Cause, Code, Error, Reason, Result},
+    error::{Code, Error, Result},
     validation,
 };
 #[cfg(unix)]

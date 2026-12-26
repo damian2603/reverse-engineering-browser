@@ -75,7 +75,7 @@ fn start_worker() -> Option<(Child, Option<crate::worker::ProcessGroup>)> {
     let mut command =
         crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_VALUE)
             .ok()?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(fault) = super::tests::FAULT.get() {
         command.env(super::tests::FAULT_VARIABLE, fault);
     }
@@ -87,9 +87,9 @@ fn start_worker() -> Option<(Child, Option<crate::worker::ProcessGroup>)> {
     #[cfg(unix)]
     command.process_group(0);
     let child = command.spawn().ok()?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     super::tests::WORKER.set(child.id());
-    let group = child.id().map(crate::worker::ProcessGroup);
+    let group = crate::worker::ProcessGroup::from_child(&child);
     Some((child, group))
 }
 

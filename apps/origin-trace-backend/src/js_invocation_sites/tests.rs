@@ -5,6 +5,7 @@ use super::store::labels_path;
 use super::*;
 use reb_js_lexer::invocation_site::Index;
 use serde_json::json;
+#[cfg(unix)]
 use std::path::Path;
 
 fn fixture() -> Value {
