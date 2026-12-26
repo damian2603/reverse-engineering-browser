@@ -388,10 +388,15 @@ inline bool IdentityOf(const HANDLE handle, FileIdentity& identity) noexcept {
 
 // The entry at `path` is the same file `handle` pins, reached without
 // following a reparse point, so a swapped name cannot pass for it.
-inline bool EntryMatchesHandle(const std::wstring& path, const HANDLE handle) noexcept {
-  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+inline bool EntryMatchesHandle(const std::wstring& path,
+                               const HANDLE handle,
+                               const bool directory = false) noexcept {
+  // Opening a directory by name needs FILE_FLAG_BACKUP_SEMANTICS; without
+  // it CreateFileW refuses every directory, however safe it is.
+  const HANDLE entry = CreateFileW(
+      path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
   if (entry == INVALID_HANDLE_VALUE) {
     return false;
   }
@@ -1282,7 +1287,7 @@ class EvidenceDirectory final {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE ||
         !evidence_detail::ValidateDirectoryHandle(handle, false) ||
-        !evidence_detail::EntryMatchesHandle(path, handle)) {
+        !evidence_detail::EntryMatchesHandle(path, handle, true)) {
       if (handle != INVALID_HANDLE_VALUE) {
         CloseHandle(handle);
       }
