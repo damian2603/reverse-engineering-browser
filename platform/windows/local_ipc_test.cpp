@@ -10,6 +10,7 @@
 #include "stop_signal.hpp"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 #include <array>
@@ -241,12 +242,54 @@ void TestEvidenceGuardAndFiles() {
   bool blobs_created = false;
 
   {
+    HANDLE root_handle = CreateFileW(
+        root.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const DWORD root_open_error =
+        root_handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    Check(root_handle != INVALID_HANDLE_VALUE,
+          ("open private evidence root for ACL inspection (win32=" +
+           std::to_string(root_open_error) + ")").c_str());
+    if (root_handle != INVALID_HANDLE_VALUE) {
+      PSID owner = nullptr;
+      PACL dacl = nullptr;
+      PSECURITY_DESCRIPTOR descriptor = nullptr;
+      const DWORD security_status = GetSecurityInfo(
+          root_handle, SE_FILE_OBJECT,
+          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+          &owner, nullptr, &dacl, nullptr, &descriptor);
+      Check(security_status == ERROR_SUCCESS,
+            ("GetSecurityInfo(private evidence root) (win32=" +
+             std::to_string(security_status) + ")").c_str());
+      if (security_status == ERROR_SUCCESS) {
+        std::wstring expected_sid_text;
+        std::string sid_error;
+        const bool got_sid = reb::windows::CurrentUserSid(expected_sid_text, sid_error);
+        PSID expected_sid = nullptr;
+        const bool parsed_sid = got_sid &&
+            ConvertStringSidToSidW(expected_sid_text.c_str(), &expected_sid) != FALSE;
+        Check(parsed_sid && owner != nullptr && EqualSid(owner, expected_sid),
+              "private evidence test root is owned by the current user SID");
+        if (expected_sid != nullptr) {
+          (void)LocalFree(expected_sid);
+        }
+        if (descriptor != nullptr) {
+          (void)LocalFree(descriptor);
+        }
+      }
+      CloseHandle(root_handle);
+    }
+
     reb::EvidenceGuard guard;
-    const bool acquired =
-        guard.Acquire(std::filesystem::path(root), "store.lock");
+    errno = 0;
+    SetLastError(ERROR_SUCCESS);
+    const bool acquired = guard.Acquire(std::filesystem::path(root), "store.lock");
+    const int acquire_errno = errno;
+    const DWORD acquire_win32 = GetLastError();
     const std::string acquire_detail =
-        "EvidenceGuard acquired a private store lock (errno=" + std::to_string(errno) +
-        ", win32=" + std::to_string(GetLastError()) + ")";
+        "EvidenceGuard acquired a private store lock (errno=" + std::to_string(acquire_errno) +
+        ", win32=" + std::to_string(acquire_win32) + ")";
     Check(acquired, acquire_detail.c_str());
     Check(reb::SyncEvidenceDirectory(guard.Directory()),
           "EvidenceGuard volume supports write-through name publication");
