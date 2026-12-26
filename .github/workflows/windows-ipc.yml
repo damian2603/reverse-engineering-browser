@@ -27,6 +27,29 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Install the repository-pinned formatter
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check clang-format==18.1.8
+          clang-format --version
+          clang-format -i include/reb/local_ipc.hpp src/transport/local_ipc.cpp platform/windows/local_ipc.hpp platform/windows/local_ipc.cpp platform/windows/local_ipc_test.cpp platform/windows/stop_signal.hpp platform/windows/stop_signal.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload formatter output for the source patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-port-clang-format-18.1.8
+          retention-days: 1
+          path: |
+            include/reb/local_ipc.hpp
+            src/transport/local_ipc.cpp
+            platform/windows/local_ipc.hpp
+            platform/windows/local_ipc.cpp
+            platform/windows/local_ipc_test.cpp
+            platform/windows/stop_signal.hpp
+            platform/windows/stop_signal.cpp
+
       - name: Configure with Visual Studio
         run: cmake -S platform/windows -B build/windows-ipc -A x64
 
