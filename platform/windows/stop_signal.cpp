@@ -40,9 +40,9 @@ BOOL WINAPI ConsoleControlHandler(const DWORD control) noexcept {
   AcquireSRWLockShared(&g_handler_lock);
   const HANDLE event = g_stop_event;
   if (event != nullptr) {
-    static_cast<void>(InterlockedCompareExchange(
-        &g_stop_reason, static_cast<LONG>(StopReason::kSessionEnd),
-        static_cast<LONG>(StopReason::kNone)));
+    static_cast<void>(InterlockedCompareExchange(&g_stop_reason,
+                                                 static_cast<LONG>(StopReason::kSessionEnd),
+                                                 static_cast<LONG>(StopReason::kNone)));
   }
   const BOOL handled = event != nullptr && SetEvent(event);
   ReleaseSRWLockShared(&g_handler_lock);
@@ -60,8 +60,8 @@ bool CreatePrivateNamedEvent(const std::wstring& name, HANDLE& output, std::stri
   }
   const std::wstring sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+                                                            &descriptor, nullptr)) {
     error = ErrorText("ConvertStringSecurityDescriptorToSecurityDescriptorW(stop event)",
                       GetLastError());
     return false;
@@ -180,9 +180,9 @@ bool StopSignal::Requested() const noexcept {
 }
 
 StopReason StopSignal::reason() const noexcept {
-  const LONG value = InterlockedCompareExchange(
-      const_cast<volatile LONG*>(&g_stop_reason), static_cast<LONG>(StopReason::kNone),
-      static_cast<LONG>(StopReason::kNone));
+  const LONG value = InterlockedCompareExchange(const_cast<volatile LONG*>(&g_stop_reason),
+                                                static_cast<LONG>(StopReason::kNone),
+                                                static_cast<LONG>(StopReason::kNone));
   if (value == static_cast<LONG>(StopReason::kCaptureStop)) {
     return StopReason::kCaptureStop;
   }
@@ -193,8 +193,8 @@ StopReason StopSignal::reason() const noexcept {
 }
 
 void StopSignal::SetReasonAndSignal(const StopReason reason) noexcept {
-  static_cast<void>(InterlockedCompareExchange(
-      &g_stop_reason, static_cast<LONG>(reason), static_cast<LONG>(StopReason::kNone)));
+  static_cast<void>(InterlockedCompareExchange(&g_stop_reason, static_cast<LONG>(reason),
+                                               static_cast<LONG>(StopReason::kNone)));
   if (event_ != nullptr) {
     static_cast<void>(SetEvent(event_));
   }

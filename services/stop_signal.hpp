@@ -35,10 +35,11 @@ class StopSignal final {
     return true;
   }
 
-  [[nodiscard]] static bool RequestStop(const StopReason reason = StopReason::kSessionEnd) noexcept {
-    const auto native_reason =
-        reason == StopReason::kCaptureStop ? reb::windows::StopReason::kCaptureStop
-                                           : reb::windows::StopReason::kSessionEnd;
+  [[nodiscard]] static bool RequestStop(
+      const StopReason reason = StopReason::kSessionEnd) noexcept {
+    const auto native_reason = reason == StopReason::kCaptureStop
+                                   ? reb::windows::StopReason::kCaptureStop
+                                   : reb::windows::StopReason::kSessionEnd;
     std::string error;
     if (!Instance().RequestStop(native_reason, error)) {
       LastErrorStorage() = error;
