@@ -254,7 +254,14 @@ bool ValidateSecurity(const HANDLE handle,
     }
     const auto* const allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
     const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
-    if (!EqualSid(ace_sid, expected) || (allowed->Mask & GENERIC_ALL) == 0) {
+    // Windows may store the SDDL GENERIC_ALL bit verbatim or map it to the
+    // file object's FILE_ALL_ACCESS mask. Accept either exact grant, but not
+    // a subset of write rights: the private guard/token files require a full
+    // current-user-only ACL.
+    const bool grants_all =
+        (allowed->Mask & GENERIC_ALL) == GENERIC_ALL ||
+        (allowed->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
+    if (!EqualSid(ace_sid, expected) || !grants_all) {
       SetLastError(ERROR_ACCESS_DENIED);
       errno = EACCES;
       return false;
