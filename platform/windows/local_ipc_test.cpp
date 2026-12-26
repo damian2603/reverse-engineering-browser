@@ -542,6 +542,155 @@ void TestArtifactReceiverStorage() {
         "private Windows artifact fixture is removed after all handles close");
 }
 
+void TestNamedPipeArtifactAckRoundTrip() {
+  constexpr std::uint64_t kSession = 0xA612202612260001ULL;
+  const std::wstring pipe_name = TestPipeName();
+  const std::string endpoint = WideToUtf8(pipe_name);
+  const std::wstring root = TestEvidenceDirectoryPath();
+  const std::filesystem::path store(root);
+
+  std::array<wchar_t, 32768> temp_buffer{};
+  const DWORD temp_size =
+      GetTempPathW(static_cast<DWORD>(temp_buffer.size()), temp_buffer.data());
+  Check(temp_size > 0 && temp_size < temp_buffer.size(),
+        "GetTempPathW(Named Pipe artifact integration) failed");
+  const std::wstring token_path_wide =
+      std::wstring(temp_buffer.data(), temp_size) + L"reb-artifact-pipe-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".txt";
+  const std::string token_path = WideToUtf8(token_path_wide);
+
+  LocalIpcToken token{};
+  std::string error;
+  Check(reb::LoadOrCreateLocalIpcToken(token_path, token, error), error.c_str());
+
+  LocalIpcListener listener;
+  Check(LocalIpcListener::Listen(endpoint, listener, error), error.c_str());
+
+  const std::string payload = "window.__reb_named_pipe_artifact_ack__ = 'persisted';";
+  const std::string url = "https://fixture.test/named-pipe-artifact";
+  const std::string mime = "text/javascript";
+  reb::ArtifactHeader header{};
+  header.session_id = kSession;
+  header.artifact_id = 0xA202612600000001ULL;
+  header.kind = reb::ArtifactKind::kJavaScript;
+  header.content_size = payload.size();
+  header.url_size = static_cast<std::uint32_t>(url.size());
+  header.mime_type_size = static_cast<std::uint32_t>(mime.size());
+  const std::string frame =
+      std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + url + mime + payload;
+  const auto frame_bytes = std::as_bytes(std::span(frame.data(), frame.size()));
+
+  bool client_ok = false;
+  std::string client_error;
+  std::thread client([&] {
+    LocalIpcConnection connection;
+    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession, 5'000,
+                                                  connection, client_error)) {
+      return;
+    }
+
+    // Split the application frame to exercise the stream semantics used by
+    // the real browser client and by the receiver's ConnectionStreamBuffer.
+    const std::size_t first_chunk = std::min<std::size_t>(17, frame_bytes.size());
+    if (!connection.WriteExact(frame_bytes.first(first_chunk), 5'000, client_error) ||
+        !connection.WriteExact(frame_bytes.subspan(first_chunk), 5'000, client_error)) {
+      return;
+    }
+
+    reb::ArtifactAck ack{};
+    if (!connection.ReadExact(std::as_writable_bytes(std::span(&ack, 1)), 5'000, client_error)) {
+      return;
+    }
+    client_ok = ack.magic == reb::kArtifactAckMagic &&
+                ack.protocol_version == reb::kArtifactProtocolVersion &&
+                ack.ack_size == reb::kArtifactAckSize &&
+                ack.status == reb::ArtifactReceiveStatus::kAccepted &&
+                ack.artifact_id == header.artifact_id &&
+                ack.reserved0 == 0 &&
+                std::all_of(ack.reserved1.begin(), ack.reserved1.end(),
+                            [](const std::byte value) { return value == std::byte{0}; });
+    if (!client_ok) {
+      client_error = "Artifact ACK did not match the accepted frame";
+    }
+  });
+
+  LocalIpcConnection server;
+  Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete, error.c_str());
+  std::uint32_t client_pid = 0;
+  Check(server.Authenticate(token, kSession, client_pid, 5'000, error) ==
+            LocalIpcIoResult::kComplete,
+        error.c_str());
+  Check(client_pid == GetCurrentProcessId(),
+        "Named Pipe artifact connection authenticated an unexpected client process");
+
+  std::vector<std::byte> received_frame(frame_bytes.size());
+  Check(server.ReadExact(received_frame, 5'000, error), error.c_str());
+  const std::string received_wire(reinterpret_cast<const char*>(received_frame.data()),
+                                  received_frame.size());
+  std::istringstream input(received_wire);
+
+  std::uint64_t manifest_bytes = 0;
+  {
+    reb::ArtifactReceiverLimits limits{};
+    limits.expected_session_id = kSession;
+    limits.disk_reserve_bytes = 0;
+    reb::ArtifactReceiver receiver(store, limits);
+    const reb::ArtifactReceiveStatus status = receiver.ReceiveOne(input);
+    Check(status == reb::ArtifactReceiveStatus::kAccepted,
+          receiver.LastError().empty() ? "Named Pipe artifact reached the production receiver"
+                                       : receiver.LastError().c_str());
+    Check(receiver.StreamPosition() == reb::ArtifactStreamPosition::kFrameBoundary,
+          "Named Pipe artifact was consumed at a frame boundary");
+    Check(receiver.LastArtifactId() == header.artifact_id,
+          "Named Pipe artifact receiver reported the correct artifact ID");
+    Check(receiver.StoredBytes() == payload.size(),
+          "Named Pipe artifact receiver persisted the exact payload byte count");
+    manifest_bytes = receiver.ManifestBytes();
+    Check(manifest_bytes > 0, "Named Pipe artifact receiver appended its manifest record");
+    Check(receiver.SyncStore(true), "Named Pipe artifact receiver completed durable sync");
+
+    reb::ArtifactAck ack{};
+    ack.protocol_version = receiver.ProtocolVersion();
+    ack.status = status;
+    ack.artifact_id = receiver.LastArtifactId();
+    Check(server.WriteExact(std::as_bytes(std::span(&ack, 1)), 5'000, error), error.c_str());
+
+    std::size_t blobs = 0;
+    std::uintmax_t blob_bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(store / "blobs")) {
+      ++blobs;
+      blob_bytes += entry.file_size();
+    }
+    Check(blobs == 1, "Named Pipe artifact generated exactly one durable blob");
+    Check(blob_bytes == payload.size(),
+          "Named Pipe artifact blob contains the exact transmitted payload");
+    Check(std::filesystem::file_size(store / "manifest.jsonl") == manifest_bytes,
+          "Named Pipe artifact ACK follows a durable manifest append");
+  }
+
+  client.join();
+  Check(client_ok, client_error.empty() ? "Named Pipe artifact client received the ACK"
+                                        : client_error.c_str());
+
+  {
+    reb::ArtifactReceiverLimits limits{};
+    limits.expected_session_id = kSession;
+    limits.disk_reserve_bytes = 0;
+    reb::ArtifactReceiver recovered(store, limits);
+    Check(recovered.StoredBytes() == payload.size(),
+          "Named Pipe artifact store recovered its blob after reopen");
+    Check(recovered.ManifestBytes() == manifest_bytes,
+          "Named Pipe artifact store recovered its manifest after reopen");
+  }
+
+  Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
+        "Named Pipe artifact token file cleanup succeeded");
+  std::error_code cleanup_error;
+  static_cast<void>(std::filesystem::remove_all(store, cleanup_error));
+  Check(!cleanup_error && !std::filesystem::exists(store),
+        "Named Pipe artifact store fixture cleanup succeeded");
+}
+
 void TestPortableStopRecordFile() {
   const std::wstring root = TestEvidenceDirectoryPath();
   const std::string running = R"({"status":"running","stats":{"accepted":1}})";
@@ -962,6 +1111,7 @@ int main() {
   TestSecureTokenFile();
   TestEvidenceGuardAndFiles();
   TestArtifactReceiverStorage();
+  TestNamedPipeArtifactAckRoundTrip();
   TestPortableStopRecordFile();
   TestSharedLocalIpcApi();
   TestSharedLocalIpcPartialHelloResume();
