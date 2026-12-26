@@ -507,10 +507,9 @@ TimedReadStatus AuthenticateUntil(reb::LocalIpcConnection& connection,
                                   const std::uint64_t deadline_ns,
                                   std::string& error) {
   std::uint32_t client_process_id = 0;
-  auto status = connection.Authenticate(
-      expected_token, session_id, client_process_id,
-      static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)), error,
-      StopSignal::CancelEvent());
+  auto status = connection.Authenticate(expected_token, session_id, client_process_id,
+                                        static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)),
+                                        error, StopSignal::CancelEvent());
   if (status == reb::LocalIpcIoResult::kStopped) {
     status = connection.Authenticate(expected_token, session_id, client_process_id,
                                      static_cast<std::uint32_t>(kCaptureStopQuietNs / 1'000'000ULL),
@@ -534,8 +533,7 @@ class SocketEventReader final {
     event_count = 0;
     while (buffered_bytes_ < sizeof(reb::EventRecord)) {
       std::size_t received = 0;
-      const std::uint32_t timeout_ms =
-          static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns));
+      const std::uint32_t timeout_ms = static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns));
       const reb::LocalIpcCancelEvent cancel_event =
           honor_stop ? StopSignal::CancelEvent() : reb::LocalIpcCancelEvent{};
       const reb::LocalIpcIoResult status = connection.ReadSome(
@@ -645,7 +643,8 @@ void Drain(reb::LocalIpcConnection& connection,
     const bool waiting_for_first_end = kind == DrainKind::kDeadline &&
                                        outcome.drained_stream_ends == 0 &&
                                        !outcome.ended_at_deadline;
-    const TimedReadStatus status = reader.ReadBatch(connection, events,
+    const TimedReadStatus status = reader.ReadBatch(
+        connection, events,
         until_closed || waiting_for_first_end ? bound : std::min(bound, now + kCaptureStopQuietNs),
         count, error, false);
     if (status == TimedReadStatus::kEndOfFile) {
@@ -806,9 +805,9 @@ AcceptStatus AcceptUntil(reb::LocalIpcListener& listener,
                          const std::uint64_t deadline_ns,
                          reb::LocalIpcConnection& connection,
                          std::string& error) {
-  const reb::LocalIpcIoResult result = listener.Accept(
-      static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)), connection, error,
-      StopSignal::CancelEvent());
+  const reb::LocalIpcIoResult result =
+      listener.Accept(static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)), connection, error,
+                      StopSignal::CancelEvent());
   if (result == reb::LocalIpcIoResult::kComplete) {
     return AcceptStatus::kAccepted;
   }
@@ -819,8 +818,7 @@ AcceptStatus AcceptUntil(reb::LocalIpcListener& listener,
     if (pending == reb::LocalIpcIoResult::kComplete) {
       return AcceptStatus::kAccepted;
     }
-    if (pending == reb::LocalIpcIoResult::kTimedOut ||
-        pending == reb::LocalIpcIoResult::kStopped) {
+    if (pending == reb::LocalIpcIoResult::kTimedOut || pending == reb::LocalIpcIoResult::kStopped) {
       return AcceptStatus::kStopped;
     }
     return AcceptStatus::kError;
@@ -982,8 +980,7 @@ int main(const int argc, char* argv[]) {
       !StopSignal::Install({SIGTERM, SIGINT})
 #endif
   ) {
-    std::cerr << "Unable to install the broker stop signal: " << StopSignal::ErrorMessage()
-              << '\n';
+    std::cerr << "Unable to install the broker stop signal: " << StopSignal::ErrorMessage() << '\n';
     return 1;
   }
 
@@ -1027,10 +1024,9 @@ int main(const int argc, char* argv[]) {
     if (paths[index].empty()) {
       continue;
     }
-    files[index].Open(
-        reb::EvidenceGuard::OpenFile(guards[index].Directory(), names[index],
-                                     reb::EvidenceOpenMode::kWriteCreate),
-        true);
+    files[index].Open(reb::EvidenceGuard::OpenFile(guards[index].Directory(), names[index],
+                                                   reb::EvidenceOpenMode::kWriteCreate),
+                      true);
     if (!files[index]) {
       std::cerr << "Unable to open safe event output\n";
       return 1;
@@ -1093,8 +1089,8 @@ int main(const int argc, char* argv[]) {
     const AcceptStatus accepted =
         AcceptUntil(listener, policy.expires_at_monotonic_ns, connection, error);
     if (accepted == AcceptStatus::kStopped || accepted == AcceptStatus::kExpired) {
-      outcome.ending = accepted == AcceptStatus::kStopped ? Ending::kStopSignal
-                                                          : Ending::kSessionExpired;
+      outcome.ending =
+          accepted == AcceptStatus::kStopped ? Ending::kStopSignal : Ending::kSessionExpired;
       outcome.detail = "the browser never connected";
     } else if (accepted == AcceptStatus::kError) {
       std::cerr << "Unable to accept browser connection: " << error << '\n';
