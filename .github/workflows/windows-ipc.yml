@@ -9,6 +9,11 @@ on:
       - "platform/windows/**"
       - ".github/workflows/windows-ipc.yml"
       - "include/reb/local_ipc.hpp"
+      - "services/**"
+      - "apps/origin-trace-backend/build.rs"
+      - "apps/origin-trace-backend/src/capture.rs"
+      - "apps/origin-trace-backend/vendor/**"
+      - ".gitattributes"
   workflow_dispatch:
 
 permissions:

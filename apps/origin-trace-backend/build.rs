@@ -127,11 +127,20 @@ fn main() {
         .warnings(false)
         .cargo_warnings(false);
     let mut own = base.clone();
-    own.flag("-isystem")
-        .flag(triskel.join("include"))
-        .flag("-isystem")
-        .flag(&fmt)
-        .warnings(true)
+    if own.get_compiler().is_like_msvc() {
+        // MSVC's external-header syntax is different from GCC's -isystem.
+        own.flag("/external:I")
+            .flag(triskel.join("include"))
+            .flag("/external:I")
+            .flag(&fmt)
+            .flag("/external:W0");
+    } else {
+        own.flag("-isystem")
+            .flag(triskel.join("include"))
+            .flag("-isystem")
+            .flag(&fmt);
+    }
+    own.warnings(true)
         .extra_warnings(true)
         .warnings_into_errors(true);
 
