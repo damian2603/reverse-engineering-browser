@@ -65,9 +65,9 @@ fn next(state: State, event: Event) -> State {
         (NotLive | Stopped | Ended | Lost, _) => state,
         (Running | StopRequested, Event::StopDelivered) => StopRequested,
         (Running | StopRequested, Event::Alive) => state,
-        (Running | StopRequested, Event::Exited { socket_left: true }) => Lost,
-        (Running, Event::Exited { socket_left: false }) => Ended,
-        (StopRequested, Event::Exited { socket_left: false }) => Stopped,
+        (Running | StopRequested, Event::Exited { unclean: true }) => Lost,
+        (Running, Event::Exited { unclean: false }) => Ended,
+        (StopRequested, Event::Exited { unclean: false }) => Stopped,
     }
 }
 
@@ -234,17 +234,10 @@ fn writer_holds(guard: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn is_socket(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// The broker PID and its process start time, read when this backend starts.
@@ -350,13 +343,24 @@ mod windows {
     }
 
     #[repr(C)]
-    #[derive(Default)]
     struct Overlapped {
         internal: usize,
         internal_high: usize,
         offset: u32,
         offset_high: u32,
         event: *mut c_void,
+    }
+
+    impl Default for Overlapped {
+        fn default() -> Self {
+            Self {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event: std::ptr::null_mut(),
+            }
+        }
     }
 
     #[link(name = "kernel32")]
