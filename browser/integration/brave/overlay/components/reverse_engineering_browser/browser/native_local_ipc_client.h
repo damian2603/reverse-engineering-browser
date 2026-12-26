@@ -47,6 +47,29 @@ bool CloseNativeLocalIpc(int descriptor) noexcept;
                                                 std::span<std::byte> output,
                                                 int timeout_ms) noexcept;
 
+// Tri-state write outcome. `written` is exact in every state: callers that
+// count whole records (the probe client) can charge only the records the
+// connection did not take whole, even when a batch write fails midway.
+enum class NativeLocalIpcWriteStatus {
+  kComplete,  // Every byte was taken; written == input size.
+  kPartial,   // Some bytes were taken, then error/timeout; stream is out of
+              // step and must be closed, but `written` is still exact.
+  kFailed,    // No byte was taken (error/timeout before the first transfer).
+};
+
+struct NativeLocalIpcWriteResult {
+  NativeLocalIpcWriteStatus status = NativeLocalIpcWriteStatus::kFailed;
+  std::size_t written = 0;
+};
+
+// Writes as much as the connection takes, looping over partial transfers.
+// `timeout_ms` bounds each transfer wait (< 0 waits without a bound), as in
+// ReadNativeLocalIpc; it is not an overall deadline.
+[[nodiscard]] NativeLocalIpcWriteResult WriteNativeLocalIpc(
+    int descriptor,
+    std::span<const std::byte> input,
+    int timeout_ms) noexcept;
+
 // Writes all bytes within the bound; false on error/timeout/partial write
 // that cannot complete (the stream is then out of step: close it).
 [[nodiscard]] bool WriteNativeLocalIpcAll(int descriptor,

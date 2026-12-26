@@ -182,9 +182,10 @@ std::ptrdiff_t ReadNativeLocalIpc(const int descriptor,
   return static_cast<std::ptrdiff_t>(count);
 }
 
-bool WriteNativeLocalIpcAll(const int descriptor,
-                            const std::span<const std::byte> input,
-                            const int timeout_ms) noexcept {
+NativeLocalIpcWriteResult WriteNativeLocalIpc(const int descriptor,
+                                              const std::span<const std::byte> input,
+                                              const int timeout_ms) noexcept {
+  NativeLocalIpcWriteResult result;
   std::span<const std::byte> remaining = input;
   while (!remaining.empty()) {
     pollfd wait{descriptor, static_cast<short>(POLLOUT), 0};
@@ -193,7 +194,7 @@ bool WriteNativeLocalIpcAll(const int descriptor,
       ready = poll(&wait, 1, timeout_ms);
     } while (ready < 0 && errno == EINTR);
     if (ready <= 0) {
-      return false;
+      break;
     }
 #if defined(MSG_NOSIGNAL)
     const ssize_t count = send(descriptor, remaining.data(), remaining.size(), MSG_NOSIGNAL);
@@ -201,15 +202,26 @@ bool WriteNativeLocalIpcAll(const int descriptor,
     const ssize_t count = send(descriptor, remaining.data(), remaining.size(), 0);
 #endif
     if (count > 0) {
+      result.written += static_cast<std::size_t>(count);
       remaining = remaining.subspan(static_cast<std::size_t>(count));
       continue;
     }
     if (count < 0 && errno == EINTR) {
       continue;
     }
-    return false;
+    break;
   }
-  return true;
+  result.status = remaining.empty() ? NativeLocalIpcWriteStatus::kComplete
+                    : result.written > 0 ? NativeLocalIpcWriteStatus::kPartial
+                                         : NativeLocalIpcWriteStatus::kFailed;
+  return result;
+}
+
+bool WriteNativeLocalIpcAll(const int descriptor,
+                            const std::span<const std::byte> input,
+                            const int timeout_ms) noexcept {
+  return WriteNativeLocalIpc(descriptor, input, timeout_ms).status ==
+         NativeLocalIpcWriteStatus::kComplete;
 }
 
 bool NativeLocalIpcReadableNow(const int descriptor) noexcept {
@@ -504,10 +516,19 @@ bool Transfer(const HANDLE handle,
   const DWORD wait = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
   if (WaitForSingleObject(event, wait) != WAIT_OBJECT_0) {
     CancelIoEx(handle, &overlapped);
-    static_cast<void>(GetOverlappedResult(handle, &overlapped, &count, TRUE));
+    // A cancelled write may still have taken bytes; the count it reports is
+    // what keeps the caller's partial-write accounting exact.
+    DWORD transferred = 0;
+    if (GetOverlappedResult(handle, &overlapped, &transferred, TRUE) != FALSE ||
+        transferred != 0) {
+      count = transferred;
+    }
     return false;
   }
-  return GetOverlappedResult(handle, &overlapped, &count, FALSE) != FALSE;
+  DWORD transferred = 0;
+  const BOOL completed = GetOverlappedResult(handle, &overlapped, &transferred, FALSE);
+  count = transferred;
+  return completed != FALSE;
 }
 
 }  // namespace
@@ -594,25 +615,43 @@ std::ptrdiff_t ReadNativeLocalIpc(const int descriptor,
   return static_cast<std::ptrdiff_t>(count);
 }
 
-bool WriteNativeLocalIpcAll(const int descriptor,
-                            const std::span<const std::byte> input,
-                            const int timeout_ms) noexcept {
+NativeLocalIpcWriteResult WriteNativeLocalIpc(const int descriptor,
+                                              const std::span<const std::byte> input,
+                                              const int timeout_ms) noexcept {
+  NativeLocalIpcWriteResult result;
   PipeConnection* const connection = FindConnection(descriptor);
   if (connection == nullptr) {
-    return false;
+    result.status = input.empty() ? NativeLocalIpcWriteStatus::kComplete
+                                   : NativeLocalIpcWriteStatus::kFailed;
+    return result;
   }
   std::span<const std::byte> remaining = input;
   while (!remaining.empty()) {
     DWORD count = 0;
     const DWORD wanted = static_cast<DWORD>(std::min<std::size_t>(remaining.size(), 1U << 30U));
-    if (!Transfer(connection->handle, connection->write_event, true,
-                  const_cast<std::byte*>(remaining.data()), wanted, count, timeout_ms) ||
-        count == 0) {
-      return false;
+    const bool transferred = Transfer(connection->handle, connection->write_event, true,
+                                      const_cast<std::byte*>(remaining.data()), wanted, count,
+                                      timeout_ms);
+    // Count whatever the pipe took, including on a cancelled transfer, so
+    // `written` stays exact when the batch fails midway.
+    const std::size_t taken = std::min<std::size_t>(count, wanted);
+    result.written += taken;
+    remaining = remaining.subspan(taken);
+    if (!transferred || taken == 0) {
+      break;
     }
-    remaining = remaining.subspan(count);
   }
-  return true;
+  result.status = remaining.empty() ? NativeLocalIpcWriteStatus::kComplete
+                    : result.written > 0 ? NativeLocalIpcWriteStatus::kPartial
+                                         : NativeLocalIpcWriteStatus::kFailed;
+  return result;
+}
+
+bool WriteNativeLocalIpcAll(const int descriptor,
+                            const std::span<const std::byte> input,
+                            const int timeout_ms) noexcept {
+  return WriteNativeLocalIpc(descriptor, input, timeout_ms).status ==
+         NativeLocalIpcWriteStatus::kComplete;
 }
 
 bool NativeLocalIpcReadableNow(const int descriptor) noexcept {
@@ -650,8 +689,19 @@ std::ptrdiff_t ReadNativeLocalIpc(const int, const std::span<std::byte>, const i
   return -1;
 }
 
-bool WriteNativeLocalIpcAll(const int, const std::span<const std::byte>, const int) noexcept {
-  return false;
+NativeLocalIpcWriteResult WriteNativeLocalIpc(const int,
+                                              const std::span<const std::byte> input,
+                                              const int) noexcept {
+  return {input.empty() ? NativeLocalIpcWriteStatus::kComplete
+                        : NativeLocalIpcWriteStatus::kFailed,
+          0};
+}
+
+bool WriteNativeLocalIpcAll(const int descriptor,
+                            const std::span<const std::byte> input,
+                            const int timeout_ms) noexcept {
+  return WriteNativeLocalIpc(descriptor, input, timeout_ms).status ==
+         NativeLocalIpcWriteStatus::kComplete;
 }
 
 bool NativeLocalIpcReadableNow(const int) noexcept {

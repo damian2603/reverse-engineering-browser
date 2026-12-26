@@ -20,7 +20,9 @@
 # The Windows launcher smoke test (scripts/windows/test_launcher_smoke.py)
 # is not wired into CI yet; that needs a workflow step and path filters.
 # Design docs: docs/development/windows-js-worker-sandbox.md and
-# docs/development/windows-acceptance-plan.md.
+# docs/development/windows-acceptance-plan.md. The overlay IPC client
+# reports exact partial-write counts (WriteNativeLocalIpc), so the probe
+# client batches records on every platform.
 
 cmake_minimum_required(VERSION 3.24)
 project(reverse-engineering-browser CXX)

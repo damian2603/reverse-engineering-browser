@@ -87,67 +87,24 @@ constexpr base::TimeDelta kLastCountsTimeout = base::Milliseconds(250);
 constexpr base::TimeDelta kControlFilePollInterval = base::Milliseconds(100);
 
 // `sent` receives how many bytes the connection took, whole or not. Every
-// caller sends whole records, and the counters count whole records, so the
-// Windows branch writes one record at a time: WriteNativeLocalIpcAll does
-// not report a partial count, and a failed batch write would leave how many
-// whole records the pipe took unknown. The write is unbounded, as the POSIX
-// poll loop below retries its timeouts without an overall bound; the quit
-// flush bounds its own wait for the writer, not the writer's send.
+// caller sends whole records and the counters count whole records, so the
+// exact partial count from WriteNativeLocalIpc is what lets a failed batch
+// charge only the records the connection did not take whole -- the batch
+// goes out in one write on every platform, as it did over the POSIX socket.
+// The write is unbounded, as the old POSIX poll loop retried its timeouts
+// without an overall bound; the quit flush bounds its own wait for the
+// writer, not the writer's send.
 bool SendAll(const int descriptor,
-             base::span<const std::uint8_t> bytes,
+             const base::span<const std::uint8_t> bytes,
              const bool non_blocking,
              std::size_t* const sent = nullptr) {
-#if BUILDFLAG(IS_WIN)
   static_cast<void>(non_blocking);
-  while (!bytes.empty()) {
-    const base::span<const std::uint8_t> record =
-        bytes.first(std::min(bytes.size(), sizeof(NativeProbeEvent)));
-    if (!WriteNativeLocalIpcAll(
-            descriptor,
-            std::as_bytes(std::span<const std::uint8_t>(record.data(), record.size())), -1)) {
-      return false;
-    }
-    bytes = bytes.subspan(record.size());
-    if (sent) {
-      *sent += record.size();
-    }
+  const NativeLocalIpcWriteResult result = WriteNativeLocalIpc(
+      descriptor, std::as_bytes(std::span<const std::uint8_t>(bytes.data(), bytes.size())), -1);
+  if (sent) {
+    *sent += result.written;
   }
-  return true;
-#else
-  while (!bytes.empty()) {
-    ssize_t count = -1;
-#if defined(MSG_NOSIGNAL)
-    count = send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-#else
-    count = send(descriptor, bytes.data(), bytes.size(), 0);
-#endif
-    if (count > 0) {
-      bytes = bytes.subspan(static_cast<std::size_t>(count));
-      if (sent) {
-        *sent += static_cast<std::size_t>(count);
-      }
-      continue;
-    }
-    if (count < 0 && errno == EINTR) {
-      continue;
-    }
-    if (non_blocking && count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      pollfd writable{descriptor, static_cast<short>(POLLOUT), 0};
-      const int poll_result = poll(&writable, 1, 250);
-      if (poll_result > 0 && (writable.revents & POLLOUT) != 0) {
-        continue;
-      }
-      if (poll_result < 0 && errno == EINTR) {
-        continue;
-      }
-      if (poll_result == 0) {
-        continue;
-      }
-    }
-    return false;
-  }
-  return true;
-#endif
+  return result.status == NativeLocalIpcWriteStatus::kComplete;
 }
 
 // A direct write, not LOG(): the launcher reads this line from the browser's
