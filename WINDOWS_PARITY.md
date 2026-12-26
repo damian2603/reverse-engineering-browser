@@ -66,3 +66,26 @@ No feature is currently `VERIFIED` on native Windows. No Windows CI or live Wind
 | Native Windows host / installer | Not done | NOT_STARTED |
 
 The full product remains **0% VERIFIED**. A component test or executable compile does not prove a running service or end-to-end browser capture. The latest Windows build/test evidence is [workflow #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225).
+
+
+## Updated parity evidence — 2026-12-26 17:42 CET
+
+The earlier statements in this file that describe the Windows IPC as isolated or say no Windows CI exists are historical and superseded by this update.
+
+| Feature / layer | Current evidence | Status |
+|---|---|---|
+| Named Pipe transport, token storage, stop/cancellation primitives | Native Windows MSVC/CTest runs passed | TESTED (component) |
+| Event Broker and Artifact Receiver | Production sources use typed IPC; native MSVC targets compile | IMPLEMENTED / COMPILED; service runtime not verified |
+| EvidenceGuard and artifact persistence | Windows implementation and native component/storage smoke tests passed | TESTED (component) |
+| Native Console C++ helper | Windows Named Pipe/Win32 stdio path present; C++ target builds in #51975452771 | COMPILED; not runtime-integrated with Rust session |
+| Rust backend crate | `cargo check --locked --lib` fails with 77 errors on native Windows in #51975452771 | BLOCKED |
+| Live Wasm IPC | Unix sockets and uid-based peer checks remain | MISSING on Windows |
+| Native debugger pause IPC | Unix sockets and uid/mode checks remain | MISSING on Windows |
+| Native Console Rust process/session | Unix process groups, filesystem socket and Unix permissions remain | MISSING on Windows |
+| Recording replay filesystem | POSIX open flags and positional-read APIs remain | MISSING on Windows |
+| VM replay process supervision | POSIX process groups/signals/waitid and Unix path APIs remain | MISSING on Windows |
+| Brave IPC clients and pinned instrumented browser build | Not yet built/verified on Windows | NOT_STARTED |
+| Full browser-to-evidence E2E | Not run | NOT_STARTED |
+| Native host / installer | Not implemented | NOT_STARTED |
+
+**Current product parity remains 0% VERIFIED.** Component-level work is real and tested, but the backend crate does not yet compile on Windows and there is no real instrumented Brave capture path. The current backend compile blocker is tracked as WIN-B-018 in `BLOCKERS.md`; use `PROGRESS.md` as the task ledger and `AGENT_HANDOFF.md` for continuation.
