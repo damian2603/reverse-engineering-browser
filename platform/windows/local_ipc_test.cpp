@@ -377,7 +377,9 @@ void TestSharedLocalIpcPartialHelloResume() {
 
   HANDLE first_fragment_written = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   HANDLE send_remaining = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  Check(first_fragment_written != nullptr && send_remaining != nullptr,
+  HANDLE authentication_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  Check(first_fragment_written != nullptr && send_remaining != nullptr &&
+            authentication_done != nullptr,
         "CreateEventW(partial hello synchronization) failed");
 
   std::string client_error;
@@ -422,6 +424,11 @@ void TestSharedLocalIpcPartialHelloResume() {
       CloseHandle(raw_pipe);
       return;
     }
+    if (WaitForSingleObject(authentication_done, 5'000) != WAIT_OBJECT_0) {
+      client_error = "Timed out waiting for server-side peer authentication";
+      CloseHandle(raw_pipe);
+      return;
+    }
     client_ok = true;
     CloseHandle(raw_pipe);
   });
@@ -444,11 +451,14 @@ void TestSharedLocalIpcPartialHelloResume() {
                       : error.c_str());
   Check(client_pid == GetCurrentProcessId(),
         "partial hello test authenticated the expected client PID");
+  Check(SetEvent(authentication_done) != FALSE,
+        "SetEvent(authentication complete) failed");
 
   client.join();
   Check(client_ok, client_error.empty() ? "partial hello client finished" : client_error.c_str());
   Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
         "partial hello token file cleanup failed");
+  CloseHandle(authentication_done);
   CloseHandle(send_remaining);
   CloseHandle(first_fragment_written);
 }
