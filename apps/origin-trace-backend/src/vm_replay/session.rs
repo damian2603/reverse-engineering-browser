@@ -13,10 +13,14 @@ use crate::{
 };
 use std::{
     fs::{DirBuilder, File, OpenOptions, TryLockError},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 
 /// Held by the backend whose job runs, in the folder of the session's replays.
 const LOCK: &str = "states-job.lock";
@@ -62,24 +66,52 @@ pub fn sources(session: &Path, recordings: &Service) -> Option<u32> {
 pub fn lock(session: &Path) -> Result<Option<File>> {
     let folder = session.join(replays::FOLDER);
     let open = || {
-        match DirBuilder::new().mode(0o700).create(&folder) {
-            Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => return Err(why),
-            _ => {}
+        let folder_exists = match std::fs::symlink_metadata(&folder) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not a real folder",
+                        folder.display()
+                    )));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !folder_exists {
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(&folder)?;
+            #[cfg(windows)]
+            crate::windows_fs::secure_directory(&folder)?;
+        } else {
+            #[cfg(windows)]
+            if !crate::windows_fs::is_private_directory(&folder) {
+                return Err(std::io::Error::other("replay folder is not privately owned"));
+            }
         }
-        // Not through a link, which would lead out of the session.
-        if !std::fs::symlink_metadata(&folder)?.is_dir() {
-            return Err(std::io::Error::other(format!(
-                "{} is no folder",
-                folder.display()
-            )));
+
+        let lock_path = folder.join(LOCK);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(folder.join(LOCK))
+        #[cfg(windows)]
+        {
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options.open(&lock_path)?;
+        #[cfg(windows)]
+        if !crate::windows_fs::is_private_file(&file) {
+            return Err(std::io::Error::other("replay lock file is not private"));
+        }
+        Ok(file)
     };
     let failed =
         |why: std::io::Error| Error::new(500, format!("The replays of this session: {why}"));
