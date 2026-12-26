@@ -1,12 +1,80 @@
 #ifndef REB_SERVICES_STOP_SIGNAL_HPP_
 #define REB_SERVICES_STOP_SIGNAL_HPP_
 
+#include "reb/local_ipc.hpp"
+
+#if defined(_WIN32)
+#include "../platform/windows/stop_signal.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <initializer_list>
+#include <string>
+
+namespace reb::services {
+
+class StopSignal final {
+ public:
+  enum class Wait { kReady, kStopped, kTimedOut, kInterrupted, kFailed };
+
+  // Windows stop requests are delivered through a process-wide manual-reset
+  // event. The signal list is accepted for source compatibility; console
+  // control events all mean session shutdown on Windows.
+  [[nodiscard]] static bool Install(const std::initializer_list<int> signals) noexcept {
+    static_cast<void>(signals);
+    std::string error;
+    if (!Instance().Install(error)) {
+      LastErrorStorage() = error;
+      errno = EIO;
+      return false;
+    }
+    LastErrorStorage().clear();
+    return true;
+  }
+
+  [[nodiscard]] static bool RequestStop() noexcept {
+    std::string error;
+    if (!Instance().RequestStop(error)) {
+      LastErrorStorage() = error;
+      errno = EIO;
+      return false;
+    }
+    LastErrorStorage().clear();
+    return true;
+  }
+
+  [[nodiscard]] static bool Requested() noexcept { return Instance().Requested(); }
+  [[nodiscard]] static int Signal() noexcept { return Requested() ? SIGTERM : 0; }
+  [[nodiscard]] static int ReadDescriptor() noexcept { return -1; }
+
+  [[nodiscard]] static reb::LocalIpcCancelEvent CancelEvent() noexcept {
+    return {.native_handle = Instance().native_handle(), .descriptor = -1};
+  }
+
+  [[nodiscard]] static std::string ErrorMessage() { return LastErrorStorage(); }
+
+ private:
+  static reb::windows::StopSignal& Instance() noexcept {
+    static reb::windows::StopSignal instance;
+    return instance;
+  }
+
+  static std::string& LastErrorStorage() {
+    static std::string error;
+    return error;
+  }
+};
+
+}  // namespace reb::services
+#else
+
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <csignal>
 #include <initializer_list>
 
@@ -67,6 +135,12 @@ class StopSignal final {
     return read_end_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] static reb::LocalIpcCancelEvent CancelEvent() noexcept {
+    return {.native_handle = nullptr, .descriptor = ReadDescriptor()};
+  }
+
+  [[nodiscard]] static std::string ErrorMessage() { return std::strerror(errno); }
+
   // The signal that made the first stop request, 0 before any. A service that
   // is stopped for two reasons reads which one it was: the same stop can mean
   // "the session is ending and the peer is going away" or "stop recording
@@ -116,5 +190,7 @@ class StopSignal final {
 };
 
 }  // namespace reb::services
+
+#endif  // defined(_WIN32)
 
 #endif  // REB_SERVICES_STOP_SIGNAL_HPP_
