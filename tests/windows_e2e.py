@@ -106,6 +106,14 @@ def main() -> int:
         token = root / "token"
         events = store / "events.jsonl"
 
+        if sys.platform == "win32":
+            for target in (root, store):
+                acl = subprocess.run(
+                    ["icacls", str(target)], capture_output=True, text=True
+                )
+                for line in (acl.stdout + acl.stderr).splitlines():
+                    if line.strip():
+                        print(f"::error::acl {target.name}: {line.strip()}", flush=True)
         broker_log = root / "broker.log"
         broker_process = start(
             [
