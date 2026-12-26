@@ -550,8 +550,7 @@ void TestNamedPipeArtifactAckRoundTrip() {
   const std::filesystem::path store(root);
 
   std::array<wchar_t, 32768> temp_buffer{};
-  const DWORD temp_size =
-      GetTempPathW(static_cast<DWORD>(temp_buffer.size()), temp_buffer.data());
+  const DWORD temp_size = GetTempPathW(static_cast<DWORD>(temp_buffer.size()), temp_buffer.data());
   Check(temp_size > 0 && temp_size < temp_buffer.size(),
         "GetTempPathW(Named Pipe artifact integration) failed");
   const std::wstring token_path_wide =
@@ -584,8 +583,8 @@ void TestNamedPipeArtifactAckRoundTrip() {
   std::string client_error;
   std::thread client([&] {
     LocalIpcConnection connection;
-    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession, 5'000,
-                                                  connection, client_error)) {
+    if (!LocalIpcConnection::ConnectAuthenticated(endpoint, token_path, kSession, 5'000, connection,
+                                                  client_error)) {
       return;
     }
 
@@ -605,8 +604,7 @@ void TestNamedPipeArtifactAckRoundTrip() {
                 ack.protocol_version == reb::kArtifactProtocolVersion &&
                 ack.ack_size == reb::kArtifactAckSize &&
                 ack.status == reb::ArtifactReceiveStatus::kAccepted &&
-                ack.artifact_id == header.artifact_id &&
-                ack.reserved0 == 0 &&
+                ack.artifact_id == header.artifact_id && ack.reserved0 == 0 &&
                 std::all_of(ack.reserved1.begin(), ack.reserved1.end(),
                             [](const std::byte value) { return value == std::byte{0}; });
     if (!client_ok) {
@@ -617,9 +615,9 @@ void TestNamedPipeArtifactAckRoundTrip() {
   LocalIpcConnection server;
   Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete, error.c_str());
   std::uint32_t client_pid = 0;
-  Check(server.Authenticate(token, kSession, client_pid, 5'000, error) ==
-            LocalIpcIoResult::kComplete,
-        error.c_str());
+  Check(
+      server.Authenticate(token, kSession, client_pid, 5'000, error) == LocalIpcIoResult::kComplete,
+      error.c_str());
   Check(client_pid == GetCurrentProcessId(),
         "Named Pipe artifact connection authenticated an unexpected client process");
 
