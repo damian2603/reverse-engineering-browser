@@ -57,8 +57,13 @@ FLAGS = [
     "/Ibrowser/integration/brave/overlay",
 ]
 
-MAX_ANNOTATIONS_PER_FILE = 8
-MAX_ANNOTATIONS_TOTAL = 120
+# GitHub keeps only the first 10 annotations of each type per step, so
+# summaries go out as ::notice:: and ::error:: is reserved for failures,
+# budgeted below the cap so failure output is never crowded out by
+# passed items or phase summaries (that hid the ctest failures in run
+# 52007255956: 11 annotations, tests 5-15 invisible).
+MAX_ANNOTATIONS_PER_FILE = 2
+MAX_ERROR_ANNOTATIONS = 9
 ERROR_RE = re.compile(
     r"(error|warning) (C|LNK|MSB)\d+|fatal error|CMake Error|error MSB"
 )
@@ -180,12 +185,23 @@ def lib_args(cl):
 
 class Annotator:
     def __init__(self):
-        self.total = 0
+        self.errors = 0
+
+    def _emit(self, kind, line):
+        escaped = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{kind}::{escaped[:900]}", flush=True)
 
     def annotate(self, line):
-        escaped = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::error::{escaped[:900]}", flush=True)
-        self.total += 1
+        """A failure line; budgeted under GitHub's per-step cap."""
+        if self.errors >= MAX_ERROR_ANNOTATIONS:
+            print(f"diagnostic (over annotation budget): {line}", flush=True)
+            return
+        self._emit("error", line)
+        self.errors += 1
+
+    def summary(self, line):
+        """One per phase; ::notice:: has its own cap, separate from errors."""
+        self._emit("notice", line)
 
     def surface(self, source, output, cap=MAX_ANNOTATIONS_PER_FILE):
         emitted = 0
@@ -195,15 +211,12 @@ class Annotator:
                 continue
             if emitted >= cap:
                 break
-            if self.total >= MAX_ANNOTATIONS_TOTAL:
-                return
             self.annotate(f"diagnostic [{source}]: {line}")
             emitted += 1
         if emitted == 0 and output.strip():
             tail = [line.strip() for line in output.splitlines() if line.strip()]
-            for line in tail[-3:]:
-                if self.total < MAX_ANNOTATIONS_TOTAL:
-                    self.annotate(f"diagnostic [{source}]: {line}")
+            for line in tail[-1:]:
+                self.annotate(f"diagnostic [{source}]: {line}")
 
 
 def nested_build(out, cmake):
@@ -234,14 +247,12 @@ def nested_build(out, cmake):
             text=True,
             errors="replace",
         )
-        out.annotate(
-            f"diagnostic: nested configure exit {configure.returncode}"
-        )
+        out.summary(f"diagnostic: nested configure exit {configure.returncode}")
         if configure.returncode != 0:
             out.surface(
                 "nested-configure",
                 (configure.stdout or "") + (configure.stderr or ""),
-                cap=40,
+                cap=4,
             )
             return
         build = subprocess.run(
@@ -250,12 +261,12 @@ def nested_build(out, cmake):
             text=True,
             errors="replace",
         )
-        out.annotate(f"diagnostic: nested build exit {build.returncode}")
+        out.summary(f"diagnostic: nested build exit {build.returncode}")
         if build.returncode != 0:
             out.surface(
                 "nested-build",
                 (build.stdout or "") + (build.stderr or ""),
-                cap=60,
+                cap=4,
             )
             return
         nested_tests(out, cmake, build_dir)
@@ -280,10 +291,16 @@ def nested_tests(out, cmake, build_dir):
         timeout=900,
     )
     output = (result.stdout or "") + (result.stderr or "")
-    out.annotate(f"diagnostic: nested ctest exit {result.returncode}")
+    passed, failed = [], []
     for line in output.splitlines():
-        if re.search(r"Test\s+#\d+:.*\b(Passed|Failed|Timeout)\b", line):
-            out.annotate(f"diagnostic [ctest]: {line.strip()}")
+        match = re.search(r"Test\s+#\d+:\s+(\S+).*\b(Passed|Failed|Timeout)\b", line)
+        if match:
+            (passed if match.group(2) == "Passed" else failed).append(match.group(1))
+    out.summary(
+        f"diagnostic: nested ctest exit {result.returncode}, "
+        f"{len(passed)} passed, {len(failed)} failed"
+        + (f": {', '.join(failed)}" if failed else "")
+    )
     if result.returncode != 0:
         interesting = re.compile(
             r"assert|fail|error|expected|actual|terminate|abort|exception|"
@@ -295,15 +312,15 @@ def nested_tests(out, cmake, build_dir):
             line = line.strip()
             if not line or not interesting.search(line):
                 continue
-            if re.search(r"Test\s+#\d+:", line):
+            if re.search(r"Test\s+#\d+:", line) or "tests passed" in line:
                 continue
-            if emitted >= 60:
+            if emitted >= 6:
                 break
             out.annotate(f"diagnostic [ctest-output]: {line}")
             emitted += 1
         if emitted == 0:
             tail = [l.strip() for l in output.splitlines() if l.strip()]
-            for line in tail[-20:]:
+            for line in tail[-4:]:
                 out.annotate(f"diagnostic [ctest-output]: {line}")
     e2e = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tests", "windows_e2e.py"),
@@ -313,12 +330,12 @@ def nested_tests(out, cmake, build_dir):
         errors="replace",
         timeout=600,
     )
-    out.annotate(f"diagnostic: nested e2e exit {e2e.returncode}")
+    out.summary(f"diagnostic: nested e2e exit {e2e.returncode}")
     if e2e.returncode != 0:
         tail = [l.strip() for l in
                 ((e2e.stdout or "") + (e2e.stderr or "")).splitlines()
                 if l.strip()]
-        for line in tail[-30:]:
+        for line in tail[-4:]:
             out.annotate(f"diagnostic [e2e-output]: {line}")
 
 
@@ -336,7 +353,7 @@ def main():
         out.annotate("diagnostic: cl.exe not found")
         nested_build(out, cmake)
         return 0
-    out.annotate(
+    out.summary(
         f"diagnostic: {len(sources)} translation units from CMakeLists.txt, "
         f"{len(missing)} missing, using {cl}"
     )
@@ -356,9 +373,10 @@ def main():
                 failures.append(source)
                 out.annotate(f"diagnostic: compile failed: {source}")
                 out.surface(source, (result.stdout or "") + (result.stderr or ""))
-        out.annotate(
+        out.summary(
             f"diagnostic: {len(failures)} of {len(sources)} translation "
             "units failed to compile"
+            + (f": {', '.join(failures)}" if failures else "")
         )
         plan = link_plan(sources)
         link = os.path.join(os.path.dirname(cl), "link.exe")
@@ -385,7 +403,7 @@ def main():
                 link_failures += 1
                 out.annotate(f"diagnostic: link failed: {main_source}")
                 out.surface(main_source, (result.stdout or "") + (result.stderr or ""))
-        out.annotate(
+        out.summary(
             f"diagnostic: {link_failures} links failed, {skipped} skipped "
             f"(missing objects), {len(plan)} executables total"
         )

@@ -51,7 +51,9 @@ if(MSVC AND REB_MSVC_DIAGNOSTIC)
   # comes out once the windows-latest build is green again; do not
   # remove it on a compile-only pass, the build step must go green.
   # Kept until build, ctest and e2e are all green on windows-latest;
-  # the diagnostic now also runs nested ctest/e2e and annotates them.
+  # the diagnostic now also runs nested ctest/e2e; summaries are
+  # ::notice:: and ::error:: is budgeted for failures only, under
+  # GitHub's 10-annotations-per-type-per-step cap.
   find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
   if(REB_DIAGNOSTIC_PYTHON)
     execute_process(
