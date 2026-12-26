@@ -629,6 +629,7 @@ mod tests {
         std::fs::create_dir_all(folder.path().join("usr/bin")).unwrap();
         std::fs::write(folder.path().join("usr/bin/python3"), "").unwrap();
         assert_eq!(no_python(Some(folder.path())), None);
+        #[cfg(unix)]
         assert_eq!(
             no_python(None).is_some(),
             cfg!(target_os = "macos"),

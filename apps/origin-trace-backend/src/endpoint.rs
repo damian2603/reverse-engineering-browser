@@ -110,36 +110,57 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
     let directory = parent(path);
     std::fs::create_dir_all(directory)?;
     let serialized = Serialized::acquire(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        // Lock before the rename, so the file is never visible unowned.
-        if unsafe {
-            libc::flock(
-                temporary.as_file().as_raw_fd(),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
+    #[cfg(windows)]
+    let file = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let temp_path = directory.join(format!(
+            ".reb-endpoint-{}-{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut temp = crate::windows_platform::create_new_private_file(&temp_path, true)?;
+        let result = (|| {
+            crate::windows_platform::try_lock_exclusive(&temp)?;
+            temp.write_all(bytes)?;
+            temp.sync_all()?;
+            crate::windows_platform::replace_file(&temp_path, path)
+        })();
+        if let Err(error) = result {
+            drop(temp);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
         }
-    }
-    #[cfg(windows)]
-    {
-        crate::windows_platform::set_private_security(temporary.path())?;
-        crate::windows_platform::try_lock_exclusive(temporary.as_file())?;
-    }
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    let file = temporary.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    serialized.0.sync_all()?;
-    #[cfg(windows)]
-    let _ = &serialized;
+        let _ = &serialized;
+        temp
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+            temporary
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            // Lock before the rename, so the file is never visible unowned.
+            if unsafe {
+                libc::flock(
+                    temporary.as_file().as_raw_fd(),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        temporary.write_all(bytes)?;
+        temporary.as_file().sync_all()?;
+        let file = temporary.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        serialized.0.sync_all()?;
+        file
+    };
     Ok(Published {
         path: path.to_owned(),
         file,

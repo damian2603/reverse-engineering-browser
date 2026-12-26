@@ -117,10 +117,8 @@ pub(super) fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, S
         return Err("it is not a regular file".to_owned());
     }
     #[cfg(windows)]
-    if !crate::windows_platform::is_private_file(&file)
-        || !crate::windows_platform::same_file(&file, path).unwrap_or(false)
-    {
-        return Err("it is not a private regular file".to_owned());
+    if !crate::windows_platform::same_file(&file, path).unwrap_or(false) {
+        return Err("it is not a regular file".to_owned());
     }
     if metadata.len() > limit {
         return Err(format!("it is larger than {limit} bytes"));

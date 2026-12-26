@@ -404,7 +404,7 @@ mod windows {
         let info = windows_platform::handle_info(file)?;
         if !info.is_regular()
             || info.links != 1
-            || !windows_platform::validate_handle_security(file.as_raw_handle(), false, false)
+            || !windows_platform::validate_handle_security(file.as_raw_handle(), false, true)
         {
             return Err(Error::bad(format!(
                 "{label} must be a user-owned regular file with one link and no untrusted write access"
@@ -482,7 +482,7 @@ mod windows {
             if !lock_info.is_regular()
                 || lock_info.links != 1
                 || lock_info.size != 0
-                || !windows_platform::validate_handle_security(lock.as_raw_handle(), true, false)
+                || !windows_platform::validate_handle_security(lock.as_raw_handle(), true, true)
             {
                 return Err(Error::bad(
                     "Workspace writer lock must be an empty user-owned regular file with one link and private permissions",
@@ -508,7 +508,7 @@ mod windows {
                 || !verify_info.is_regular()
                 || verify_info.links != 1
                 || verify_info.size != 0
-                || !windows_platform::validate_handle_security(verify.as_raw_handle(), true, false)
+                || !windows_platform::validate_handle_security(verify.as_raw_handle(), true, true)
             {
                 return Err(Error::bad(
                     "Workspace writer lock changed while being acquired",

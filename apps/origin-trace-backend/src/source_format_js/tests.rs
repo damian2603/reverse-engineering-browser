@@ -15,8 +15,10 @@ fn layout(source: &str) -> String {
 
 #[test]
 fn minified_sample_matches_the_prettier_target_and_is_stable() {
-    assert_eq!(layout(SAMPLE), TARGET);
-    assert_eq!(layout(TARGET), TARGET);
+    let sample = SAMPLE.replace("\r\n", "\n");
+    let target = TARGET.replace("\r\n", "\n");
+    assert_eq!(layout(&sample), target);
+    assert_eq!(layout(&target), target);
 }
 
 #[test]

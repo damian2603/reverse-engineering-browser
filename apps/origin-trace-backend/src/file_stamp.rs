@@ -52,6 +52,26 @@ impl Stamp {
         }
     }
 
+    /// Reads a stamp from an open handle, using NTFS `ChangeTime` on Windows so
+    /// same-tick in-place rewrites are detected without relying on `mtime`.
+    pub fn of_file(file: &std::fs::File, metadata: &Metadata) -> Self {
+        #[cfg(windows)]
+        {
+            let mut stamp = Self::of(metadata);
+            if let Some(changed) = crate::windows_platform::file_change_time(file)
+                && let Ok(d) = changed.duration_since(std::time::UNIX_EPOCH)
+            {
+                stamp.changed = d.as_nanos().min(i64::MAX as u128) as i64;
+            }
+            stamp
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            Self::of(metadata)
+        }
+    }
+
     /// Whether an append-only store read under this stamp was changed in place
     /// since: it is as long as it was, and its times are not. An append makes
     /// it longer, so only a change of bytes it already held does that, or a
