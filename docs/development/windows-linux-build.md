@@ -11,9 +11,11 @@ development workflow inside WSL 2; it does not produce a Windows executable
 or the complete research browser.
 
 This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineering-browser/issues/53).
-The native Windows section describes the `windows-port-jaga` milestone and
-its [Windows workflow](../../.github/workflows/windows.yml), which builds and
-tests it on `windows-latest`. WSL has **not** been build-tested for this
+The native Windows section describes the `windows-port-jaga` milestone. Its
+Windows workflow is prepared but has not landed yet: the automation that
+pushes this branch lacks the GitHub `workflows` permission, so until the
+workflow file is added by someone who has it, the Windows build is verified
+by cross-compilation and the commands below, not by a `windows-latest` run. WSL has **not** been build-tested for this
 guide: the WSL instructions are an adaptation of the Linux targets, not a
 verified Windows release. The implementation and CI links below identify the
 supported boundaries.
@@ -48,8 +50,8 @@ python tests/windows_e2e.py build-windows/Release
 That builds `reb-event-broker.exe`, `reb-artifact-receiver.exe`,
 `reb-event-producer.exe` and `reb-artifact-producer.exe` with a static CRT,
 runs the portable C++ test suite, and drives the broker and receiver end to
-end over named pipes. The same commands are the
-[Windows workflow](../../.github/workflows/windows.yml) on `windows-latest`.
+end over named pipes. The same commands are what the prepared Windows
+workflow runs on `windows-latest` once it lands.
 
 What the port preserves from the POSIX services:
 
@@ -276,7 +278,7 @@ The standalone core and services above are ported. These blockers remain:
   [run-live-session.sh](../../scripts/run-live-session.sh) defaults to macOS
   bundle paths and `open`. There is no Windows launcher, session lifecycle,
   capture-stop channel or installer, and no Windows acceptance suite for a
-  captured session; the Windows workflow covers the core, services and
+  captured session; the prepared Windows workflow covers the core, services and
   producers only.
 
 Windows support in upstream Brave, Rust or C++ does not automatically port
