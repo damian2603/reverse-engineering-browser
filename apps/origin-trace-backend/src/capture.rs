@@ -4,9 +4,9 @@
 //!
 //! Liveness comes from the kernel, not from a path. The broker holds an
 //! exclusive lock on its event store guard from startup until it exits, and
-//! the kernel releases that lock even when the broker is killed. The socket
-//! file only tells how it exited: the broker unlinks it on its own shutdown
-//! path, so a socket left behind means it was killed or crashed.
+//! the kernel releases that lock even when the broker is killed. On Unix its
+//! socket path says how it exited; on Windows the fixed-size broker stop record
+//! says whether the broker completed its final write.
 use crate::config::{CaptureMode, Options};
 use std::{
     path::{Path, PathBuf},
@@ -50,9 +50,9 @@ impl State {
 enum Event {
     /// The broker holds its event store guard.
     Alive,
-    /// No process holds the guard; `socket_left` says the socket remains.
+    /// No process holds the guard; `unclean` means it left no final record.
     Exited {
-        socket_left: bool,
+        unclean: bool,
     },
     StopDelivered,
 }
@@ -84,6 +84,10 @@ pub struct Capture {
     socket: Option<PathBuf>,
     /// The broker's lifetime lock beside the event store.
     guard: PathBuf,
+    #[cfg(windows)]
+    session_id: Option<u64>,
+    #[cfg(windows)]
+    stop_record: PathBuf,
     broker: Option<Broker>,
     state: Mutex<State>,
 }
@@ -91,9 +95,17 @@ impl Capture {
     pub fn new(options: &Options) -> Self {
         let mut guard = options.store.clone().into_os_string();
         guard.push(".reb-lock-v1");
+        #[cfg(windows)]
+        let mut stop_record = options.store.clone().into_os_string();
+        #[cfg(windows)]
+        stop_record.push(".broker-stop-v1.json");
         Self {
             socket: options.socket.clone(),
             guard: guard.into(),
+            #[cfg(windows)]
+            session_id: options.capture_session_id,
+            #[cfg(windows)]
+            stop_record: stop_record.into(),
             broker: options.broker_pid.filter(|pid| *pid > 0).map(Broker::new),
             state: Mutex::new(if options.capture_mode() == CaptureMode::Live {
                 State::Running
@@ -104,7 +116,14 @@ impl Capture {
     }
     /// Stop and clear need a broker PID to signal.
     pub fn controls_available(&self) -> bool {
-        self.broker.is_some() && self.socket.is_some()
+        #[cfg(windows)]
+        {
+            self.broker.is_some() && self.socket.is_some() && self.session_id.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.broker.is_some() && self.socket.is_some()
+        }
     }
     /// Observes the broker and returns the current state.
     pub fn state(&self) -> State {
@@ -130,7 +149,15 @@ impl Capture {
         if unsafe { libc::kill(broker.pid, libc::SIGUSR1) } != 0 {
             return Err(StopRefusal::Signal(std::io::Error::last_os_error()));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = broker;
+            let session_id = self.session_id.ok_or(StopRefusal::UnconfirmedBroker)?;
+            if let Err(error) = windows::signal_capture_stop(session_id) {
+                return Err(StopRefusal::Signal(error));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = broker;
             return Err(StopRefusal::UnconfirmedBroker);
@@ -146,12 +173,32 @@ impl Capture {
                 Event::Alive
             } else {
                 Event::Exited {
-                    socket_left: self.socket.as_deref().is_some_and(is_socket),
+                    unclean: self.broker_exited_uncleanly(),
                 }
             };
             *state = next(*state, event);
         }
         *state
+    }
+}
+
+impl Capture {
+    fn broker_exited_uncleanly(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.socket.as_deref().is_some_and(is_socket)
+        }
+        #[cfg(windows)]
+        {
+            windows::broker_exited_uncleanly(
+                &self.stop_record,
+                self.session_id.unwrap_or_default(),
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            true
+        }
     }
 }
 
@@ -176,7 +223,11 @@ fn writer_holds(guard: &Path) -> bool {
         }
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::writer_holds(guard)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = guard;
         false
@@ -245,9 +296,278 @@ fn start_time(pid: i32) -> Option<(u64, u64)> {
     Some((ticks, 0))
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn start_time(pid: i32) -> Option<(u64, u64)> {
+    windows::process_start_time(pid)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
 fn start_time(_: i32) -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        ffi::c_void,
+        fs::OpenOptions,
+        io,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        path::Path,
+    };
+
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(event: *mut c_void) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn LockFileEx(
+            file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: *mut c_void,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) fn signal_capture_stop(session_id: u64) -> io::Result<()> {
+        // This name is the wire contract shared with
+        // reb::windows::StopSignal::CaptureStopEventName in C++.
+        let name = format!("Local\\REB.Stop.v1.{session_id}.capture");
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide_name.as_ptr()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let signaled = unsafe { SetEvent(event) } != 0;
+        let error = if signaled {
+            None
+        } else {
+            Some(io::Error::last_os_error())
+        };
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn process_start_time(pid: i32) -> Option<(u64, u64)> {
+        if pid <= 0 {
+            return None;
+        }
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid as u32,
+            )
+        };
+        if process.is_null() {
+            return None;
+        }
+
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let times_read = unsafe {
+            GetProcessTimes(
+                process,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0;
+        let mut exit_code = 0;
+        let status_read = unsafe { GetExitCodeProcess(process, &mut exit_code) } != 0;
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+
+        if !times_read || !status_read || exit_code != STILL_ACTIVE {
+            return None;
+        }
+        let created = (u64::from(creation.high) << 32) | u64::from(creation.low);
+        Some((created, 0))
+    }
+
+    pub(super) fn writer_holds(guard: &Path) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(guard) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return false;
+        }
+
+        // EvidenceGuard opens its immutable lock file with FILE_SHARE_READ.
+        // Our read-only probe shares existing read/write access and requests
+        // only read access, so it can coexist with that handle.
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(guard)
+        else {
+            return false;
+        };
+        let handle = file.as_raw_handle() as *mut c_void;
+        let mut information = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0
+            || information.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || information.number_of_links != 1
+        {
+            return false;
+        }
+
+        let mut overlapped = Overlapped::default();
+        if unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        } != 0
+        {
+            // We acquired a shared lock: no broker owns the exclusive range.
+            let _ = unsafe { UnlockFileEx(handle, 0, 1, 0, &mut overlapped) };
+            return false;
+        }
+
+        // The broker's exclusive LockFileEx is the expected reason for this
+        // byte-range conflict. Other errors fail closed as "not alive"; the
+        // unreconciled running stop record then marks the exit as unclean.
+        unsafe { GetLastError() == ERROR_LOCK_VIOLATION }
+    }
+
+    pub(super) fn broker_exited_uncleanly(path: &Path, session_id: u64) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            return true;
+        };
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return true;
+        };
+        let expected_session = session_id.to_string();
+        let same_record = record.get("schema").and_then(serde_json::Value::as_str)
+            == Some("reb-broker-stop-v2")
+            && record.get("session_id").and_then(serde_json::Value::as_str)
+                == Some(expected_session.as_str());
+        if !same_record {
+            return true;
+        }
+        !matches!(
+            record.get("state").and_then(serde_json::Value::as_str),
+            Some("stopped" | "failed")
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_event_for_test(name: &str) -> io::Result<*mut c_void> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateEventW(
+                security: *mut c_void,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+        }
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, wide_name.as_ptr()) };
+        if event.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(event)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn event_is_signaled(event: *mut c_void) -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        }
+        unsafe { WaitForSingleObject(event, 0) == 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_test_event(event: *mut c_void) {
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -257,8 +577,8 @@ mod tests {
     #[test]
     fn exits_are_terminal_and_say_who_ended_the_capture() {
         use State::*;
-        let clean = Event::Exited { socket_left: false };
-        let crashed = Event::Exited { socket_left: true };
+        let clean = Event::Exited { unclean: false };
+        let crashed = Event::Exited { unclean: true };
         assert_eq!(next(Running, Event::Alive), Running);
         assert_eq!(next(Running, clean), Ended);
         assert_eq!(next(Running, crashed), Lost);
@@ -280,5 +600,16 @@ mod tests {
         assert!(super::start_time(own).is_some());
         assert_eq!(super::start_time(own), super::start_time(own));
         assert!(super::start_time(i32::MAX).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_capture_stop_sender_signals_the_session_event() {
+        let session_id = (u64::from(std::process::id()) << 32) | 0xC4A7_2026;
+        let name = format!("Local\\REB.Stop.v1.{session_id}.capture");
+        let event = super::windows::create_event_for_test(&name).unwrap();
+        super::windows::signal_capture_stop(session_id).unwrap();
+        assert!(super::windows::event_is_signaled(event));
+        super::windows::close_test_event(event);
     }
 }
