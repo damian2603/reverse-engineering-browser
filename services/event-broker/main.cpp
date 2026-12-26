@@ -1,9 +1,10 @@
-#include <sys/socket.h>
+#include <fcntl.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
-
-#include <poll.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -496,18 +497,8 @@ enum class TimedReadStatus {
 // once, as it does everywhere else; the drain after a stop must not, or it
 // would end before it read anything.
 StopSignal::Wait WaitReadable(const int descriptor, const int timeout_ms, const bool honor_stop) {
-  if (honor_stop) {
-    return StopSignal::Readable(descriptor, timeout_ms);
-  }
-  pollfd wait{descriptor, static_cast<short>(POLLIN), 0};
-  const int ready = poll(&wait, 1, timeout_ms);
-  if (ready > 0) {
-    return StopSignal::Wait::kReady;
-  }
-  if (ready == 0) {
-    return StopSignal::Wait::kTimedOut;
-  }
-  return errno == EINTR ? StopSignal::Wait::kInterrupted : StopSignal::Wait::kFailed;
+  return honor_stop ? StopSignal::Readable(descriptor, timeout_ms)
+                    : StopSignal::ReadableIgnoringStop(descriptor, timeout_ms);
 }
 
 // Reads exactly `output.size()` bytes. `offset` is the caller's, so a read a
@@ -531,11 +522,13 @@ TimedReadStatus ReadExactUntil(const int descriptor,
       continue;
     }
     if (wait == StopSignal::Wait::kFailed) {
-      error = std::string("socket poll failed: ") + std::strerror(errno);
+      error = std::string("socket wait failed: ") + std::strerror(errno);
       return TimedReadStatus::kError;
     }
 
-    const ssize_t count = read(descriptor, output.data() + offset, output.size() - offset);
+    std::string read_error;
+    const std::ptrdiff_t count =
+        reb::ReadSomeLocalIpc(descriptor, output.subspan(offset), read_error);
     if (count > 0) {
       offset += static_cast<std::size_t>(count);
       continue;
@@ -546,8 +539,7 @@ TimedReadStatus ReadExactUntil(const int descriptor,
     if (count == 0 && offset == 0) {
       return TimedReadStatus::kEndOfFile;
     }
-    error = count == 0 ? "unexpected end of stream"
-                       : std::string("socket read failed: ") + std::strerror(errno);
+    error = count == 0 ? "unexpected end of stream" : "socket " + read_error;
     return TimedReadStatus::kError;
   }
   return TimedReadStatus::kComplete;
@@ -577,12 +569,13 @@ class SocketEventReader final {
         continue;
       }
       if (wait == StopSignal::Wait::kFailed) {
-        error = std::string("socket poll failed: ") + std::strerror(errno);
+        error = std::string("socket wait failed: ") + std::strerror(errno);
         return TimedReadStatus::kError;
       }
 
-      const ssize_t count =
-          read(descriptor, bytes_.data() + buffered_bytes_, bytes_.size() - buffered_bytes_);
+      std::string read_error;
+      const std::ptrdiff_t count =
+          reb::ReadSomeLocalIpc(descriptor, std::span(bytes_).subspan(buffered_bytes_), read_error);
       if (count > 0) {
         buffered_bytes_ += static_cast<std::size_t>(count);
         continue;
@@ -593,8 +586,7 @@ class SocketEventReader final {
       if (count == 0 && buffered_bytes_ == 0) {
         return TimedReadStatus::kEndOfFile;
       }
-      error = count == 0 ? "unexpected end of stream"
-                         : std::string("socket read failed: ") + std::strerror(errno);
+      error = count == 0 ? "unexpected end of stream" : "socket " + read_error;
       return TimedReadStatus::kError;
     }
 
@@ -837,10 +829,13 @@ Outcome IngestSocket(const int descriptor,
       // broker reads until it closes the connection. SIGUSR1 stops capture
       // while the browser carries on.
       const int signal = reb::services::StopSignal::Signal();
-      Drain(
-          descriptor, options,
-          signal == SIGTERM || signal == SIGINT ? DrainKind::kSessionEnd : DrainKind::kCaptureStop,
-          reader, out, outcome);
+#if defined(_WIN32)
+      const bool session_end = signal == SIGTERM || signal == SIGINT || signal == SIGBREAK;
+#else
+      const bool session_end = signal == SIGTERM || signal == SIGINT;
+#endif
+      Drain(descriptor, options, session_end ? DrainKind::kSessionEnd : DrainKind::kCaptureStop,
+            reader, out, outcome);
       return outcome;
     }
     if (event_status == TimedReadStatus::kError) {
@@ -877,15 +872,21 @@ constexpr int kAcceptExpired = -3;
 int AcceptUntil(const int listener, const std::uint64_t deadline_ns) {
   for (;;) {
     switch (StopSignal::Readable(listener, MillisecondsUntil(deadline_ns))) {
-      case StopSignal::Wait::kReady:
-        return accept(listener, nullptr, nullptr);
+      case StopSignal::Wait::kReady: {
+        std::string error;
+        const int accepted = reb::AcceptLocalIpc(listener, error);
+        if (accepted >= 0 || errno != ECONNABORTED) {
+          return accepted;
+        }
+        continue;
+      }
       case StopSignal::Wait::kStopped: {
         // A stop wins every wait, so a browser that connected just before it
         // is still in the backlog. Taking it in lets the broker read what the
         // browser already sent; nothing is waited for.
-        pollfd pending{listener, static_cast<short>(POLLIN), 0};
-        if (poll(&pending, 1, 0) > 0) {
-          const int accepted = accept(listener, nullptr, nullptr);
+        if (StopSignal::ReadableIgnoringStop(listener, 0) == StopSignal::Wait::kReady) {
+          std::string error;
+          const int accepted = reb::AcceptLocalIpc(listener, error);
           if (accepted >= 0) {
             return accepted;
           }
@@ -1033,14 +1034,20 @@ std::string RunningRecord(const Options& options) {
 }
 
 std::uint64_t FileSize(const int descriptor) noexcept {
-  struct stat metadata {};
-  return fstat(descriptor, &metadata) == 0 ? static_cast<std::uint64_t>(metadata.st_size) : 0;
+  std::uint64_t size = 0;
+  return reb::EvidenceDescriptorSize(descriptor, size) ? size : 0;
 }
 
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if defined(_WIN32)
+  // Event records are binary; the CRT would otherwise translate newlines in
+  // the standard-input mode and corrupt them.
+  static_cast<void>(_setmode(_fileno(stdin), _O_BINARY));
+#else
   umask(S_IRWXG | S_IRWXO);
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     PrintUsage(argv[0]);
@@ -1048,8 +1055,17 @@ int main(const int argc, char* argv[]) {
   }
   // SIGTERM and SIGINT stop it as SIGUSR1 does, so a session the launcher or
   // the app ends still gets its drain, its final sync and its stop record
-  // instead of a process that simply vanished.
-  if (!options.socket_path.empty() && !StopSignal::Install({SIGUSR1, SIGTERM, SIGINT})) {
+  // instead of a process that simply vanished. Windows has no SIGUSR1: the
+  // console stop signals end the session, and a capture-stop that leaves the
+  // browser running waits for a named-event channel.
+#if defined(_WIN32)
+  const bool stop_installed =
+      options.socket_path.empty() || StopSignal::Install({SIGBREAK, SIGTERM, SIGINT});
+#else
+  const bool stop_installed =
+      options.socket_path.empty() || StopSignal::Install({SIGUSR1, SIGTERM, SIGINT});
+#endif
+  if (!stop_installed) {
     std::cerr << "Unable to install the broker stop signal: " << std::strerror(errno) << '\n';
     return 1;
   }
@@ -1103,7 +1119,7 @@ int main(const int argc, char* argv[]) {
     }
   }
   for (std::size_t index = 0; index < paths.size(); ++index) {
-    if (!paths[index].empty() && ftruncate(files[index].Descriptor(), 0) != 0) {
+    if (!paths[index].empty() && !reb::TruncateEvidenceDescriptor(files[index].Descriptor(), 0)) {
       std::cerr << "Unable to truncate event output\n";
       return 1;
     }

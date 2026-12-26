@@ -1,7 +1,11 @@
+#include <fcntl.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,7 +41,7 @@ constexpr int kSocketTimeoutSeconds = 30;
 // macOS starts a local stream socket with 8 KiB buffers, so a 64 KiB data
 // frame would arrive in eight reads, each waking the browser's writer again.
 // Room for a whole frame lets it arrive in one.
-constexpr int kSocketBufferBytes = 1024 * 1024;
+[[maybe_unused]] constexpr int kSocketBufferBytes = 1024 * 1024;
 
 // A stop is not the end of what the browser already sent. The artifacts it
 // sent before it was killed or closed sit in a connection's receive buffer, or
@@ -65,31 +69,16 @@ int StopDrainWaitMs() noexcept {
   return remaining <= 0 ? 0 : static_cast<int>(std::min<long long>(remaining, kStopQuietMs));
 }
 
-// Sets a timeout on a connection. macOS answers EINVAL to any socket option on
-// a connection whose peer has already closed, which is what a browser that
-// sent its last artifacts and went away leaves. Every read of such a
-// connection returns its buffered bytes and then end of file without waiting,
-// so the missing timeout bounds nothing, and refusing the connection would
-// drop artifacts the browser sent and counted as produced.
-bool SetTimeout(const int descriptor, const int option, const timeval& value) noexcept {
-  return setsockopt(descriptor, SOL_SOCKET, option, &value, sizeof(value)) == 0 || errno == EINVAL;
-}
-
 // A wait for `descriptor` that a stop does not end, because the drain after a
 // stop is a wait too.
 StopSignal::Wait PollReadable(const int descriptor, const int timeout_ms) noexcept {
-  pollfd wait = {descriptor, static_cast<short>(POLLIN), 0};
-  const int ready = poll(&wait, 1, timeout_ms);
-  if (ready > 0) {
-    return StopSignal::Wait::kReady;
-  }
-  if (ready == 0) {
-    return StopSignal::Wait::kTimedOut;
-  }
-  return errno == EINTR ? StopSignal::Wait::kInterrupted : StopSignal::Wait::kFailed;
+  return StopSignal::ReadableIgnoringStop(descriptor, timeout_ms);
 }
 
 bool InstallSignalHandlers() noexcept {
+#if defined(_WIN32)
+  return StopSignal::Install({SIGBREAK, SIGINT, SIGTERM});
+#else
   if (!StopSignal::Install({SIGINT, SIGTERM})) {
     return false;
   }
@@ -97,6 +86,7 @@ bool InstallSignalHandlers() noexcept {
   pipe_action.sa_handler = SIG_IGN;
   sigemptyset(&pipe_action.sa_mask);
   return sigaction(SIGPIPE, &pipe_action, nullptr) == 0;
+#endif
 }
 
 // How the receiver's input ended, for its stop record.
@@ -146,9 +136,11 @@ class DescriptorStreamBuffer final : public std::streambuf {
       if (wait != StopSignal::Wait::kReady) {
         return traits_type::eof();
       }
-      const ssize_t count = read(descriptor_, buffer_.data(), buffer_.size());
+      std::string read_error;
+      const std::ptrdiff_t count = reb::ReadSomeLocalIpc(
+          descriptor_, std::as_writable_bytes(std::span(buffer_)), read_error);
       if (count > 0) {
-        setg(buffer_.data(), buffer_.data(), buffer_.data() + static_cast<std::ptrdiff_t>(count));
+        setg(buffer_.data(), buffer_.data(), buffer_.data() + count);
         return traits_type::to_int_type(*gptr());
       }
       if (count < 0 && errno == EINTR) {
@@ -208,25 +200,10 @@ bool ParseOptions(const int argc, char* argv[], Options& options) {
   return !options.store_path.empty() && (!any_socket_option || all_socket_options);
 }
 
-bool PeerIsCurrentUser(const int descriptor) noexcept {
-#if defined(__APPLE__)
-  uid_t user_id = 0;
-  gid_t group_id = 0;
-  return getpeereid(descriptor, &user_id, &group_id) == 0 && user_id == geteuid();
-#elif defined(__linux__)
-  struct ucred credentials {};
-  socklen_t size = sizeof(credentials);
-  return getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
-         size == sizeof(credentials) && credentials.uid == geteuid();
-#else
-  return false;
-#endif
-}
-
 bool Authenticate(const int descriptor,
                   const std::uint64_t session_id,
                   const reb::LocalIpcToken& expected_token) {
-  if (!PeerIsCurrentUser(descriptor)) {
+  if (!reb::LocalIpcPeerIsCurrentUser(descriptor)) {
     std::cerr << "Artifact connection peer is not the current user\n";
     return false;
   }
@@ -327,32 +304,35 @@ bool ReceiveSocketConnections(const int listener,
     if (wait == StopSignal::Wait::kInterrupted) {
       continue;
     }
+    std::string accept_error;
     const int raw_connection =
-        wait == StopSignal::Wait::kReady ? accept(listener, nullptr, nullptr) : -1;
-    if (raw_connection < 0 && errno == EINTR) {
+        wait == StopSignal::Wait::kReady ? reb::AcceptLocalIpc(listener, accept_error) : -1;
+    if (raw_connection < 0 && (errno == EINTR || errno == ECONNABORTED)) {
       continue;
     }
     if (raw_connection < 0) {
-      std::cerr << "Unable to accept artifact connection: " << std::strerror(errno) << '\n';
+      std::cerr << "Unable to accept artifact connection: " << accept_error << '\n';
       run.reason = "accept_error";
-      run.detail = std::strerror(errno);
+      run.detail = accept_error;
       return false;
     }
 
     const ScopedDescriptor connection(raw_connection);
     // The handshake of a connection taken after a stop waits only as long as
     // the drain's quiet period: the browser sends its hello as it connects.
-    const timeval timeout =
-        stopping ? timeval{0, kStopQuietMs * 1000} : timeval{kSocketTimeoutSeconds, 0};
-    if (!SetTimeout(connection.get(), SO_RCVTIMEO, timeout) ||
-        !SetTimeout(connection.get(), SO_SNDTIMEO, timeout)) {
-      std::cerr << "Unable to bound artifact connection I/O: " << std::strerror(errno)
+    const int timeout_ms = stopping ? kStopQuietMs : kSocketTimeoutSeconds * 1000;
+    std::string timeout_error;
+    if (!reb::SetLocalIpcTimeouts(connection.get(), timeout_ms, timeout_ms, timeout_error)) {
+      std::cerr << "Unable to bound artifact connection I/O: " << timeout_error
                 << "; waiting for reconnect\n";
       continue;
     }
-    // Only throughput depends on it, so a refusal keeps the default buffer.
+#if !defined(_WIN32)
+    // Only throughput depends on it, so a refusal keeps the default buffer. A
+    // named pipe is created with room for a whole frame instead.
     static_cast<void>(setsockopt(connection.get(), SOL_SOCKET, SO_RCVBUF, &kSocketBufferBytes,
                                  sizeof(kSocketBufferBytes)));
+#endif
     if (!Authenticate(connection.get(), options.session_id, token)) {
       std::cerr
           << "Artifact connection closed after authentication failure; waiting for reconnect\n";
@@ -363,9 +343,8 @@ bool ReceiveSocketConnections(const int listener,
     // local connection to remain idle between artifacts. Leaving SO_RCVTIMEO
     // enabled disconnects the browser after 30 seconds without an artifact and
     // makes the next Canvas readback fail even though the session is healthy.
-    const timeval no_receive_timeout{};
-    if (!SetTimeout(connection.get(), SO_RCVTIMEO, no_receive_timeout)) {
-      std::cerr << "Unable to configure authenticated artifact connection: " << std::strerror(errno)
+    if (!reb::SetLocalIpcTimeouts(connection.get(), 0, -1, timeout_error)) {
+      std::cerr << "Unable to configure authenticated artifact connection: " << timeout_error
                 << "; waiting for reconnect\n";
       continue;
     }
@@ -548,7 +527,13 @@ std::string RunningRecord(const Options& options, const Recovery& recovery) {
 }  // namespace
 
 int main(const int argc, char* argv[]) {
+#if defined(_WIN32)
+  // Artifact frames are binary; the CRT would otherwise translate newlines
+  // in the standard-input mode and corrupt them.
+  static_cast<void>(_setmode(_fileno(stdin), _O_BINARY));
+#else
   umask(S_IRWXG | S_IRWXO);
+#endif
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     PrintUsage(argv[0]);

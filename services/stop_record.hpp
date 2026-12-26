@@ -2,7 +2,6 @@
 #define REB_SERVICES_STOP_RECORD_HPP_
 
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <array>
 #include <cerrno>
@@ -10,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -32,6 +32,8 @@ enum class SyncLevel : std::uint8_t {
 // a cost of milliseconds to seconds. `full` is for the end of a session, once;
 // the periodic sync during capture uses fsync. A volume or platform without
 // F_FULLFSYNC still takes fsync, and the result says which one happened.
+// Windows FlushFileBuffers already asks the drive, so a full sync there is
+// the full level.
 [[nodiscard]] inline SyncLevel DurableSync(const int descriptor, const bool full) noexcept {
   if (descriptor < 0) {
     return SyncLevel::kFailed;
@@ -41,8 +43,15 @@ enum class SyncLevel : std::uint8_t {
     return SyncLevel::kFull;
   }
 #endif
+  if (!SyncEvidenceDescriptor(descriptor)) {
+    return SyncLevel::kFailed;
+  }
+#if defined(_WIN32)
+  return full ? SyncLevel::kFull : SyncLevel::kFsync;
+#else
   static_cast<void>(full);
-  return fsync(descriptor) == 0 ? SyncLevel::kFsync : SyncLevel::kFailed;
+  return SyncLevel::kFsync;
+#endif
 }
 
 // Builds one JSON object a field at a time. Strings are escaped; the callers
@@ -129,7 +138,7 @@ class StopRecordFile final {
   StopRecordFile() = default;
   ~StopRecordFile() {
     if (descriptor_ >= 0) {
-      close(descriptor_);
+      static_cast<void>(CloseEvidenceDescriptor(descriptor_));
     }
   }
   StopRecordFile(const StopRecordFile&) = delete;
@@ -149,14 +158,14 @@ class StopRecordFile final {
     if (descriptor_ < 0) {
       return false;
     }
-    if (ftruncate(descriptor_, static_cast<off_t>(kSize)) != 0 || !Write(running) ||
+    if (!TruncateEvidenceDescriptor(descriptor_, kSize) || !Write(running) ||
         DurableSync(descriptor_, false) == SyncLevel::kFailed) {
-      close(descriptor_);
+      static_cast<void>(CloseEvidenceDescriptor(descriptor_));
       descriptor_ = -1;
       return false;
     }
     // The directory entry too: a record nobody can find says nothing.
-    return fsync(directory) == 0;
+    return SyncEvidenceDescriptor(directory);
   }
 
   // Replaces the content with `record` and flushes it. `full` asks the drive,
@@ -182,7 +191,8 @@ class StopRecordFile final {
     std::string text(kSize, '\0');
     std::size_t length = 0;
     while (length < text.size()) {
-      const ssize_t count = read(descriptor, text.data() + length, text.size() - length);
+      const std::ptrdiff_t count =
+          ReadEvidenceDescriptor(descriptor, text.data() + length, text.size() - length);
       if (count < 0 && errno == EINTR) {
         continue;
       }
@@ -191,7 +201,7 @@ class StopRecordFile final {
       }
       length += static_cast<std::size_t>(count);
     }
-    close(descriptor);
+    static_cast<void>(CloseEvidenceDescriptor(descriptor));
     text.resize(length);
     return text;
   }
@@ -248,19 +258,7 @@ class StopRecordFile final {
     block.fill(' ');
     std::memcpy(block.data(), record.data(), record.size());
     block[kSize - 1] = '\n';
-    std::size_t written = 0;
-    while (written < block.size()) {
-      const ssize_t count = pwrite(descriptor_, block.data() + written, block.size() - written,
-                                   static_cast<off_t>(written));
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      if (count <= 0) {
-        return false;
-      }
-      written += static_cast<std::size_t>(count);
-    }
-    return true;
+    return WriteEvidenceAt(descriptor_, std::as_bytes(std::span(block)), 0);
   }
 
   int descriptor_ = -1;
