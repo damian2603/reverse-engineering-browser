@@ -157,7 +157,8 @@ if(REB_BUILD_TESTS)
   if(MSVC AND REB_DIAGNOSTIC_PYTHON)
     # Temporary, with the configure-time diagnostic above: annotate the
     # output of failing tests, since job logs are not readable by the
-    # automation maintaining this branch.
+    # automation maintaining this branch. It fails with the suite
+    # so ctest prints its output.
     add_test(NAME reb_test_diagnostic
       COMMAND ${REB_DIAGNOSTIC_PYTHON}
               ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-test-diagnostic.py

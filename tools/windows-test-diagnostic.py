@@ -53,7 +53,12 @@ def main():
                 if line.strip():
                     annotate(f"{name}: {line.strip()}")
     annotate(f"diagnostic: failing tests: {', '.join(failures) or 'none'}")
-    return 0
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"failing tests: {', '.join(failures) or 'none'}\n")
+    # Fail with the suite so ctest --output-on-failure prints this output.
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
