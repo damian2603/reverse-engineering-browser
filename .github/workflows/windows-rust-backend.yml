@@ -1,0 +1,59 @@
+name: Windows Rust backend
+
+# Native Windows (x86_64-pc-windows-msvc) verification for the Origin Trace
+# Rust backend (apps/origin-trace-backend). Kept separate from
+# .github/workflows/windows.yml (C++ core and services) so both branches can
+# iterate without stepping on each other.
+
+on:
+  push:
+    branches:
+      - windows-port-gemini
+  pull_request:
+    paths:
+      - ".github/workflows/windows-rust-backend.yml"
+      - "apps/origin-trace-backend/**"
+      - "apps/js-lexer/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-rust-backend-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-backend-windows:
+    name: rust-backend (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rust stable MSVC toolchain with clippy and rustfmt
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --target x86_64-pc-windows-msvc --component clippy,rustfmt --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+
+      - name: Check Origin Trace backend (Windows MSVC)
+        run: cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+
+      - name: Clippy Origin Trace backend (Windows MSVC)
+        run: cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test Origin Trace backend (Windows MSVC)
+        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml

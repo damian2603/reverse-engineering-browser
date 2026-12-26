@@ -142,10 +142,9 @@ manual-reset Windows **named event**:
   `stop_requested` and repeating stop is safe/idempotent.
 - **Missing event behavior:** Fails closed (`StopRefusal::Signal` with Win32
   error `ERROR_FILE_NOT_FOUND`), never kills or signals an arbitrary PID.
-- **Open question for Jaga:** Should the broker pass `ERROR_ALREADY_EXISTS`
-  refusal when creating the capture-stop event (analogous to
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` on the named pipe)? Recommended: **yes**, fail
-  startup if another process already holds that event name.
+- **Startup collision (accepted by Jaga):** The broker refuses startup if
+  `CreateEventW` returns `ERROR_ALREADY_EXISTS` (analogous to
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` on the named pipe).
 
 ## Unit and integration test gating
 
@@ -177,28 +176,15 @@ cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
 git diff --check
 ```
 
-### Proposed GitHub Actions step for `.github/workflows/windows.yml`
+### Windows CI workflow
 
-Do **not** edit `.github/workflows/windows.yml` from this branch; for Jaga to
-wire up during integration (and add `apps/origin-trace-backend/**` and
-`apps/js-lexer/**` to the path filters):
-
-```yaml
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-          components: clippy, rustfmt
-
-      - name: Check Rust formatting
-        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
-
-      - name: Check Origin Trace backend (Windows MSVC)
-        run: cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
-
-      - name: Test Origin Trace backend (Windows MSVC)
-        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
-```
+Added as a separate workflow
+[`.github/workflows/windows-rust-backend.yml`](../../.github/workflows/windows-rust-backend.yml)
+(running `cargo fmt --check`, `cargo check --locked --target
+x86_64-pc-windows-msvc --all-targets`, `cargo clippy --locked --all-targets --
+-D warnings`, and `cargo test --locked` on `windows-latest` for pushes to
+`windows-port-gemini`, PRs touching `apps/origin-trace-backend/**` or
+`apps/js-lexer/**`, and `workflow_dispatch`).
 
 ## Propozycje kontraktów do Jagi
 
