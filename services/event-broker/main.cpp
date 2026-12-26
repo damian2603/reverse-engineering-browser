@@ -788,11 +788,11 @@ Outcome IngestSocket(reb::LocalIpcConnection& connection,
       // sends its last records and final counts while it shuts down, so the
       // broker reads until it closes the connection. SIGUSR1 stops capture
       // while the browser carries on.
-      const int signal = reb::services::StopSignal::Signal();
-      Drain(
-          connection, options,
-          signal == SIGTERM || signal == SIGINT ? DrainKind::kSessionEnd : DrainKind::kCaptureStop,
-          reader, out, outcome);
+      const reb::services::StopReason reason = reb::services::StopSignal::Reason();
+      Drain(connection, options,
+            reason == reb::services::StopReason::kCaptureStop ? DrainKind::kCaptureStop
+                                                              : DrainKind::kSessionEnd,
+            reader, out, outcome);
       return outcome;
     }
     if (event_status == TimedReadStatus::kError) {
@@ -999,9 +999,9 @@ int main(const int argc, char* argv[]) {
   // instead of a process that simply vanished.
   if (!options.socket_path.empty() &&
 #if defined(SIGUSR1)
-      !StopSignal::Install({SIGUSR1, SIGTERM, SIGINT})
+      !StopSignal::Install({SIGUSR1, SIGTERM, SIGINT}, options.session_id)
 #else
-      !StopSignal::Install({SIGTERM, SIGINT})
+      !StopSignal::Install({SIGTERM, SIGINT}, options.session_id)
 #endif
   ) {
     std::cerr << "Unable to install the broker stop signal: " << StopSignal::ErrorMessage() << '\n';

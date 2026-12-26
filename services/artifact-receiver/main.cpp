@@ -64,11 +64,11 @@ int StopDrainWaitMs() noexcept {
   return remaining <= 0 ? 0 : static_cast<int>(std::min<long long>(remaining, kStopQuietMs));
 }
 
-bool InstallSignalHandlers() noexcept {
+bool InstallSignalHandlers(const std::uint64_t session_id) noexcept {
 #if defined(_WIN32)
-  return StopSignal::Install({SIGINT, SIGTERM});
+  return StopSignal::Install({SIGINT, SIGTERM}, session_id);
 #else
-  if (!StopSignal::Install({SIGINT, SIGTERM})) {
+  if (!StopSignal::Install({SIGINT, SIGTERM}, session_id)) {
     return false;
   }
   struct sigaction pipe_action {};
@@ -522,7 +522,7 @@ int main(const int argc, char* argv[]) {
         run.detail = receiver.LastError();
       }
     } else {
-      if (!InstallSignalHandlers()) {
+      if (!InstallSignalHandlers(options.session_id)) {
         std::cerr << "Unable to install artifact receiver signal handlers: "
                   << SystemErrorMessage(errno) << '\n';
         return 1;

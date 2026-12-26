@@ -689,6 +689,46 @@ void TestNamedPipeArtifactAckRoundTrip() {
         "Named Pipe artifact store fixture cleanup succeeded");
 }
 
+void TestNamedStopEventReasons() {
+  constexpr std::uint64_t kCaptureSession = 0xC4A7'2026'1226'0001ULL;
+  constexpr std::uint64_t kSessionEndId = 0x5E55'2026'1226'0002ULL;
+  std::string error;
+
+  {
+    StopSignal stop;
+    Check(stop.Install(kCaptureSession, error), error.c_str());
+    Check(stop.reason() == reb::windows::StopReason::kNone,
+          "fresh named stop event has no reason");
+    const std::wstring name = StopSignal::CaptureStopEventName(kCaptureSession);
+    Check(name == L"Local\\REB.Stop.v1.3296389878489745409.capture",
+          "capture-stop event name follows the documented per-session format");
+    HANDLE sender = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
+    Check(sender != nullptr, "same-user process can open the private capture-stop event");
+    Check(SetEvent(sender) != FALSE, "external capture-stop request signals the named event");
+    Check(stop.WaitForStop(5'000, error) == StopSignal::WaitResult::kStopRequested,
+          error.empty() ? "capture-stop event reached the process-local stop event"
+                        : error.c_str());
+    Check(stop.reason() == reb::windows::StopReason::kCaptureStop,
+          "external capture-stop event preserves the capture-stop reason");
+    CloseHandle(sender);
+  }
+
+  {
+    StopSignal stop;
+    Check(stop.Install(kSessionEndId, error), error.c_str());
+    const std::wstring name = StopSignal::SessionEndEventName(kSessionEndId);
+    HANDLE sender = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
+    Check(sender != nullptr, "same-user process can open the private session-end event");
+    Check(SetEvent(sender) != FALSE, "external session-end request signals the named event");
+    Check(stop.WaitForStop(5'000, error) == StopSignal::WaitResult::kStopRequested,
+          error.empty() ? "session-end event reached the process-local stop event"
+                        : error.c_str());
+    Check(stop.reason() == reb::windows::StopReason::kSessionEnd,
+          "external session-end event preserves the session-end reason");
+    CloseHandle(sender);
+  }
+}
+
 void TestPortableStopRecordFile() {
   const std::wstring root = TestEvidenceDirectoryPath();
   const std::string running = R"({"status":"running","stats":{"accepted":1}})";
@@ -1116,6 +1156,7 @@ int main() {
   AuthenticateCase();
   TestListenerMultipleClients();
   TestStopSignal();
+  TestNamedStopEventReasons();
   TestStopCancelsPendingAccept();
   TestStopCancelsActiveRead();
   TestInvalidHello(HelloCase::kWrongToken);

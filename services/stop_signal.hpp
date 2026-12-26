@@ -13,6 +13,8 @@
 
 namespace reb::services {
 
+enum class StopReason { kNone, kCaptureStop, kSessionEnd };
+
 class StopSignal final {
  public:
   enum class Wait { kReady, kStopped, kTimedOut, kInterrupted, kFailed };
@@ -20,10 +22,11 @@ class StopSignal final {
   // Windows stop requests are delivered through a process-wide manual-reset
   // event. The signal list is accepted for source compatibility; console
   // control events all mean session shutdown on Windows.
-  [[nodiscard]] static bool Install(const std::initializer_list<int> signals) noexcept {
+  [[nodiscard]] static bool Install(const std::initializer_list<int> signals,
+                                    const std::uint64_t session_id = 0) noexcept {
     static_cast<void>(signals);
     std::string error;
-    if (!Instance().Install(error)) {
+    if (!Instance().Install(session_id, error)) {
       LastErrorStorage() = error;
       errno = EIO;
       return false;
@@ -32,9 +35,12 @@ class StopSignal final {
     return true;
   }
 
-  [[nodiscard]] static bool RequestStop() noexcept {
+  [[nodiscard]] static bool RequestStop(const StopReason reason = StopReason::kSessionEnd) noexcept {
+    const auto native_reason =
+        reason == StopReason::kCaptureStop ? reb::windows::StopReason::kCaptureStop
+                                           : reb::windows::StopReason::kSessionEnd;
     std::string error;
-    if (!Instance().RequestStop(error)) {
+    if (!Instance().RequestStop(native_reason, error)) {
       LastErrorStorage() = error;
       errno = EIO;
       return false;
@@ -44,7 +50,17 @@ class StopSignal final {
   }
 
   [[nodiscard]] static bool Requested() noexcept { return Instance().Requested(); }
-  [[nodiscard]] static int Signal() noexcept { return Requested() ? SIGTERM : 0; }
+  [[nodiscard]] static StopReason Reason() noexcept {
+    switch (Instance().reason()) {
+      case reb::windows::StopReason::kCaptureStop:
+        return StopReason::kCaptureStop;
+      case reb::windows::StopReason::kSessionEnd:
+        return StopReason::kSessionEnd;
+      case reb::windows::StopReason::kNone:
+        return StopReason::kNone;
+    }
+    return StopReason::kNone;
+  }
   [[nodiscard]] static int ReadDescriptor() noexcept { return -1; }
 
   [[nodiscard]] static reb::LocalIpcCancelEvent CancelEvent() noexcept {
@@ -95,7 +111,9 @@ class StopSignal final {
 
   // Routes each signal to the stop request. False, with errno set, when the
   // pipe or a handler cannot be installed. Call once, before any wait.
-  static bool Install(const std::initializer_list<int> signals) noexcept {
+  static bool Install(const std::initializer_list<int> signals,
+                      const std::uint64_t session_id = 0) noexcept {
+    static_cast<void>(session_id);
     int descriptors[2] = {-1, -1};
     if (pipe(descriptors) != 0) {
       return false;
@@ -146,6 +164,17 @@ class StopSignal final {
   // "the session is ending and the peer is going away" or "stop recording
   // while the peer carries on".
   [[nodiscard]] static int Signal() noexcept { return static_cast<int>(signal_); }
+  [[nodiscard]] static StopReason Reason() noexcept {
+    if (!Requested()) {
+      return StopReason::kNone;
+    }
+#if defined(SIGUSR1)
+    if (Signal() == SIGUSR1) {
+      return StopReason::kCaptureStop;
+    }
+#endif
+    return StopReason::kSessionEnd;
+  }
 
   // Waits until `descriptor` is readable or has hung up, `timeout_ms` passes
   // (-1 waits without a deadline) or a stop is requested. A stop wins when

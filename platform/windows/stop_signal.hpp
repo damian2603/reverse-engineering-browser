@@ -13,14 +13,21 @@
 #endif
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
+#include <thread>
+#include <wstring>
 
 namespace reb::windows {
 
-// A process-local, manual-reset stop event. Console control events are mapped
-// to the same event; SCM/service-control integrations can call RequestStop()
-// from their control callback. The event HANDLE is borrowed and remains valid
-// until this object is destroyed.
+enum class StopReason : LONG { kNone = 0, kCaptureStop = 1, kSessionEnd = 2 };
+
+// One local aggregate stop event wakes every blocking operation in this
+// process. Two same-user named events carry the reason across processes:
+//   Local\\REB.Stop.v1.<session-id>.capture
+//   Local\\REB.Stop.v1.<session-id>.session
+// CaptureStop leaves the browser alive; SessionEnd closes the session.
+// Console control events always mean SessionEnd.
 class StopSignal final {
  public:
   enum class WaitResult {
@@ -38,13 +45,23 @@ class StopSignal final {
   StopSignal(StopSignal&&) = delete;
   StopSignal& operator=(StopSignal&&) = delete;
 
-  [[nodiscard]] bool Install(std::string& error);
-  [[nodiscard]] bool RequestStop(std::string& error);
-  [[nodiscard]] bool Requested() const noexcept;
+  [[nodiscard]] static std::wstring CaptureStopEventName(std::uint64_t session_id);
+  [[nodiscard]] static std::wstring SessionEndEventName(std::uint64_t session_id);
 
-  // Waits for either a completed overlapped I/O event or this stop event.
-  // Stop wins only when its handle is the signaled object; callers must still
-  // CancelIoEx and reap their OVERLAPPED operation before releasing storage.
+  // session_id zero installs only the process-local event (used by standalone
+  // helpers). A live broker/receiver passes its nonzero session ID so the Rust
+  // backend can signal it through the two named events.
+  [[nodiscard]] bool Install(std::uint64_t session_id, std::string& error);
+  [[nodiscard]] bool RequestStop(StopReason reason, std::string& error);
+  [[nodiscard]] bool RequestStop(std::string& error) {
+    return RequestStop(StopReason::kSessionEnd, error);
+  }
+  [[nodiscard]] bool Requested() const noexcept;
+  [[nodiscard]] StopReason reason() const noexcept;
+
+  // Waits for either a completed overlapped I/O event or this aggregate stop
+  // event. The monitor thread translates the named cross-process events into
+  // this process-local event before returning.
   [[nodiscard]] WaitResult WaitForIoOrStop(HANDLE io_event,
                                            DWORD timeout_ms,
                                            std::string& error) const;
@@ -56,7 +73,14 @@ class StopSignal final {
   void Close() noexcept;
 
  private:
+  void MonitorNamedEvents() noexcept;
+  void SetReasonAndSignal(StopReason reason) noexcept;
+
   HANDLE event_ = nullptr;
+  HANDLE capture_stop_event_ = nullptr;
+  HANDLE session_end_event_ = nullptr;
+  HANDLE monitor_shutdown_event_ = nullptr;
+  std::thread monitor_thread_;
   bool console_handler_registered_ = false;
 };
 
