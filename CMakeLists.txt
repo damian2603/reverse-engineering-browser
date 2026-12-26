@@ -39,7 +39,10 @@ endif()
 
 function(reb_compile_options target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    # /wd4324: the wire records and the SPSC ring are alignas(64) on
+    # purpose, with explicit padding the static_asserts pin down; MSVC
+    # reports that deliberate padding at /W4.
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /EHsc /wd4324)
     target_compile_definitions(${target} PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
     if(REB_WARNINGS_AS_ERRORS)

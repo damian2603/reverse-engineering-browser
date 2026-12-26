@@ -12,10 +12,10 @@ or the complete research browser.
 
 This guide addresses [issue #53](https://github.com/sunghoojung/reverse-engineering-browser/issues/53).
 The native Windows section describes the `windows-port-jaga` milestone. Its
-Windows workflow is prepared but has not landed yet: the automation that
-pushes this branch lacks the GitHub `workflows` permission, so until the
-workflow file is added by someone who has it, the Windows build is verified
-by cross-compilation and the commands below, not by a `windows-latest` run. WSL has **not** been build-tested for this
+Windows workflow (`.github/workflows/windows.yml`) runs the commands below
+on `windows-latest`; the first runs of that workflow are what is bringing
+the MSVC build up, so treat a green run on the branch, not this guide, as
+the proof for any given revision. WSL has **not** been build-tested for this
 guide: the WSL instructions are an adaptation of the Linux targets, not a
 verified Windows release. The implementation and CI links below identify the
 supported boundaries.
@@ -50,8 +50,8 @@ python tests/windows_e2e.py build-windows/Release
 That builds `reb-event-broker.exe`, `reb-artifact-receiver.exe`,
 `reb-event-producer.exe` and `reb-artifact-producer.exe` with a static CRT,
 runs the portable C++ test suite, and drives the broker and receiver end to
-end over named pipes. The same commands are what the prepared Windows
-workflow runs on `windows-latest` once it lands.
+end over named pipes. The same commands are what the Windows workflow
+runs on `windows-latest`.
 
 What the port preserves from the POSIX services:
 
