@@ -2,6 +2,7 @@
 //! exact payloads, scoped invocations and what never counts as guest evidence.
 use super::*;
 
+#[cfg(unix)]
 fn budget_gap(sequence: u64, dropped: u64) -> Value {
     json!({
         "protocol_version":2,
@@ -219,12 +220,14 @@ fn canvas_burst_and_snapshot_do_not_create_guest_dispatch_evidence() {
     assert_ui_accepts(root.path());
 }
 
+#[cfg(unix)]
 fn change_payload(event: &mut Value, change: impl FnOnce(&mut Vec<u8>)) {
     let mut bytes = hex::decode(event["payload"].as_str().unwrap()).unwrap();
     change(&mut bytes);
     event["payload"] = json!(hex::encode(bytes));
 }
 
+#[cfg(unix)]
 fn invocation() -> Value {
     let mut marker = event(0);
     marker["type"] = json!("vm_finding");

@@ -20,6 +20,7 @@ fn sources() -> Vec<PathBuf> {
     sources
 }
 
+#[cfg(unix)]
 fn classify(name: &str) -> Value {
     let bytes = std::fs::read(fixtures().join(name)).unwrap();
     let kind = if name.ends_with(".js") {

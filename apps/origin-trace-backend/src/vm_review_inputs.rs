@@ -1,3 +1,4 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 //! Owned review inputs: short interpreter programs and generators for the
 //! large, repetitive review repro inputs. Each reproduces a reviewer probe
 //! byte for byte, so tests never read anything outside the repository. The

@@ -96,6 +96,7 @@ if (!validate(document)) throw new Error('Backend workspace rejected by shipped 
     );
 }
 
+#[cfg(unix)]
 fn analyze(source: &str, events: &[Value]) -> (tempfile::TempDir, Value, Value) {
     analyze_artifact_with_snapshot(source.as_bytes(), "javascript", events, None)
 }
@@ -108,6 +109,7 @@ fn analyze_artifact(
     analyze_artifact_with_snapshot(bytes, kind, events, None)
 }
 
+#[cfg(unix)]
 fn analyze_with_snapshot(
     source: &str,
     events: &[Value],

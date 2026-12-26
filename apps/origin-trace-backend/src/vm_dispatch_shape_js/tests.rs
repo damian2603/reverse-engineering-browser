@@ -1,6 +1,8 @@
 //! Worker containment, allocation refusal and stack-estimate tests for the
 //! JavaScript classifier.
-use super::worker::{WORKER_FAILED, WORKER_FAULT, classify, classify_with_heap, test_harness};
+use super::worker::{WORKER_FAILED, classify, test_harness};
+#[cfg(unix)]
+use super::worker::{WORKER_FAULT, classify_with_heap};
 use super::*;
 
 #[test]

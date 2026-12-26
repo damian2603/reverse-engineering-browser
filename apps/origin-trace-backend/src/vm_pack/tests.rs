@@ -16,6 +16,7 @@ fn seal(document: &mut Value) {
 fn compare_fixture(left: &Value, right: &Value) -> Value {
     compare(&fixture("pack.json"), left, "1", right, "1").unwrap()
 }
+#[cfg(unix)]
 fn analysis(source: &str) -> Value {
     let root = tempfile::tempdir().unwrap();
     let hash = hex::encode(Sha256::digest(source.as_bytes()));

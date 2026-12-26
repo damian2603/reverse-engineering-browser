@@ -464,6 +464,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn documents(initializer: &str) -> (Value, Value) {
         let root = tempfile::tempdir().expect("artifact store");
         fs::create_dir(root.path().join("blobs")).unwrap();

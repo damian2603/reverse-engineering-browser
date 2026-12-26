@@ -901,6 +901,7 @@ pub(crate) mod tests {
         assert_eq!(output.count, 0, "a document's record needs its frame");
     }
 
+    #[cfg(unix)]
     fn exported(source: &str) -> Option<Value> {
         let roles = crate::vm::dispatch_roles("javascript", source.as_bytes()).unwrap();
         let artifact =
@@ -908,6 +909,7 @@ pub(crate) mod tests {
         arming(&artifact, source.as_bytes(), &roles)
     }
 
+    #[cfg(unix)]
     fn export(source: &str) -> Value {
         exported(source).unwrap_or_else(|| panic!("no interpreter candidate: {source}"))
     }
@@ -961,6 +963,7 @@ pub(crate) mod tests {
 
     /// (anchor, shape) of every armed entry. The sources below are ASCII, so
     /// an anchor is also a byte offset.
+    #[cfg(unix)]
     fn armed(arming: &Value) -> Vec<(usize, &str)> {
         let rows = arming["sites"].as_array().unwrap();
         rows.iter()
@@ -973,6 +976,7 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn refused(arming: &Value) -> Vec<(&str, &str)> {
         let rows = arming["refused"].as_array().unwrap();
         rows.iter()

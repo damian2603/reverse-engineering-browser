@@ -3,6 +3,7 @@
 use super::*;
 use crate::vm_opcode::gate::GATE_DISABLED;
 
+#[cfg(unix)]
 fn tier_and_score(bytes: &[u8], kind: &str, gate: bool) -> (Value, Value) {
     GATE_DISABLED.with(|disabled| disabled.set(!gate));
     let (_, analysis, _) = analyze_artifact(bytes, kind, &[]);
@@ -17,6 +18,7 @@ fn tier_and_score(bytes: &[u8], kind: &str, gate: bool) -> (Value, Value) {
 /// 90-odd inputs ran over a minute as one unoptimized test, the longest in
 /// the suite, so the inputs are split by index into shards the test runner
 /// runs at once. The shards together cover every input.
+#[cfg(unix)]
 fn classification_never_changes_tier_or_score_in_shard(shard: usize) {
     let inputs = vm::review_inputs::differential_inputs();
     assert!(inputs.len() >= 90, "{} differential inputs", inputs.len());
@@ -196,6 +198,7 @@ fn nested_and_loop_body_dispatch_keep_base_tiers() {
     assert_eq!(analysis["results"][0]["vm_score"], 80);
 }
 
+#[cfg(unix)]
 fn handler_opcodes(document: &Value) -> Vec<u64> {
     document["workspaces"][0]["handlers"]
         .as_array()
