@@ -47,3 +47,22 @@ Shared Rust analysis algorithms, the web UI, JSON/evidence schemas and Chromium'
 ## Current verified totals
 
 No feature is currently `VERIFIED` on native Windows. No Windows CI or live Windows session was run for this baseline. The status column must only move forward with the evidence defined above; a compile-only result can at most support `IMPLEMENTED` or `TESTED`, not `VERIFIED`.
+
+
+## Updated evidence snapshot — 2026-12-26
+
+| Area | Latest evidence | Status |
+|---|---|---|
+| Local IPC Named Pipes | Windows Server 2022 MSVC/CTest and authenticated pipe coverage | TESTED (component) |
+| Token storage / stop primitives | Windows CSPRNG, user ACL and stop-event component tests | TESTED (component; service reason semantics still open) |
+| EvidenceGuard storage helpers | Native tests for inspect, enumerate, free space, no-replace publish, remove and ReadAt pointer preservation | TESTED (component) |
+| Artifact backend | Windows MSVC build plus receiver storage/reopen/duplicate smoke test | TESTED (storage path) |
+| Event Broker production executable | MSVC compile target passes | IMPLEMENTED / COMPILED; runtime service not verified |
+| Artifact Receiver production executable | MSVC compile target passes | IMPLEMENTED / COMPILED; runtime service not verified |
+| Named Pipe → receiver → ACK combined service flow | Not yet run | NOT_STARTED |
+| Rust process tree / session lifecycle | Not yet ported/verified | NOT_STARTED |
+| Browser IPC clients / native Brave build | Not yet ported/verified | NOT_STARTED |
+| Live Windows capture-to-evidence E2E | Not run | NOT_STARTED |
+| Native Windows host / installer | Not done | NOT_STARTED |
+
+The full product remains **0% VERIFIED**. A component test or executable compile does not prove a running service or end-to-end browser capture. The latest Windows build/test evidence is [workflow #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225).

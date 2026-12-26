@@ -135,3 +135,33 @@ Read `AGENTS.md`, this file, `WINDOWS_PARITY.md`, `BLOCKERS.md`, `WINDOWS_ARCHIT
 **Status correction:** Windows CI now exists for the isolated IPC/stop foundation. The earlier baseline note saying that no Windows CI existed is superseded. There is still no full-product Windows CI or Windows release packaging.
 
 **Next task:** WIN-110 — define typed cross-platform connection/listener ownership and integrate the transport into event broker and artifact receiver.
+
+
+## Continuation update — broker, artifact receiver and storage (2026-12-26)
+
+**Snapshot HEAD before this documentation commit:** `80b78d3f3ef49c0c20c19a0597c61923e9c75b82` (`windows-port`, 66 commits ahead / 0 behind `main`).
+
+### Implemented since the earlier handoff
+
+- **Event Broker:** production `services/event-broker/main.cpp` uses `LocalIpcListener` / `LocalIpcConnection` for accept, authentication, event reads and drain. It no longer calls Unix socket `accept/poll/read` for the network path. Windows MSVC target `reb_windows_event_broker` compiles the production source.
+- **Artifact Receiver:** production `services/artifact-receiver/main.cpp` uses the same typed transport for listener, peer/session authentication, stream reads and ACK writes. The POSIX socket path cleanup remains behind `#if !defined(_WIN32)`. Windows MSVC target `reb_windows_artifact_receiver` compiles the production source.
+- **Storage API:** `EvidenceGuard` now exposes portable safe inspect/remove/enumerate/no-replace-publish/free-space operations and read/write/exclusive-create modes, with separate POSIX and Win32 backends.
+- **Artifact persistence:** `artifact.cpp`, `artifact_store.cpp`, `artifact_stream.cpp` and `artifact_manifest.cpp` use the guarded API and `EvidenceFile` rather than direct POSIX file-descriptor calls.
+- **ReadAt parity:** Windows `ReadAt` restores the current file pointer after positional reads, matching POSIX `pread` behavior.
+- **Windows test harness:** tests guarded file operations, exclusive create, metadata, enumeration, available space, no-replace publication, safe removal and ReadAt cursor preservation. Added a production `ArtifactReceiver` storage smoke test: receive a complete artifact frame, flush the manifest/blob, reopen the store, recover counts, and reject a duplicate ID without a second manifest append.
+
+### Verification
+
+- Windows workflow [run #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225): **PASS** on Windows Server 2022. It configured CMake, built the IPC foundation, production event broker, artifact storage core and production artifact receiver with MSVC `/W4 /WX /permissive- /sdl`, then passed CTest.
+- Workflow run was triggered at `bb9c4bbf9786b1af117643554dc14d4c5d7f6bf5`; the workflow's pinned clang-format step created `80b78d3f3ef49c0c20c19a0597c61923e9c75b82` before configure/build/test. The runner built the formatted working tree, matching the new branch HEAD source content.
+- General CI [run #51959025136](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025136) was triggered on the pre-format SHA `bb9c4bb`; its `lint` job failed on formatting violations in files which have since been added to the Windows workflow's formatting set. Do not treat this as a fresh general-CI result for `80b78d3`; a new run is required after this handoff commit.
+- Full product parity remains **0% verified**. There is still no live Windows Brave → broker/receiver → evidence → backend → UI E2E run.
+
+### Next tasks
+
+1. Obtain a fresh full CI result on the formatted branch HEAD; diagnose any remaining lint or test failures rather than downgrading compiler checks.
+2. Add a named-pipe transport + artifact ACK integration test which exercises client hello, complete artifact frame, server-side `ArtifactReceiver`, ACK response and durable store in one test path. The current storage smoke test is real storage runtime coverage, but not yet service-process E2E.
+3. Preserve the stop distinction: current Windows service wrapper maps the native stop event to `SIGTERM`; it does not yet model the POSIX distinction between `SIGUSR1` (stop capture while browser remains) and `SIGTERM` (end session).
+4. Continue Rust process-tree/session lifecycle and NTFS workspace/evidence operations, then Windows Brave clients, pinned Brave build, launcher, real E2E, native host and packaging.
+
+**Status rule:** broker and receiver are now Windows-compiled production executables; neither is yet marked runtime-verified as a service.

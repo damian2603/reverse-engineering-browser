@@ -48,3 +48,23 @@
 - Added Windows tests for stopping a pending server accept and cancelling an active read on an authenticated pipe.
 - Windows CI [run #18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727) passed MSVC Release build and CTest 1/1.
 - Production services still do not consume the stop event; service drain and final event/artifact accounting remain open.
+
+
+## 2026-12-26 — Event broker and artifact receiver use typed local IPC
+
+- Ported the production Event Broker accept/auth/read/drain path to `LocalIpcListener` and `LocalIpcConnection`; retained bounded drain and explicit authentication-rejection accounting.
+- Added a native MSVC compile target for the production broker.
+- Ported the production Artifact Receiver listener, authenticated hello, stream reads, ACK writes and stop-aware reconnect/drain path to the same transport.
+- Added a native MSVC compile target for the production receiver.
+- Both production service executables compile with `/W4 /WX /permissive- /sdl` on Windows Server 2022 in [workflow #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225).
+
+## 2026-12-26 — Portable artifact storage and Windows receiver smoke test
+
+- Added POSIX and Win32 EvidenceGuard operations for inspect, remove, enumerate, exclusive create, no-replace publication and available-volume-space queries.
+- Migrated artifact temp files, blob publication, manifest recovery/append, streams and cleanup to EvidenceGuard/EvidenceFile abstractions.
+- Made Win32 positional reads preserve the file pointer, matching POSIX `pread`.
+- Expanded Windows CTest coverage for private file operations, no-overwrite publication, safe removal and cursor preservation.
+- Added a production ArtifactReceiver storage smoke test for complete frame receipt, blob/manifest persistence, full sync, store reopen and duplicate-ID rejection.
+- [Windows workflow #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225) passed MSVC build and CTest on Windows Server 2022.
+
+**Still open:** running the actual receiver as a service and proving Named Pipe client → receiver → ACK; reason-aware stop semantics; Rust lifecycle; Brave clients/build; complete Windows capture E2E; host and packaging.

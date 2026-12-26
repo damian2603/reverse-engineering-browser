@@ -126,3 +126,24 @@ Do not run `git clean`, reset, checkout-overwrite or broad formatting over user 
 - New Windows CI [run #18](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51865299727) passed configure, MSVC Release and CTest 1/1. Tests cover stop-cancelled accept and active authenticated read.
 - Production services still use POSIX transport/control APIs. The next required task is WIN-110: add a typed POSIX/Windows connection/listener abstraction and port broker, artifact receiver and recorder, including stop/drain behavior. Do not cast Win32 HANDLE to int.
 - Remaining local IPC hardening: add active-write cancellation and stress/race tests; add explicit remote/foreign-user denial tests; validate/create the private parent session directory for token files; integrate the stop event into real service control callbacks.
+
+
+## Continuation handoff — 2026-12-26
+
+This section supersedes the earlier next-action list where it still says the Windows transport is not integrated into broker/receiver.
+
+- Branch at start of this update: `windows-port`, HEAD `80b78d3f3ef49c0c20c19a0597c61923e9c75b82`, 66 ahead / 0 behind `main`.
+- Windows CI [run #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225) passed the production broker, artifact storage core, production receiver and CTest with MSVC on Windows Server 2022.
+- Event Broker and Artifact Receiver now use typed `LocalIpcListener` / `LocalIpcConnection`; their production Windows compile targets are in `platform/windows/CMakeLists.txt`.
+- Artifact storage source files now use `EvidenceGuard` and `EvidenceFile` cross-platform operations; raw POSIX file operations were removed from the migrated artifact backend.
+- Windows test harness exercises EvidenceGuard file operations and a real `ArtifactReceiver` storage round-trip including reopening and duplicate rejection.
+- General CI run #51959025136 is stale relative to formatted HEAD: it started against `bb9c4bb` before the workflow committed formatted files as `80b78d3`; its lint failure must be rechecked by a fresh run on current formatted HEAD.
+
+### Next exact work
+
+1. Check branch head and run a fresh full CI after this documentation commit.
+2. Add combined Named Pipe artifact transfer test: client connects with session token, sends one whole ArtifactHeader + URL + MIME + content frame, receiver writes blob+manifest, then client reads `ArtifactAck`. Reopen store and verify durable state.
+3. Fix the stop-reason mismatch: Windows wrapper currently reports every native stop as `SIGTERM`. Preserve the existing capture-stop vs session-end meaning before claiming stop parity.
+4. Continue the Windows Rust process lifecycle and workspace lease port, then Brave clients/build, launcher, real E2E, host and packaging.
+
+Keep all prior safety rules: inspect local `git status` before touching a local clone, no destructive Git commands, no handle-to-int casts, no commits of browser worktree/builds/tokens/recordings, and no TESTED/VERIFIED claim without the exact corresponding evidence.

@@ -166,3 +166,32 @@ If local HEAD differs from GitHub, fetch and inspect first. Never overwrite loca
 
 ---
 This snapshot does not erase historical milestone notes. Keep the changelog append-only and update old handoff documents to reference this file.
+
+## Latest continuation update — 2026-12-26 (supersedes earlier next-step snapshot)
+
+**Branch HEAD before this documentation commit:** `80b78d3f3ef49c0c20c19a0597c61923e9c75b82`; compare with `main`: **66 ahead / 0 behind**.
+
+### New completed implementation
+
+- Ported production Event Broker transport to typed `LocalIpcListener` and `LocalIpcConnection`; removed POSIX socket/poll/read from its active transport path.
+- Ported production Artifact Receiver to the same transport, including authenticated hello, ACK writes, reconnect handling and stop-aware bounded drain.
+- Ported artifact manifest, blob, stream and temporary-file handling to the portable `EvidenceGuard` / `EvidenceFile` abstraction.
+- Added matching POSIX/Windows EvidenceGuard operations: safe inspect, remove, enumerate, exclusive create, no-replace publish and volume-free-space query.
+- Corrected Win32 `ReadAt` to preserve the file pointer, matching `pread`.
+- Added runtime tests for guarded file operations and production ArtifactReceiver storage/reopen/duplicate handling.
+- Added native MSVC compile targets for the production broker, artifact core and production receiver.
+
+### Latest Windows verification
+
+[Windows native IPC workflow #51959025225](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025225) passed CMake configure, MSVC Release build of all three production layers and CTest on Windows Server 2022. The workflow run began at pre-format SHA `bb9c4bb`; its pinned formatter committed the formatted source as `80b78d3` before the build and test steps.
+
+The general CI run [#51959025136](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51959025136) was started against the pre-format commit and reported a `lint` failure. The Windows workflow's formatter scope has since been expanded to cover all affected source files. A new general CI run on the formatted branch is still required; do not describe the old result as fixed or the whole CI as green.
+
+### Still open
+
+- No actual service process/client E2E test over Named Pipes yet. Current ArtifactReceiver test executes real receiver storage logic and separately the IPC layer has authenticated pipe tests; a combined client → authenticated connection → artifact frame → receiver → ACK test is next.
+- Windows StopSignal currently reports native stop as `SIGTERM`; preserving capture-stop vs session-end semantics remains open.
+- Rust process-tree management, workspace leases, instrumented Brave Windows clients/build, launcher/session orchestration, real capture-to-evidence E2E, native Windows UI host and packaging remain unverified/not done.
+- Full product Windows parity remains **0% verified**.
+
+**Next highest-priority actions:** fresh general CI on formatted HEAD, combined Named Pipe artifact/ACK integration test, then reason-aware stop handling and Rust lifecycle.

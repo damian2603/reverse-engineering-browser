@@ -53,3 +53,24 @@ A blocker is not closed because a platform guard compiles, an executable starts,
 ## Stop-event / overlapped cancellation status (supersedes earlier WIN-B-017 wording)
 
 - **WIN-B-017 — P0 — PARTIAL, OPEN:** Added optional stop handles to pipe connect/accept/handshake/read/write operations. CancelIoEx plus completion wait/reap is tested for a pending listener accept and blocked authenticated read. Production broker/receiver/recorder still do not pass a stop handle; active-write cancellation, repeated race testing and stream drain/final-record accounting remain unverified. Close only after service integration and stop-during-active-read/write/drain/crash tests pass.
+
+
+## Status correction — 2026-12-26
+
+The following earlier blockers are no longer accurate as “not implemented”:
+
+- The production Event Broker now uses the typed cross-platform local IPC API and has a native Windows MSVC compile target.
+- The production Artifact Receiver now uses the same typed local IPC API and has a native Windows MSVC compile target.
+- Artifact manifest/blob/stream storage now uses portable EvidenceGuard/EvidenceFile operations, and a Windows runtime smoke test covers receive, durable flush, reopen and duplicate rejection.
+- EvidenceGuard has Windows implementations for safe file inspect/remove/enumerate, no-replace publication and available-volume-space query.
+
+These items are **component-tested / compile-tested**, not end-to-end verified. Keep these blockers open:
+
+1. Combined Named Pipe client → Artifact Receiver → artifact ACK flow has not been run as an integration test.
+2. Windows StopSignal's wrapper maps native stop to `SIGTERM` and does not preserve the old `SIGUSR1` capture-stop vs `SIGTERM` session-end distinction.
+3. Production service stop/drain behavior has not been verified under concurrent peers, active writes, disconnects, cancellation races or service-control callbacks.
+4. Rust Windows process-tree/session management, workspace leases and complete NTFS safe persistence remain incomplete.
+5. Native Windows Brave clients/build and actual capture-to-evidence E2E remain unverified.
+6. Windows application host, installer and release packaging remain incomplete.
+
+The general CI result that failed lint at SHA `bb9c4bb` predates the formatter commit `80b78d3`; require a fresh full CI result on the formatted HEAD.
