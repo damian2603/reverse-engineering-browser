@@ -227,7 +227,10 @@ inline int Reap(const pid_t pid) {
 #endif  // !_WIN32 (producer children)
 
 inline std::string DirectoryOf(const std::string& path) {
-  const std::size_t slash = path.rfind('/');
+  // Windows paths from std::filesystem use backslashes; a '/' only search
+  // made SiblingBinary look beside the working directory instead of beside
+  // this test binary.
+  const std::size_t slash = path.find_last_of("/\\");
   return slash == std::string::npos ? "." : path.substr(0, slash);
 }
 

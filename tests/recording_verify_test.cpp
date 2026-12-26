@@ -934,9 +934,51 @@ struct Damage {
   std::function<void()> undo;
 };
 
+#if defined(_WIN32)
+std::wstring WideFromUtf8OrAnsi(const std::string& text) {
+  for (const UINT code_page : {CP_UTF8, CP_ACP}) {
+    const DWORD flags = code_page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    const int length = MultiByteToWideChar(code_page, flags, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) {
+      continue;
+    }
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    if (MultiByteToWideChar(code_page, flags, text.data(), static_cast<int>(text.size()),
+                            wide.data(), length) == length) {
+      return wide;
+    }
+  }
+  return {};
+}
+
+std::wstring QuoteForCreateProcess(const std::wstring& argument) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const wchar_t character : argument) {
+    if (character == L'\\') {
+      ++backslashes;
+      continue;
+    }
+    if (character == L'"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(character);
+    }
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+#endif
+
 // Runs the verifier program; its output and exit status.
 std::string RunVerifier(const std::vector<std::string>& arguments, int& status) {
-  std::string command = "\"" + SiblingBinary("reb-recording-verify") + "\"";
+  const std::string program = SiblingBinary("reb-recording-verify");
+  std::string command = "\"" + program + "\"";
   for (const std::string& argument : arguments) {
     command += " \"" + argument + "\"";
   }
@@ -944,31 +986,51 @@ std::string RunVerifier(const std::vector<std::string>& arguments, int& status) 
 #if defined(_WIN32)
   // CreateProcess directly: _popen goes through cmd.exe, whose quoting
   // rules mangle a command that starts with a quoted path and carries
-  // quoted arguments, so the verifier never ran as invoked.
+  // quoted arguments, so the verifier never ran as invoked. The program is
+  // named explicitly, stdin is NUL (the test's own stdin handle may be
+  // invalid under ctest, which fails STARTF_USESTDHANDLES launches), and a
+  // launch failure reports GetLastError instead of a bare -1.
   SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
   HANDLE read_end = nullptr;
   HANDLE write_end = nullptr;
   if (CreatePipe(&read_end, &write_end, &security, 0) == FALSE) {
     status = -1;
-    return output;
+    return "CreatePipe failed (GetLastError=" + std::to_string(GetLastError()) + ")\n";
   }
   SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOA startup{};
+  const HANDLE null_input =
+      CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdOutput = write_end;
   startup.hStdError = write_end;
-  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  startup.hStdInput = null_input;
+  const std::wstring wide_program = WideFromUtf8OrAnsi(program);
+  std::wstring wide_command = QuoteForCreateProcess(wide_program);
+  for (const std::string& argument : arguments) {
+    wide_command.push_back(L' ');
+    wide_command += QuoteForCreateProcess(WideFromUtf8OrAnsi(argument));
+  }
+  std::vector<wchar_t> mutable_command(wide_command.begin(), wide_command.end());
+  mutable_command.push_back(L'\0');
   PROCESS_INFORMATION process{};
-  std::vector<char> mutable_command(command.begin(), command.end());
-  mutable_command.push_back('\0');
-  const BOOL started = CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE, 0,
-                                      nullptr, nullptr, &startup, &process);
+  const BOOL started =
+      null_input == INVALID_HANDLE_VALUE
+          ? FALSE
+          : CreateProcessW(wide_program.c_str(), mutable_command.data(), nullptr, nullptr, TRUE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+  const DWORD launch_error = started == FALSE ? GetLastError() : ERROR_SUCCESS;
   CloseHandle(write_end);
+  if (null_input != INVALID_HANDLE_VALUE) {
+    CloseHandle(null_input);
+  }
   if (started == FALSE) {
     CloseHandle(read_end);
     status = -1;
-    return output;
+    return "CreateProcessW failed (GetLastError=" + std::to_string(launch_error) + ") for " +
+           program + "\n";
   }
   char buffer[4096];
   DWORD got = 0;
@@ -976,11 +1038,17 @@ std::string RunVerifier(const std::vector<std::string>& arguments, int& status) 
     output.append(buffer, got);
   }
   CloseHandle(read_end);
-  WaitForSingleObject(process.hProcess, INFINITE);
-  DWORD exit_code = 0;
-  status = GetExitCodeProcess(process.hProcess, &exit_code) != FALSE
-               ? static_cast<int>(exit_code)
-               : -2;
+  if (WaitForSingleObject(process.hProcess, 30'000) != WAIT_OBJECT_0) {
+    TerminateProcess(process.hProcess, 124);
+    WaitForSingleObject(process.hProcess, 5'000);
+    status = -3;
+    output += "verifier did not exit within 30 seconds\n";
+  } else {
+    DWORD exit_code = 0;
+    status = GetExitCodeProcess(process.hProcess, &exit_code) != FALSE
+                 ? static_cast<int>(exit_code)
+                 : -2;
+  }
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 #else
