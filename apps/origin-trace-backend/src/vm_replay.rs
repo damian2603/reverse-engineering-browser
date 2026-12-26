@@ -24,9 +24,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,7 +40,10 @@ const MOST_REPORT: u64 = 16 << 20;
 
 /// Opens a file of a replay's folder. The program that wrote it ran recorded code,
 /// so a link or a pipe in its place is not followed.
+#[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let file = OpenOptions::new()
         .read(true)
@@ -51,6 +53,11 @@ fn open_file(path: &Path) -> std::io::Result<File> {
         return Err(std::io::Error::other("not a regular file"));
     }
     Ok(file)
+}
+
+#[cfg(windows)]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_fs::open_regular_file(path)
 }
 
 fn read_report(path: &Path) -> Option<Value> {
