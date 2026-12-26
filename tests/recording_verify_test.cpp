@@ -396,16 +396,16 @@ void TestLightInputs() {
             held.begin()->second.count == 1 && held.begin()->second.first_word == 6,
         "a not kept cell is named with its reason, record and word");
   Check(marks({Header(0x30, 1, 2), std::uint64_t{10} << 56 | std::uint64_t{0x40} << 48, 0})
-            .contains({NotHeld::kContentNotDescribed, 0x30}),
+            .contains({NotHeld::kContentNotDescribed, std::uint8_t{0x30}}),
         "content the contract does not describe");
   held = marks({Header(0x30, 1, 2), std::uint64_t{4} << 56 | std::uint64_t{0x20} << 48, 0});
-  Check(held.size() == 1 && held.contains({NotHeld::kOwnPropertiesNotKept, 0x30}),
+  Check(held.size() == 1 && held.contains({NotHeld::kOwnPropertiesNotKept, std::uint8_t{0x30}}),
         "own properties the stream does not have");
   Check(marks({Header(0x36, std::uint64_t{2} << 42 | 1, 3), 0, 8, 10})
-            .contains({NotHeld::kNotWatched, 0x36}),
+            .contains({NotHeld::kNotWatched, std::uint8_t{0x36}}),
         "a range of a buffer that is not watched");
   Check(marks({Header(0x39, 7, 2), std::uint64_t{0x0c} << 56 | 1, 0})
-            .contains({NotHeld::kSharedMemory, 0x39}),
+            .contains({NotHeld::kSharedMemory, std::uint8_t{0x39}}),
         "memory shared with a second agent");
   // The data of an embedder's microtask callback: name, no target, the callback.
   constexpr std::uint64_t kShortName = std::uint64_t{0x11} << 56 | 'n';
@@ -429,7 +429,7 @@ void TestLightInputs() {
   items.push_back(kDouble);
   Append(items, {Header(0x02, 0, 1), 7, Header(0x3d, 0x31, 2), looks, not_kept(5)});
   held = marks(items);
-  Check(held.size() == 1 && held.contains({NotHeld::kProxy, 0x31}),
+  Check(held.size() == 1 && held.contains({NotHeld::kProxy, std::uint8_t{0x31}}),
         "a continued record is read on, and a double's bits across the pieces are not a cell");
 
   // Which records can stand between the two in a stream of steps: a function, a

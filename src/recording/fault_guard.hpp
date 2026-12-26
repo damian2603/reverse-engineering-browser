@@ -41,6 +41,7 @@
 // Not for sanitizer builds, which own SIGSEGV and SIGBUS themselves.
 
 #include <setjmp.h>
+#include <type_traits>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -102,12 +103,29 @@ class FaultGuard final {
 #endif
   template <typename Work>
   static bool Run(Work&& work) noexcept {
+    // The setjmp itself lives in RunGuarded, whose locals are all plain
+    // data, so no destructor is ever skipped by the jump back and MSVC's
+    // C4611 (setjmp interacting with C++ object destruction) does not
+    // apply. The rule above still binds `work`: its own locals get no
+    // destructors on the fault path either.
+    using WorkObject = std::remove_cvref_t<Work>;
+    return RunGuarded([](void* const context) noexcept { (*static_cast<WorkObject*>(context))(); },
+                      const_cast<WorkObject*>(&work));
+  }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+ private:
+  // Only plain-data locals live here, between the setjmp and a jump back
+  // to it, so the jump skips no destructor.
+  static bool RunGuarded(void (*const work)(void*) noexcept, void* const context) noexcept {
 #if defined(_WIN32)
     jmp_buf environment;
     jmp_buf* const outer = active_;
     if (setjmp(environment) == 0) {
       active_ = &environment;
-      work();
+      work(context);
       active_ = outer;
       return true;
     }
@@ -118,7 +136,7 @@ class FaultGuard final {
     sigjmp_buf* const outer = active_;
     if (sigsetjmp(environment, 1) == 0) {
       active_ = &environment;
-      work();
+      work(context);
       active_ = outer;
       return true;
     }
@@ -126,11 +144,7 @@ class FaultGuard final {
     return false;
 #endif
   }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
- private:
 #if defined(_WIN32)
   static LONG WINAPI OnFault(EXCEPTION_POINTERS* const pointers) noexcept {
     const DWORD code = pointers->ExceptionRecord->ExceptionCode;
