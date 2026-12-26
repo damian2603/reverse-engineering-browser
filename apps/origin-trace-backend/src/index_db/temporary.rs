@@ -13,7 +13,7 @@
 //! the index open, which SQLite's own locks on it tell.
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Result, TryLockError},
+    io::{ErrorKind, Result},
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -21,7 +21,11 @@ use std::{
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::fs::TryLockError;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use tempfile::TempDir;
@@ -175,8 +179,11 @@ fn remove_unmarked(folder: &Path, mut changed: SystemTime) -> Result<()> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let metadata = entry.metadata()?;
-        if !metadata.is_file() || !FILES.iter().any(|name| entry.file_name() == *name) {
+        let metadata = entry.path().symlink_metadata()?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || !FILES.iter().any(|name| entry.file_name() == *name)
+        {
             return Ok(());
         }
         changed = changed.max(metadata.modified()?);
@@ -233,12 +240,23 @@ fn in_use(path: &Path) -> Result<bool> {
 
 fn remove_files(folder: &Path) -> Result<()> {
     for name in FILES {
-        match fs::remove_file(folder.join(name)) {
+        let path = folder.join(name);
+        #[cfg(unix)]
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        #[cfg(windows)]
+        match crate::windows_fs::remove_private_file(&path) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     }
-    fs::remove_dir(folder)
+    #[cfg(unix)]
+    fs::remove_dir(folder)?;
+    #[cfg(windows)]
+    crate::windows_fs::remove_private_directory(folder)?;
+    Ok(())
 }
 
 #[cfg(test)]

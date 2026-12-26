@@ -16,6 +16,8 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080_0000;
+const DELETE: u32 = 0x0001_0000;
+const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
@@ -76,6 +78,12 @@ unsafe extern "system" {
         template: *mut c_void,
     ) -> *mut c_void;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    fn SetFileInformationByHandle(
+        file: *mut c_void,
+        information_class: u32,
+        information: *mut c_void,
+        buffer_size: u32,
+    ) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
@@ -222,10 +230,9 @@ fn current_sid() -> io::Result<CurrentSid> {
     while unsafe { *end } != 0 {
         end = unsafe { end.add(1) };
     }
+    let sid_len = unsafe { end.offset_from(sid_text.0.cast()) as usize };
     let sid = String::from_utf16_lossy(unsafe {
-        std::slice::from_raw_parts(sid_text.0.cast::<u16>(), unsafe {
-            end.offset_from(sid_text.0.cast()) as usize
-        })
+        std::slice::from_raw_parts(sid_text.0.cast::<u16>(), sid_len)
     });
     let sddl = format!("O:{sid}D:P(A;OICI;FA;;;{sid})");
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
@@ -322,7 +329,11 @@ fn set_private_dacl(handle: *mut c_void, current: &CurrentSid) -> io::Result<()>
     }
 }
 
-fn has_private_acl(handle: *mut c_void, sid: *mut c_void) -> io::Result<bool> {
+fn has_private_acl(
+    handle: *mut c_void,
+    sid: *mut c_void,
+    require_protected_dacl: bool,
+) -> io::Result<bool> {
     let mut owner = std::ptr::null_mut();
     let mut dacl = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
@@ -348,7 +359,7 @@ fn has_private_acl(handle: *mut c_void, sid: *mut c_void) -> io::Result<bool> {
     let mut control = 0u16;
     let mut revision = 0u32;
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
-        || control & SE_DACL_PROTECTED == 0
+        || (require_protected_dacl && control & SE_DACL_PROTECTED == 0)
     {
         return Ok(false);
     }
@@ -404,7 +415,7 @@ pub(crate) fn secure_directory(path: &Path) -> io::Result<()> {
     }
     let current = current_sid()?;
     set_private_dacl(handle.get(), &current)?;
-    if !has_private_acl(handle.get(), current.sid)? {
+    if !has_private_acl(handle.get(), current.sid, true)? {
         return Err(io::Error::other(
             "private directory ACL verification failed",
         ));
@@ -428,7 +439,7 @@ pub(crate) fn is_private_directory(path: &Path) -> bool {
     let Ok(current) = current_sid() else {
         return false;
     };
-    has_private_acl(handle.get(), current.sid).unwrap_or(false)
+    has_private_acl(handle.get(), current.sid, true).unwrap_or(false)
 }
 
 /// Verifies a private, regular, single-link file from its already-open handle.
@@ -446,7 +457,83 @@ pub(crate) fn is_private_file(file: &File) -> bool {
     let Ok(current) = current_sid() else {
         return false;
     };
-    has_private_acl(raw, current.sid).unwrap_or(false)
+    has_private_acl(raw, current.sid, false).unwrap_or(false)
+}
+
+#[repr(C)]
+struct FileDispositionInfo {
+    delete_file: i32,
+}
+
+fn mark_for_deletion(handle: *mut c_void) -> io::Result<()> {
+    let mut disposition = FileDispositionInfo { delete_file: 1 };
+    if unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FILE_DISPOSITION_INFO_CLASS,
+            &mut disposition as *mut _ as *mut c_void,
+            std::mem::size_of::<FileDispositionInfo>() as u32,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Deletes the exact opened regular-file object after verifying its ACL,
+/// reparse-point state and link count; no second path lookup is used to delete.
+pub(crate) fn remove_private_file(path: &Path) -> io::Result<()> {
+    let handle = Handle::new(unsafe {
+        CreateFileW(
+            wide(path.as_os_str()).as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let info = file_info(handle.get())?;
+    if info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.number_of_links != 1
+    {
+        return Err(io::Error::other("refusing to delete a reparse point, directory or linked file"));
+    }
+    let current = current_sid()?;
+    if !has_private_acl(handle.get(), current.sid, false)? {
+        return Err(io::Error::other("refusing to delete a file outside the private user ACL"));
+    }
+    mark_for_deletion(handle.get())
+}
+
+/// Deletes the exact opened private directory object after verifying it is not
+/// a reparse point and retains its protected one-user DACL.
+pub(crate) fn remove_private_directory(path: &Path) -> io::Result<()> {
+    let handle = Handle::new(unsafe {
+        CreateFileW(
+            wide(path.as_os_str()).as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let info = file_info(handle.get())?;
+    if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(io::Error::other("refusing to delete a reparse point or non-directory"));
+    }
+    let current = current_sid()?;
+    if !has_private_acl(handle.get(), current.sid, true)? {
+        return Err(io::Error::other("refusing to delete a directory outside the private user ACL"));
+    }
+    mark_for_deletion(handle.get())
 }
 
 /// Compares an open handle with the current path entry, rejecting reparse points.
