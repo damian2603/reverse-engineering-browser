@@ -7,10 +7,10 @@ use crate::support::{Mcp, Server, tool_names, tool_text};
 use serde_json::Value;
 use serde_json::json;
 #[cfg(unix)]
-use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Command, Stdio},
-};
+use std::io::{BufRead, BufReader, Write};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 /// shields_lists names one folder under the researcher's own, which is what the
 /// launcher is given instead of anything the environment holds. A link there is

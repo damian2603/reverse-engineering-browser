@@ -2,6 +2,7 @@
 //! and page values and names held back below `--allow-content`.
 use crate::support::{Mcp, Server, tool_names, tool_text};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 /// The pausing debugger through the projection. Every pausing action controls
