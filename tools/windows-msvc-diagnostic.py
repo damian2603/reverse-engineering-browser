@@ -319,7 +319,7 @@ def nested_tests(out, cmake, build_dir):
             out.annotate(f"diagnostic [ctest-output]: {line}")
             emitted += 1
         if emitted == 0:
-            tail = [l.strip() for l in output.splitlines() if l.strip()]
+            tail = [line.strip() for line in output.splitlines() if line.strip()]
             for line in tail[-4:]:
                 out.annotate(f"diagnostic [ctest-output]: {line}")
     e2e = subprocess.run(
@@ -332,9 +332,9 @@ def nested_tests(out, cmake, build_dir):
     )
     out.summary(f"diagnostic: nested e2e exit {e2e.returncode}")
     if e2e.returncode != 0:
-        tail = [l.strip() for l in
+        tail = [line.strip() for line in
                 ((e2e.stdout or "") + (e2e.stderr or "")).splitlines()
-                if l.strip()]
+                if line.strip()]
         for line in tail[-4:]:
             out.annotate(f"diagnostic [e2e-output]: {line}")
 

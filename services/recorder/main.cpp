@@ -241,14 +241,16 @@ bool ParentIsGone(const Options& options) noexcept {
 bool Authenticate(const int descriptor,
                   const std::uint64_t session_id,
                   const reb::LocalIpcToken& expected_token) {
-  if (!reb::LocalIpcPeerIsCurrentUser(descriptor)) {
-    std::cerr << "Recorder connection peer is not the current user\n";
-    return false;
-  }
   reb::LocalIpcHello hello;
   std::string error;
+  // Hello first: named-pipe impersonation needs the client to have
+  // written, and accept can win that race.
   if (!reb::ReadExact(descriptor, std::as_writable_bytes(std::span(&hello, 1)), error)) {
     std::cerr << "Unable to read recorder authentication: " << error << '\n';
+    return false;
+  }
+  if (!reb::LocalIpcPeerIsCurrentUser(descriptor)) {
+    std::cerr << "Recorder connection peer is not the current user\n";
     return false;
   }
   const bool reserved_clear = std::ranges::all_of(

@@ -717,9 +717,12 @@ int main(int argc, char** argv) {
       continue;
     reb::NativeProbeLocalIpcHello hello;
     std::string hello_error;
-    if (reb::LocalIpcPeerIsCurrentUser(candidate) &&
-        reb::SetLocalIpcTimeouts(candidate, 1000, -1, hello_error) &&
+    // Read the hello before the peer proof: ImpersonateNamedPipeClient
+    // needs the client to have written first, and accepting can win the
+    // race against the peer's first write.
+    if (reb::SetLocalIpcTimeouts(candidate, 1000, -1, hello_error) &&
         reb::ReadExact(candidate, reb::NativeConsoleBytes(hello), hello_error) &&
+        reb::LocalIpcPeerIsCurrentUser(candidate) &&
         hello.magic == reb::kNativeProbeLocalIpcMagic &&
         hello.version == reb::kNativeProbeLocalIpcVersion && hello.size == sizeof(hello) &&
         hello.session_id == session && reb::ConstantTimeTokenEquals(hello.token, token) &&

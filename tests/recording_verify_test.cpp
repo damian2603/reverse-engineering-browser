@@ -13,6 +13,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "../src/evidence/artifact_sha256.hpp"
 #include "reb/recorder.hpp"
@@ -926,13 +935,52 @@ std::string RunVerifier(const std::vector<std::string>& arguments, int& status) 
   for (const std::string& argument : arguments) {
     command += " \"" + argument + "\"";
   }
-  command += " 2>&1";
-#if defined(_WIN32)
-  FILE* pipe = _popen(command.c_str(), "r");
-#else
-  FILE* pipe = popen(command.c_str(), "r");
-#endif
   std::string output;
+#if defined(_WIN32)
+  // CreateProcess directly: _popen goes through cmd.exe, whose quoting
+  // rules mangle a command that starts with a quoted path and carries
+  // quoted arguments, so the verifier never ran as invoked.
+  SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+  HANDLE read_end = nullptr;
+  HANDLE write_end = nullptr;
+  if (CreatePipe(&read_end, &write_end, &security, 0) == FALSE) {
+    status = -1;
+    return output;
+  }
+  SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdOutput = write_end;
+  startup.hStdError = write_end;
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION process{};
+  std::vector<char> mutable_command(command.begin(), command.end());
+  mutable_command.push_back('\0');
+  const BOOL started = CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE, 0,
+                                      nullptr, nullptr, &startup, &process);
+  CloseHandle(write_end);
+  if (started == FALSE) {
+    CloseHandle(read_end);
+    status = -1;
+    return output;
+  }
+  char buffer[4096];
+  DWORD got = 0;
+  while (ReadFile(read_end, buffer, sizeof(buffer), &got, nullptr) != FALSE && got > 0) {
+    output.append(buffer, got);
+  }
+  CloseHandle(read_end);
+  WaitForSingleObject(process.hProcess, INFINITE);
+  DWORD exit_code = 0;
+  status = GetExitCodeProcess(process.hProcess, &exit_code) != FALSE
+               ? static_cast<int>(exit_code)
+               : -2;
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+#else
+  command += " 2>&1";
+  FILE* pipe = popen(command.c_str(), "r");
   if (pipe == nullptr) {
     status = -1;
     return output;
@@ -941,9 +989,6 @@ std::string RunVerifier(const std::vector<std::string>& arguments, int& status) 
   while (const std::size_t got = fread(buffer, 1, sizeof(buffer), pipe)) {
     output.append(buffer, got);
   }
-#if defined(_WIN32)
-  status = _pclose(pipe);
-#else
   const int raw = pclose(pipe);
   status = WIFEXITED(raw) ? WEXITSTATUS(raw) : -2;
 #endif
@@ -1157,7 +1202,8 @@ void TestDamageMatrix() {
     int status = 0;
     const std::string output = RunVerifier({recording}, status);
     Check(status == 1 && output.find("NOT COMPLETE") != std::string::npos,
-          damage.name + ": the program exits 1 and says NOT COMPLETE");
+          damage.name + ": the program exits 1 and says NOT COMPLETE (status " +
+              std::to_string(status) + ", output: " + output.substr(0, 200) + ")");
     damage.undo();
     report = VerifyRecording(recording);
     Check(report.complete(),
