@@ -51,6 +51,7 @@ class StopSignal final {
   // helpers). A live broker/receiver passes its nonzero session ID so the Rust
   // backend can signal it through the two named events.
   [[nodiscard]] bool Install(std::uint64_t session_id, std::string& error);
+  [[nodiscard]] bool Install(std::string& error) { return Install(0, error); }
   [[nodiscard]] bool RequestStop(StopReason reason, std::string& error);
   [[nodiscard]] bool RequestStop(std::string& error) {
     return RequestStop(StopReason::kSessionEnd, error);
