@@ -15,7 +15,9 @@ const FILE_SHARE_DELETE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080_0000;
+const FILE_TYPE_DISK: u32 = 1;
 const DELETE: u32 = 0x0001_0000;
 const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -78,6 +80,7 @@ unsafe extern "system" {
         template: *mut c_void,
     ) -> *mut c_void;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    fn GetFileType(file: *mut c_void) -> u32;
     fn SetFileInformationByHandle(
         file: *mut c_void,
         information_class: u32,
@@ -281,6 +284,38 @@ fn directory_handle(path: &Path, write_security: bool) -> io::Result<Handle> {
             std::ptr::null_mut(),
         )
     })
+}
+
+/// Opens an existing disk file without following a final reparse point.
+///
+/// This is the Windows counterpart of opening with O_NOFOLLOW and then
+/// verifying that the opened object is a regular file. The returned handle
+/// refers to the object inspected here; callers must not reopen the path.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    let handle = Handle::new(unsafe {
+        CreateFileW(
+            wide(path.as_os_str()).as_ptr(),
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let info = file_info(handle.get())?;
+    if unsafe { GetFileType(handle.get()) } != FILE_TYPE_DISK
+        || info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return Err(io::Error::other(
+            "refusing to open a reparse point or non-regular file",
+        ));
+    }
+    let raw = handle.get() as RawHandle;
+    std::mem::forget(handle);
+    Ok(unsafe { File::from_raw_handle(raw) })
 }
 
 fn file_info(handle: *mut c_void) -> io::Result<ByHandleFileInformation> {
