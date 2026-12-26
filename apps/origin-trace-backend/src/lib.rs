@@ -82,8 +82,6 @@ pub mod vm_pack;
 mod vm_reachability;
 mod vm_replay;
 mod vm_request_links;
-#[cfg(windows)]
-mod windows_fs;
 mod vm_state;
 pub mod wasm;
 mod wasm_annotations;
@@ -105,6 +103,8 @@ mod wasm_value_flow_fuzz;
 mod wasm_value_flow_fuzz_extended;
 pub mod wasm_value_slice;
 mod websocket;
+#[cfg(windows)]
+mod windows_fs;
 mod worker;
 mod workspace;
 mod workspace_lease;
