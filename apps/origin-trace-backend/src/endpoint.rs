@@ -40,6 +40,11 @@ impl Drop for PublishedEndpoint {
     }
 }
 
+/// On Windows, byte-range locks are mandatory, so the publisher liveness byte
+/// sits far past EOF and never blocks readers from reading the endpoint URL.
+#[cfg(windows)]
+const LIVENESS_LOCK_OFFSET: u64 = 1u64 << 62;
+
 /// True unless `file`, an open endpoint file, is known to have no live
 /// publisher. A lock this probe obtains is released when `file` closes.
 pub fn has_live_publisher(file: &File) -> bool {
@@ -52,8 +57,8 @@ pub fn has_live_publisher(file: &File) -> bool {
     }
     #[cfg(windows)]
     {
-        if crate::windows_platform::try_lock_shared(file).is_ok() {
-            let _ = crate::windows_platform::unlock(file);
+        if crate::windows_platform::try_lock_shared_at(file, LIVENESS_LOCK_OFFSET).is_ok() {
+            let _ = crate::windows_platform::unlock_at(file, LIVENESS_LOCK_OFFSET);
             false
         } else {
             true
@@ -121,9 +126,12 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
         ));
         let temp = crate::windows_platform::create_new_private_replaceable_file(&temp_path)?;
         let result = (|| {
-            // Keep `temp` open for its unique (volume, file_index). Use NTFS
-            // POSIX rename semantics so replacing a live endpoint keeps the
-            // old handle bound to the unlinked previous file object.
+            // Keep `temp` open for its unique (volume, file_index). Take the
+            // publisher liveness lock past EOF so Windows mandatory locking
+            // never blocks readers, then use NTFS POSIX rename semantics so
+            // replacing a live endpoint keeps the old handle on its unlinked
+            // previous file object.
+            crate::windows_platform::try_lock_exclusive_at(&temp, LIVENESS_LOCK_OFFSET)?;
             let mut writer = &temp;
             writer.write_all(bytes)?;
             temp.sync_all()?;

@@ -621,8 +621,16 @@ pub(crate) fn file_change_time(file: &File) -> Option<std::time::SystemTime> {
 /// Acquires a non-blocking exclusive byte-range lock on byte 0 (matching the
 /// C++ `evidence_guard.hpp` guard lock).
 pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<()> {
+    try_lock_exclusive_at(file, 0)
+}
+
+/// Acquires a non-blocking exclusive 1-byte lock at `offset`. Using an offset
+/// past EOF lets readers read file contents under Windows mandatory locking.
+pub(crate) fn try_lock_exclusive_at(file: &File, offset: u64) -> io::Result<()> {
     let mut overlapped = OVERLAPPED::default();
-    // SAFETY: `file` owns a valid Win32 handle; lock covers 1 byte at offset 0.
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    // SAFETY: `file` owns a valid Win32 handle; lock covers 1 byte at `offset`.
     if unsafe {
         LockFileEx(
             file.as_raw_handle(),
@@ -661,7 +669,14 @@ pub(crate) fn lock_exclusive(file: &File) -> io::Result<()> {
 
 /// Acquires a non-blocking shared byte-range lock on byte 0.
 pub(crate) fn try_lock_shared(file: &File) -> io::Result<()> {
+    try_lock_shared_at(file, 0)
+}
+
+/// Acquires a non-blocking shared 1-byte lock at `offset`.
+pub(crate) fn try_lock_shared_at(file: &File, offset: u64) -> io::Result<()> {
     let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
     // SAFETY: `file` owns a valid Win32 handle.
     if unsafe {
         LockFileEx(
@@ -681,7 +696,14 @@ pub(crate) fn try_lock_shared(file: &File) -> io::Result<()> {
 
 /// Releases a byte-range lock on byte 0.
 pub(crate) fn unlock(file: &File) -> io::Result<()> {
+    unlock_at(file, 0)
+}
+
+/// Releases a 1-byte lock at `offset`.
+pub(crate) fn unlock_at(file: &File, offset: u64) -> io::Result<()> {
     let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
     // SAFETY: `file` owns a valid Win32 handle.
     if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) } == FALSE {
         return Err(io::Error::last_os_error());
