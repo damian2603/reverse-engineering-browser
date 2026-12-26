@@ -857,7 +857,7 @@ void TestBrowserStatus() {
 struct Baseline {
   std::string recording;
   std::uint64_t big = 0;
-  std::uint64_t small = 0;
+  std::uint64_t small_stream = 0;
 };
 
 std::uint64_t ProduceInto(const GrantedRing& granted,
@@ -900,12 +900,12 @@ Baseline MakeBaseline(const std::string& directory) {
   Check(recorder.Grant(1, 1, 1, granted) == RecorderStatus::kOk && granted.size() == 2,
         "two rings are granted");
   baseline.big = granted[0].stream_number;
-  baseline.small = granted[1].stream_number;
+  baseline.small_stream = granted[1].stream_number;
   // 4.3 million words: two full chunks and part of a third.
   std::thread big([&] { ProduceInto(granted[0], 1, 4'300'000); });
-  std::thread small([&] { ProduceInto(granted[1], 2, 5'000); });
+  std::thread small_thread([&] { ProduceInto(granted[1], 2, 5'000); });
   big.join();
-  small.join();
+  small_thread.join();
   detail::CloseFile(granted[0].descriptor);
   detail::CloseFile(granted[1].descriptor);
   const RecorderResult result = recorder.Finish();
@@ -1148,7 +1148,7 @@ void TestDamageMatrix() {
                 " fails, never whole" + FormatReport(report));
       if (damage.condition == 2) {
         for (const StreamVerdict& verdict : report.streams) {
-          if (verdict.stream == baseline.small) {
+          if (verdict.stream == baseline.small_stream) {
             Check(verdict.whole(), damage.name + ": the other stream is still whole");
           }
         }

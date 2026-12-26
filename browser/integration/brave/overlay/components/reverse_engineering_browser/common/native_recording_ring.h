@@ -72,15 +72,16 @@ extern "C" {
 // The compare-and-wait operations, declared rather than included: this
 // header compiles in the browser overlay, where <windows.h> is not
 // welcome, and in the recorder, where it is; the declarations match the
-// ones in synchapi.h (dllimport included, so MSVC sees no inconsistent
-// linkage), so either order compiles. They are in synchronization.lib,
-// which a target compiling this header must link on Windows (the
-// overlay's renderer_sink does).
-__declspec(dllimport) int __stdcall WaitOnAddress(volatile void* address,
-                                                  void* compare_address,
-                                                  std::size_t address_size,
-                                                  unsigned long milliseconds);
-__declspec(dllimport) void __stdcall WakeByAddressAll(void* address);
+// ones in synchapi.h exactly (no dllimport there, unlike most Win32
+// functions), so either order compiles without inconsistent dll linkage
+// (C4273 under /W4 /WX). They are in synchronization.lib, which a target
+// compiling this header must link on Windows (the overlay's
+// renderer_sink does).
+int __stdcall WaitOnAddress(volatile void* address,
+                            void* compare_address,
+                            std::size_t address_size,
+                            unsigned long milliseconds);
+void __stdcall WakeByAddressAll(void* address);
 }
 #endif
 
