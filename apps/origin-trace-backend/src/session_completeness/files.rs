@@ -98,6 +98,11 @@ pub(super) fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, S
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -106,6 +111,12 @@ pub(super) fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, S
     let metadata = file.metadata().map_err(|error| error.kind().to_string())?;
     if !metadata.is_file() {
         return Err("it is not a regular file".to_owned());
+    }
+    #[cfg(windows)]
+    if !crate::windows_fs::is_private_file(&file)
+        || !crate::windows_fs::same_file(&file, path).unwrap_or(false)
+    {
+        return Err("it is not a private regular file".to_owned());
     }
     if metadata.len() > limit {
         return Err(format!("it is larger than {limit} bytes"));
@@ -185,8 +196,32 @@ pub fn writer_active(lock: &Path) -> Option<bool> {
     (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(true)
 }
 
-#[cfg(not(unix))]
-pub(super) fn writer_active(_lock: &Path) -> Option<bool> {
+#[cfg(windows)]
+pub fn writer_active(lock: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(lock)
+        .ok()?;
+    if !crate::windows_fs::is_private_file(&file)
+        || !crate::windows_fs::same_file(&file, lock).ok()?
+    {
+        return None;
+    }
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Some(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(true),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn writer_active(_lock: &Path) -> Option<bool> {
     None
 }
 
