@@ -58,6 +58,10 @@ const FIXES: &[Fix] = &[
                 upstream: "        while (found_nodes < nodes.size()) {\n",
                 fixed: "        while (found_nodes < nodes.size()) {\n            if (rank > nodes.size()) {\n                throw std::runtime_error(\n                    \"its layer assignment met a loop its cycle removal \"\n                    \"missed, and would never end\");\n            }\n",
             },
+            Edit {
+                upstream: "                for (const auto& parent : node.parent_nodes()) {\n                    if (ranks.get(parent) >= rank) {\n                        goto continue_loop;\n                    }\n                }\n",
+                fixed: "                bool has_unranked_parent = false;\n                for (const auto& parent : node.parent_nodes()) {\n                    if (ranks.get(parent) >= rank) {\n                        has_unranked_parent = true;\n                        break;\n                    }\n                }\n                if (has_unranked_parent) {\n                    continue;\n                }\n",
+            },
         ],
     },
 ];
@@ -99,6 +103,8 @@ fn main() {
         base.flag("/std:c++latest");
         // fmt's Unicode support checks the MSVC source/execution character set.
         base.flag("/utf-8");
+        // The vendored rank guard throws to stop a malformed graph.
+        base.flag("/EHsc");
     } else {
         base.std("c++23");
     }

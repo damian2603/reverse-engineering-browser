@@ -98,7 +98,9 @@ less than the node count, so every node is ranked within one pass per node; a
 pass past the node count proves that cycle removal missed a loop (the SESE
 defect above), and upstream would loop forever there. The fixed copy throws a
 `std::runtime_error` at that pass instead, and the route reports that graph
-`failed` with the reason and lays out the rest. It ends only a loop that
+`failed` with the reason and lays out the rest. It also replaces the upstream
+`goto continue_loop` with an equivalent explicit parent flag and `continue`;
+this keeps the control flow portable to MSVC without changing the rank order. It ends only a loop that
 cannot finish, at the first pass that proves it, so it sets no limit on any
 graph that can be laid out. The `graph_layout` unit test
 `a_graph_triskel_would_never_finish_fails_alone` holds a 7-node graph that
