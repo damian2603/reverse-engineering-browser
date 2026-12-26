@@ -440,12 +440,13 @@ void TestSharedLocalIpcPartialHelloResume() {
   Check(SetEvent(send_remaining) != FALSE, "SetEvent(remaining hello) failed");
   const auto resumed = server.Authenticate(token, kSession, client_pid, 5'000, error);
   Check(resumed == LocalIpcIoResult::kComplete,
-        "Windows typed IPC resumes authentication after a partial hello: " + error);
+        error.empty() ? "Windows typed IPC resumes authentication after a partial hello"
+                      : error.c_str());
   Check(client_pid == GetCurrentProcessId(),
         "partial hello test authenticated the expected client PID");
 
   client.join();
-  Check(client_ok, client_error.empty() ? "partial hello client finished" : client_error);
+  Check(client_ok, client_error.empty() ? "partial hello client finished" : client_error.c_str());
   Check(DeleteFileW(token_path_wide.c_str()) != FALSE,
         "partial hello token file cleanup failed");
   CloseHandle(send_remaining);
