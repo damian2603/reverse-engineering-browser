@@ -1,10 +1,3 @@
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-#include <poll.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -37,8 +30,6 @@
 
 namespace {
 
-using reb::services::ScopedDescriptor;
-using reb::services::ScopedSocketPath;
 using reb::services::StopSignal;
 
 constexpr std::size_t kSocketEventBatchCapacity = 256;
@@ -492,72 +483,49 @@ enum class TimedReadStatus {
   kError,
 };
 
-// Waits for `descriptor`. With `honor_stop` a stop request ends the wait at
-// once, as it does everywhere else; the drain after a stop must not, or it
-// would end before it read anything.
-StopSignal::Wait WaitReadable(const int descriptor, const int timeout_ms, const bool honor_stop) {
-  if (honor_stop) {
-    return StopSignal::Readable(descriptor, timeout_ms);
+TimedReadStatus TranslateReadStatus(const reb::LocalIpcIoResult status) noexcept {
+  switch (status) {
+    case reb::LocalIpcIoResult::kComplete:
+      return TimedReadStatus::kComplete;
+    case reb::LocalIpcIoResult::kEndOfStream:
+      return TimedReadStatus::kEndOfFile;
+    case reb::LocalIpcIoResult::kTimedOut:
+      return TimedReadStatus::kExpired;
+    case reb::LocalIpcIoResult::kStopped:
+      return TimedReadStatus::kStopped;
+    case reb::LocalIpcIoResult::kError:
+      return TimedReadStatus::kError;
   }
-  pollfd wait{descriptor, static_cast<short>(POLLIN), 0};
-  const int ready = poll(&wait, 1, timeout_ms);
-  if (ready > 0) {
-    return StopSignal::Wait::kReady;
-  }
-  if (ready == 0) {
-    return StopSignal::Wait::kTimedOut;
-  }
-  return errno == EINTR ? StopSignal::Wait::kInterrupted : StopSignal::Wait::kFailed;
+  return TimedReadStatus::kError;
 }
 
-// Reads exactly `output.size()` bytes. `offset` is the caller's, so a read a
-// stop interrupted can be taken up again where it left off.
-TimedReadStatus ReadExactUntil(const int descriptor,
-                               const std::span<std::byte> output,
-                               const std::uint64_t deadline_ns,
-                               std::string& error,
-                               std::size_t& offset,
-                               const bool honor_stop = true) {
-  while (offset < output.size()) {
-    const StopSignal::Wait wait =
-        WaitReadable(descriptor, MillisecondsUntil(deadline_ns), honor_stop);
-    if (wait == StopSignal::Wait::kStopped) {
+// Authentication preserves partial hello bytes inside LocalIpcConnection.
+// If stop wins, briefly allow an already-connected peer to finish its hello.
+TimedReadStatus AuthenticateUntil(reb::LocalIpcConnection& connection,
+                                  const reb::LocalIpcToken& expected_token,
+                                  const std::uint64_t session_id,
+                                  const std::uint64_t deadline_ns,
+                                  std::string& error) {
+  std::uint32_t client_process_id = 0;
+  auto status = connection.Authenticate(
+      expected_token, session_id, client_process_id,
+      static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)), error,
+      StopSignal::CancelEvent());
+  if (status == reb::LocalIpcIoResult::kStopped) {
+    status = connection.Authenticate(expected_token, session_id, client_process_id,
+                                     static_cast<std::uint32_t>(kCaptureStopQuietNs / 1'000'000ULL),
+                                     error, {});
+    if (status == reb::LocalIpcIoResult::kTimedOut ||
+        status == reb::LocalIpcIoResult::kEndOfStream) {
       return TimedReadStatus::kStopped;
     }
-    if (wait == StopSignal::Wait::kTimedOut) {
-      return TimedReadStatus::kExpired;
-    }
-    if (wait == StopSignal::Wait::kInterrupted) {
-      continue;
-    }
-    if (wait == StopSignal::Wait::kFailed) {
-      error = std::string("socket poll failed: ") + std::strerror(errno);
-      return TimedReadStatus::kError;
-    }
-
-    const ssize_t count = read(descriptor, output.data() + offset, output.size() - offset);
-    if (count > 0) {
-      offset += static_cast<std::size_t>(count);
-      continue;
-    }
-    if (count < 0 && errno == EINTR) {
-      continue;
-    }
-    if (count == 0 && offset == 0) {
-      return TimedReadStatus::kEndOfFile;
-    }
-    error = count == 0 ? "unexpected end of stream"
-                       : std::string("socket read failed: ") + std::strerror(errno);
-    return TimedReadStatus::kError;
   }
-  return TimedReadStatus::kComplete;
+  return TranslateReadStatus(status);
 }
 
 class SocketEventReader final {
  public:
-  // `deadline_ns` ends the wait with kExpired, which is a timeout and not
-  // always the session's deadline: the caller compares the clock.
-  TimedReadStatus ReadBatch(const int descriptor,
+  TimedReadStatus ReadBatch(reb::LocalIpcConnection& connection,
                             const std::span<reb::EventRecord> output,
                             const std::uint64_t deadline_ns,
                             std::size_t& event_count,
@@ -565,37 +533,25 @@ class SocketEventReader final {
                             const bool honor_stop = true) {
     event_count = 0;
     while (buffered_bytes_ < sizeof(reb::EventRecord)) {
-      const StopSignal::Wait wait =
-          WaitReadable(descriptor, MillisecondsUntil(deadline_ns), honor_stop);
-      if (wait == StopSignal::Wait::kStopped) {
-        return TimedReadStatus::kStopped;
+      std::size_t received = 0;
+      const std::uint32_t timeout_ms =
+          static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns));
+      const reb::LocalIpcCancelEvent cancel_event =
+          honor_stop ? StopSignal::CancelEvent() : reb::LocalIpcCancelEvent{};
+      const reb::LocalIpcIoResult status = connection.ReadSome(
+          std::span(bytes_).subspan(buffered_bytes_), received, timeout_ms, error, cancel_event);
+      if (status != reb::LocalIpcIoResult::kComplete) {
+        if (status == reb::LocalIpcIoResult::kEndOfStream && buffered_bytes_ != 0) {
+          error = "peer closed in the middle of an event record";
+          return TimedReadStatus::kError;
+        }
+        return TranslateReadStatus(status);
       }
-      if (wait == StopSignal::Wait::kTimedOut) {
-        return TimedReadStatus::kExpired;
-      }
-      if (wait == StopSignal::Wait::kInterrupted) {
-        continue;
-      }
-      if (wait == StopSignal::Wait::kFailed) {
-        error = std::string("socket poll failed: ") + std::strerror(errno);
+      if (received == 0) {
+        error = "local IPC read completed without receiving bytes";
         return TimedReadStatus::kError;
       }
-
-      const ssize_t count =
-          read(descriptor, bytes_.data() + buffered_bytes_, bytes_.size() - buffered_bytes_);
-      if (count > 0) {
-        buffered_bytes_ += static_cast<std::size_t>(count);
-        continue;
-      }
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      if (count == 0 && buffered_bytes_ == 0) {
-        return TimedReadStatus::kEndOfFile;
-      }
-      error = count == 0 ? "unexpected end of stream"
-                         : std::string("socket read failed: ") + std::strerror(errno);
-      return TimedReadStatus::kError;
+      buffered_bytes_ += received;
     }
 
     event_count = std::min(output.size(), buffered_bytes_ / sizeof(reb::EventRecord));
@@ -608,7 +564,6 @@ class SocketEventReader final {
     return TimedReadStatus::kComplete;
   }
 
-  // Bytes read that do not yet make a whole record.
   [[nodiscard]] std::size_t BufferedBytes() const noexcept { return buffered_bytes_; }
 
  private:
@@ -660,7 +615,7 @@ BatchResult StoreBatch(Outputs& out,
 // stream end records the browser writes at its own deadline: unless one came
 // before the drain, the first can take until the bound, and the drain ends
 // 250 ms after the last one.
-void Drain(const int descriptor,
+void Drain(reb::LocalIpcConnection& connection,
            const Options& options,
            const DrainKind kind,
            SocketEventReader& reader,
@@ -690,8 +645,7 @@ void Drain(const int descriptor,
     const bool waiting_for_first_end = kind == DrainKind::kDeadline &&
                                        outcome.drained_stream_ends == 0 &&
                                        !outcome.ended_at_deadline;
-    const TimedReadStatus status = reader.ReadBatch(
-        descriptor, events,
+    const TimedReadStatus status = reader.ReadBatch(connection, events,
         until_closed || waiting_for_first_end ? bound : std::min(bound, now + kCaptureStopQuietNs),
         count, error, false);
     if (status == TimedReadStatus::kEndOfFile) {
@@ -742,30 +696,15 @@ void Drain(const int descriptor,
   }
 }
 
-Outcome IngestSocket(const int descriptor,
+Outcome IngestSocket(reb::LocalIpcConnection& connection,
                      const Options& options,
                      reb::SessionPolicy policy,
                      const reb::LocalIpcToken& expected_token,
                      Outputs& out) {
   Outcome outcome;
-  reb::LocalIpcHello hello;
   std::string error;
-  const std::span<std::byte> hello_bytes = std::as_writable_bytes(std::span(&hello, 1));
-  std::size_t hello_offset = 0;
-  TimedReadStatus hello_status =
-      ReadExactUntil(descriptor, hello_bytes, policy.expires_at_monotonic_ns, error, hello_offset);
-  if (hello_status == TimedReadStatus::kStopped) {
-    // A stop wins every wait, even when the browser connected and sent its
-    // hello first and the broker had not yet read it. Its records follow the
-    // hello, so the hello is read once more for a moment with the stop
-    // ignored: what is already in the socket arrives at once, and a browser
-    // that is connected and silent still cannot hold the broker for long.
-    hello_status = ReadExactUntil(descriptor, hello_bytes, MonotonicTimeNs() + kCaptureStopQuietNs,
-                                  error, hello_offset, false);
-    if (hello_status == TimedReadStatus::kExpired || hello_status == TimedReadStatus::kEndOfFile) {
-      hello_status = TimedReadStatus::kStopped;
-    }
-  }
+  const TimedReadStatus hello_status = AuthenticateUntil(
+      connection, expected_token, options.session_id, policy.expires_at_monotonic_ns, error);
   if (hello_status == TimedReadStatus::kExpired) {
     std::cerr << "Capture session expired\n";
     outcome.ending = Ending::kSessionExpired;
@@ -787,16 +726,6 @@ Outcome IngestSocket(const int descriptor,
     outcome.detail = error;
     return outcome;
   }
-  const bool reserved_clear = std::ranges::all_of(
-      hello.reserved, [](const std::byte value) { return value == std::byte{0}; });
-  if (hello.magic != reb::kLocalIpcMagic || hello.version != reb::kLocalIpcVersion ||
-      hello.size != sizeof(reb::LocalIpcHello) || hello.session_id != options.session_id ||
-      !reserved_clear || !reb::ConstantTimeTokenEquals(hello.token, expected_token)) {
-    std::cerr << "Broker authentication rejected\n";
-    outcome.ending = Ending::kAuthenticationRejected;
-    outcome.detail = "the connection did not present this session's token";
-    return outcome;
-  }
   outcome.connected = true;
   // The session's time runs from here. The browser starts its own clock just
   // before it connects, so the two agree however long it took to start.
@@ -814,7 +743,7 @@ Outcome IngestSocket(const int descriptor,
       wake_ns = std::min(wake_ns, out.last_sync_ns + kSyncIntervalNs);
     }
     const TimedReadStatus event_status =
-        reader.ReadBatch(descriptor, events, wake_ns, event_count, error);
+        reader.ReadBatch(connection, events, wake_ns, event_count, error);
     if (event_status == TimedReadStatus::kEndOfFile) {
       return outcome;
     }
@@ -827,7 +756,7 @@ Outcome IngestSocket(const int descriptor,
       }
       std::cerr << "Capture session expired\n";
       outcome.ending = Ending::kSessionExpired;
-      Drain(descriptor, options, DrainKind::kDeadline, reader, out, outcome);
+      Drain(connection, options, DrainKind::kDeadline, reader, out, outcome);
       return outcome;
     }
     if (event_status == TimedReadStatus::kStopped) {
@@ -871,37 +800,35 @@ Outcome IngestSocket(const int descriptor,
   }
 }
 
-constexpr int kAcceptStopped = -2;
-constexpr int kAcceptExpired = -3;
+enum class AcceptStatus { kAccepted, kStopped, kExpired, kError };
 
-int AcceptUntil(const int listener, const std::uint64_t deadline_ns) {
-  for (;;) {
-    switch (StopSignal::Readable(listener, MillisecondsUntil(deadline_ns))) {
-      case StopSignal::Wait::kReady:
-        return accept(listener, nullptr, nullptr);
-      case StopSignal::Wait::kStopped: {
-        // A stop wins every wait, so a browser that connected just before it
-        // is still in the backlog. Taking it in lets the broker read what the
-        // browser already sent; nothing is waited for.
-        pollfd pending{listener, static_cast<short>(POLLIN), 0};
-        if (poll(&pending, 1, 0) > 0) {
-          const int accepted = accept(listener, nullptr, nullptr);
-          if (accepted >= 0) {
-            return accepted;
-          }
-        }
-        return kAcceptStopped;
-      }
-      case StopSignal::Wait::kTimedOut:
-        std::cerr << "Capture session expired\n";
-        return kAcceptExpired;
-      case StopSignal::Wait::kInterrupted:
-        continue;
-      case StopSignal::Wait::kFailed:
-        std::cerr << "Unable to wait for browser connection: " << std::strerror(errno) << '\n';
-        return -1;
-    }
+AcceptStatus AcceptUntil(reb::LocalIpcListener& listener,
+                         const std::uint64_t deadline_ns,
+                         reb::LocalIpcConnection& connection,
+                         std::string& error) {
+  const reb::LocalIpcIoResult result = listener.Accept(
+      static_cast<std::uint32_t>(MillisecondsUntil(deadline_ns)), connection, error,
+      StopSignal::CancelEvent());
+  if (result == reb::LocalIpcIoResult::kComplete) {
+    return AcceptStatus::kAccepted;
   }
+  if (result == reb::LocalIpcIoResult::kStopped) {
+    // Give a peer which connected immediately before stop one nonblocking
+    // chance to be accepted, authenticated, and drained.
+    const reb::LocalIpcIoResult pending = listener.Accept(0, connection, error, {});
+    if (pending == reb::LocalIpcIoResult::kComplete) {
+      return AcceptStatus::kAccepted;
+    }
+    if (pending == reb::LocalIpcIoResult::kTimedOut ||
+        pending == reb::LocalIpcIoResult::kStopped) {
+      return AcceptStatus::kStopped;
+    }
+    return AcceptStatus::kError;
+  }
+  if (result == reb::LocalIpcIoResult::kTimedOut) {
+    return AcceptStatus::kExpired;
+  }
+  return AcceptStatus::kError;
 }
 
 void PrintStats(const reb::BrokerStats& stats) {
@@ -1032,15 +959,14 @@ std::string RunningRecord(const Options& options) {
       .Finish();
 }
 
-std::uint64_t FileSize(const int descriptor) noexcept {
-  struct stat metadata {};
-  return fstat(descriptor, &metadata) == 0 ? static_cast<std::uint64_t>(metadata.st_size) : 0;
+std::uint64_t FileSize(const reb::EvidenceFile& file) noexcept {
+  std::uint64_t size = 0;
+  return file.Size(size) ? size : 0;
 }
 
 }  // namespace
 
 int main(const int argc, char* argv[]) {
-  umask(S_IRWXG | S_IRWXO);
   Options options;
   if (!ParseOptions(argc, argv, options)) {
     PrintUsage(argv[0]);
@@ -1049,8 +975,15 @@ int main(const int argc, char* argv[]) {
   // SIGTERM and SIGINT stop it as SIGUSR1 does, so a session the launcher or
   // the app ends still gets its drain, its final sync and its stop record
   // instead of a process that simply vanished.
-  if (!options.socket_path.empty() && !StopSignal::Install({SIGUSR1, SIGTERM, SIGINT})) {
-    std::cerr << "Unable to install the broker stop signal: " << std::strerror(errno) << '\n';
+  if (!options.socket_path.empty() &&
+#if defined(SIGUSR1)
+      !StopSignal::Install({SIGUSR1, SIGTERM, SIGINT})
+#else
+      !StopSignal::Install({SIGTERM, SIGINT})
+#endif
+  ) {
+    std::cerr << "Unable to install the broker stop signal: " << StopSignal::ErrorMessage()
+              << '\n';
     return 1;
   }
 
@@ -1095,7 +1028,8 @@ int main(const int argc, char* argv[]) {
       continue;
     }
     files[index].Open(
-        reb::EvidenceGuard::OpenFile(guards[index].Directory(), names[index], O_WRONLY | O_CREAT),
+        reb::EvidenceGuard::OpenFile(guards[index].Directory(), names[index],
+                                     reb::EvidenceOpenMode::kWriteCreate),
         true);
     if (!files[index]) {
       std::cerr << "Unable to open safe event output\n";
@@ -1103,7 +1037,7 @@ int main(const int argc, char* argv[]) {
     }
   }
   for (std::size_t index = 0; index < paths.size(); ++index) {
-    if (!paths[index].empty() && ftruncate(files[index].Descriptor(), 0) != 0) {
+    if (!paths[index].empty() && !files[index].Truncate(0)) {
       std::cerr << "Unable to truncate event output\n";
       return 1;
     }
@@ -1149,25 +1083,24 @@ int main(const int argc, char* argv[]) {
       return 1;
     }
 
-    const ScopedDescriptor listener(reb::ListenOnLocalSocket(options.socket_path, error));
-    if (!listener.is_valid()) {
+    reb::LocalIpcListener listener;
+    if (!reb::LocalIpcListener::Listen(options.socket_path, listener, error)) {
       std::cerr << error << '\n';
       return 1;
     }
-    const ScopedSocketPath socket_path(options.socket_path);
     std::cerr << "Broker listening on " << options.socket_path << '\n';
-    const int accepted_descriptor = AcceptUntil(listener.get(), policy.expires_at_monotonic_ns);
-    if (accepted_descriptor == kAcceptStopped || accepted_descriptor == kAcceptExpired) {
-      outcome.ending =
-          accepted_descriptor == kAcceptStopped ? Ending::kStopSignal : Ending::kSessionExpired;
+    reb::LocalIpcConnection connection;
+    const AcceptStatus accepted =
+        AcceptUntil(listener, policy.expires_at_monotonic_ns, connection, error);
+    if (accepted == AcceptStatus::kStopped || accepted == AcceptStatus::kExpired) {
+      outcome.ending = accepted == AcceptStatus::kStopped ? Ending::kStopSignal
+                                                          : Ending::kSessionExpired;
       outcome.detail = "the browser never connected";
+    } else if (accepted == AcceptStatus::kError) {
+      std::cerr << "Unable to accept browser connection: " << error << '\n';
+      return 1;
     } else {
-      const ScopedDescriptor connection(accepted_descriptor);
-      if (!connection.is_valid()) {
-        std::cerr << "Unable to accept browser connection: " << std::strerror(errno) << '\n';
-        return 1;
-      }
-      outcome = IngestSocket(connection.get(), options, policy, token, out);
+      outcome = IngestSocket(connection, options, policy, token, out);
     }
   }
 
@@ -1190,7 +1123,7 @@ int main(const int argc, char* argv[]) {
     final_outcome = StoreFailed(out, outcome);
   }
   const bool clean = IsCleanEnding(final_outcome.ending) && synced;
-  const std::uint64_t events_bytes = FileSize(store.Descriptor());
+  const std::uint64_t events_bytes = FileSize(store);
   const bool recorded =
       stop_record.Finish(StopRecord(options, clean ? "stopped" : "failed", final_outcome, clean,
                                     events_bytes, stats, out, sync),
