@@ -203,4 +203,15 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit as failure:
+        if not failure.code:
+            raise
+        # Surface the reason as an annotation: the automation maintaining
+        # this branch cannot read Actions job logs.
+        for line in str(failure).splitlines()[-15:]:
+            if line.strip():
+                escaped = line.replace("%", "%25").replace("\r", "%0D")
+                print(f"::error::e2e: {escaped[:900]}", flush=True)
+        raise
