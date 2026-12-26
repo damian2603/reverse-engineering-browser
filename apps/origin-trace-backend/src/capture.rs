@@ -285,6 +285,7 @@ fn start_time(_: i32) -> Option<(u64, u64)> {
 /// Derives the Windows named capture-stop event name from the UTF-16 code units
 /// of an absolute `--socket` path. Lower-cases ASCII letters and normalizes `/`
 /// to `\`, matching `PipeNameForPath` in `src/transport/local_ipc.cpp`.
+#[cfg(any(windows, test))]
 pub(crate) fn capture_stop_event_name_from_wide(units: impl IntoIterator<Item = u16>) -> String {
     let mut hash: u64 = 14_695_981_039_346_656_037;
     for mut ch in units {
