@@ -17,7 +17,7 @@
 - Latest commit: `ci: format event broker integration with pinned clang-format`.
 - No open PR was returned by the repository query.
 - Latest Windows IPC workflow on HEAD: **PASS**, [run 51891067128](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51891067128).
-- Latest general CI on HEAD: **FAIL**, [run 51891067088](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51891067088). Inspect its jobs/logs before proceeding; do not call branch CI green.
+- Latest general CI on HEAD: **FAIL**, [run 51891067088](https://github.com/damian2603/reverse-engineering-browser/actions/runs/51891067088). Job inspection: Linux checks, macOS check, sanitizer, lint, SDL and Python client export all succeeded; `macos-package` and `macos-rendered-ui` were cancelled; required aggregate `test (macos-latest)` then failed at “Require every macOS gate”. This run does **not** show a failing compiler/test step in the completed jobs, but it is still a failed required CI result and must be rerun/understood before marking green.
 - Older `PROGRESS.md` and `AGENT_HANDOFF.md` are stale: they refer to earlier HEADs and predate recent evidence/storage changes. Reconcile them against current code and CI.
 
 ## 2. Implemented / evidence-backed
@@ -123,7 +123,7 @@ Source inspection at current HEAD confirms the service layer is still POSIX-depe
 
 ## 5. Immediate next actions
 
-1. Fetch job list and logs for general CI run `51891067088`; identify the exact failure, fix minimally, rerun.
+1. Re-run/inspect general CI run `51891067088`: Linux and the macOS check pass; two macOS jobs were cancelled and the aggregate macOS gate failed because it requires every macOS job. Determine why those jobs were cancelled (workflow concurrency/cancel-in-progress or external cancellation), then obtain a complete non-cancelled run.
 2. Fetch latest commit diff for `d7b61bb`; inspect Windows evidence/storage code and its tests. Reconcile stale `PROGRESS.md`, `AGENT_HANDOFF.md`, `BLOCKERS.md`, `WINDOWS_PARITY.md` and `CHANGELOG_WINDOWS.md`.
 3. Finish the service/native source audit and design typed connection/listener ownership.
 4. Implement WIN-110: integrate transport into event broker and artifact receiver; preserve drains/accounting and existing POSIX implementation.
@@ -152,7 +152,7 @@ If local HEAD differs from GitHub, fetch and inspect first. Never overwrite loca
 |---|---|
 | Branch | `windows-port`, 47 ahead / 0 behind main |
 | Dedicated Windows IPC workflow at HEAD | PASS |
-| General CI at HEAD | FAIL — investigate run 51891067088 |
+| General CI at HEAD | FAIL — two macOS jobs cancelled; required aggregate failed (run 51891067088) |
 | Isolated Named Pipe/token/stop primitives | Implemented; selected native Windows tests pass |
 | Windows evidence/storage | Code present; current coverage and failures need audit |
 | Broker / artifact-receiver integration | NOT COMPLETE; still POSIX-dependent |
