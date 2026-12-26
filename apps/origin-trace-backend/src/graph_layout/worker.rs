@@ -41,10 +41,12 @@ pub(super) fn no_core_dump() -> std::io::Result<()> {
 pub(super) fn watch_memory() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("memory watchdog".to_owned())
-        .spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(20));
-            if resident_peak() > MEMORY.load(Relaxed) {
-                terminate_worker();
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                if resident_peak() > MEMORY.load(Relaxed) {
+                    terminate_worker();
+                }
             }
         })
         .map(drop)

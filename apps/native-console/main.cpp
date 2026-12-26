@@ -75,8 +75,8 @@ bool NativeConsoleRead(ConsoleConnection& connection,
   while (offset < bytes.size()) {
     std::string error;
     std::size_t received = 0;
-    const auto result = connection.ReadSome(bytes.subspan(offset), received,
-                                             TimeoutMilliseconds(deadline), error);
+    const auto result =
+        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
     if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
       return false;
     }
@@ -93,8 +93,8 @@ bool NativeConsoleRead(ConsoleConnection& connection,
     const auto deadline = std::chrono::steady_clock::now() + stall;
     std::string error;
     std::size_t received = 0;
-    const auto result = connection.ReadSome(bytes.subspan(offset), received,
-                                             TimeoutMilliseconds(deadline), error);
+    const auto result =
+        connection.ReadSome(bytes.subspan(offset), received, TimeoutMilliseconds(deadline), error);
     if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
       return false;
     }
@@ -148,8 +148,8 @@ bool NativeConsoleReadPayload(ConsoleConnection& connection,
   while (out.size() < bytes) {
     const std::size_t offset = out.size();
     out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
-    if (!NativeConsoleRead(connection,
-                           std::as_writable_bytes(std::span(out).subspan(offset)), stall)) {
+    if (!NativeConsoleRead(connection, std::as_writable_bytes(std::span(out).subspan(offset)),
+                           stall)) {
       out.clear();
       return false;
     }
@@ -448,8 +448,8 @@ bool ReadInput(std::span<std::byte> bytes, bool* eof = nullptr) {
   const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
   const std::size_t wanted = bytes.size();
   while (!bytes.empty()) {
-    const DWORD requested = static_cast<DWORD>(
-        std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
+    const DWORD requested =
+        static_cast<DWORD>(std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
     DWORD received = 0;
     if (!ReadFile(input, bytes.data(), requested, &received, nullptr)) {
       if (eof)
@@ -496,8 +496,8 @@ bool WriteOutput(std::span<const std::byte> bytes) {
 bool WriteOutput(std::span<const std::byte> bytes) {
   const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
   while (!bytes.empty()) {
-    const DWORD requested = static_cast<DWORD>(
-        std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
+    const DWORD requested =
+        static_cast<DWORD>(std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
     DWORD written = 0;
     if (!WriteFile(output, bytes.data(), requested, &written, nullptr) || written == 0) {
       return false;
@@ -595,8 +595,8 @@ bool CheckOwnerStop(ConsoleConnection& connection,
     owner_open = false;
     return eof;
   }
-  if (!reb::IsNativeConsoleRequest(stop) ||
-      stop.operation != reb::NativeConsoleOperation::kStop || stop.request_id != request_id) {
+  if (!reb::IsNativeConsoleRequest(stop) || stop.operation != reb::NativeConsoleOperation::kStop ||
+      stop.request_id != request_id) {
     return false;
   }
   return NativeConsoleWrite(connection, reb::NativeConsoleBytes(stop), kStall);
@@ -636,8 +636,7 @@ bool BridgeReadPayload(ConsoleConnection& connection,
   while (out.size() < bytes) {
     const std::size_t offset = out.size();
     out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
-    if (!BridgeReadExact(connection,
-                         std::as_writable_bytes(std::span(out).subspan(offset)),
+    if (!BridgeReadExact(connection, std::as_writable_bytes(std::span(out).subspan(offset)),
                          request_id, owner_open)) {
       out.clear();
       return false;
@@ -740,8 +739,7 @@ int main(int argc, char** argv) {
   std::string error;
   if (!session || socket_path.empty() || token_path.empty() ||
       !reb::LoadLocalIpcToken(token_path, token, error)) {
-    return Error("CONFIGURATION",
-                 "A local Named Pipe endpoint and private token file are required",
+    return Error("CONFIGURATION", "A local Named Pipe endpoint and private token file are required",
                  "Start a new disposable native-console session", 2);
   }
   reb::LocalIpcListener listener;
@@ -759,16 +757,14 @@ int main(int argc, char** argv) {
     if (result != reb::LocalIpcIoResult::kComplete) {
       return Error("LISTEN_FAILED", error, "Restart with a new disposable session endpoint");
     }
-    const auto authenticated =
-        connection.Authenticate(token, session, client_pid, 1000, error);
+    const auto authenticated = connection.Authenticate(token, session, client_pid, 1000, error);
     if (authenticated == reb::LocalIpcIoResult::kComplete) {
       break;
     }
     connection.Close();
   }
   if (!connection.valid()) {
-    return Error("CONNECTION_TIMEOUT",
-                 "The custom browser did not authenticate within 30 seconds",
+    return Error("CONNECTION_TIMEOUT", "The custom browser did not authenticate within 30 seconds",
                  "Rebuild Brave with this integration and run a new native-console session");
   }
   std::cerr << "Native console connected. Commands can change the disposable page. "

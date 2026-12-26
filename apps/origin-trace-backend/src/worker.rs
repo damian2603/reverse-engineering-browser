@@ -193,16 +193,16 @@ pub async fn run_cancel(
             #[cfg(windows)]
             let signal = None;
             Ok(Output {
-            bytes,
-            stderr,
-            success: status.success(),
-            exit_code: status.code(),
-            signal,
-            duration_us: started
-                .elapsed()
-                .as_micros()
-                .max(1)
-                .min(u128::from(u64::MAX)) as u64,
+                bytes,
+                stderr,
+                success: status.success(),
+                exit_code: status.code(),
+                signal,
+                duration_us: started
+                    .elapsed()
+                    .as_micros()
+                    .max(1)
+                    .min(u128::from(u64::MAX)) as u64,
             })
         }
         Ok(Err(error)) => {

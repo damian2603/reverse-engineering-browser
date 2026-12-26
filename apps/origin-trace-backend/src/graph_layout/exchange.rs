@@ -215,7 +215,10 @@ fn stopped(status: std::io::Result<std::process::ExitStatus>) -> Stop {
         ));
     }
     #[cfg(windows)]
-    if status.code().is_some_and(|code| (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32))) {
+    if status
+        .code()
+        .is_some_and(|code| (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32)))
+    {
         return Stop::Graph(format!(
             "The layout worker terminated with Windows exception status {:#010x} while laying out this graph",
             status.code().unwrap_or_default() as u32

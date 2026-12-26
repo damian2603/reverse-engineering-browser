@@ -295,9 +295,7 @@ pub(crate) fn worker_main() -> i32 {
             return 71;
         }
         // SAFETY: DuplicateHandle returned an independently owned handle.
-        std::io::BufWriter::new(unsafe {
-            std::fs::File::from_raw_handle(duplicate as RawHandle)
-        })
+        std::io::BufWriter::new(unsafe { std::fs::File::from_raw_handle(duplicate as RawHandle) })
     };
     if watch_memory().is_err() {
         return 71;
