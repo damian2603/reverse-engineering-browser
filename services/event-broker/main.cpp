@@ -1058,7 +1058,7 @@ int main(const int argc, char* argv[]) {
   // the app ends still gets its drain, its final sync and its stop record
   // instead of a process that simply vanished. Windows has no SIGUSR1: the
   // console stop signals end the session, and a capture-stop that leaves the
-  // browser running waits for a named-event channel.
+  // browser running arrives on the named event created below.
 #if defined(_WIN32)
   const bool stop_installed =
       options.socket_path.empty() || StopSignal::Install({SIGBREAK, SIGTERM, SIGINT});
@@ -1069,6 +1069,20 @@ int main(const int argc, char* argv[]) {
   if (!stop_installed) {
     std::cerr << "Unable to install the broker stop signal: " << std::strerror(errno) << '\n';
     return 1;
+  }
+  // The capture-stop channel is created before any store is truncated and
+  // long before the listening line, so a refused second broker leaves no
+  // running record behind and whoever can read that line can already signal
+  // it. It closes on every exit from here.
+  struct CaptureStopGuard final {
+    ~CaptureStopGuard() { StopSignal::CloseCaptureStopEvent(); }
+  } capture_stop_guard;
+  if (!options.socket_path.empty()) {
+    std::string capture_stop_error;
+    if (!StopSignal::InstallCaptureStopEvent(options.socket_path, capture_stop_error)) {
+      std::cerr << capture_stop_error << '\n';
+      return 1;
+    }
   }
 
   reb::SessionPolicy policy;
@@ -1177,6 +1191,10 @@ int main(const int argc, char* argv[]) {
     if (accepted_descriptor == kAcceptStopped || accepted_descriptor == kAcceptExpired) {
       outcome.ending =
           accepted_descriptor == kAcceptStopped ? Ending::kStopSignal : Ending::kSessionExpired;
+      if (accepted_descriptor == kAcceptStopped &&
+          StopSignal::Signal() == StopSignal::kCaptureStopSignal) {
+        outcome.drain_kind = DrainKind::kCaptureStop;
+      }
       outcome.detail = "the browser never connected";
     } else {
       const ScopedDescriptor connection(accepted_descriptor);

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #if defined(_WIN32)
@@ -56,6 +57,95 @@ int HexValue(const char value) noexcept {
     return value - 'A' + 10;
   }
   return -1;
+}
+
+// The canonical hash both Windows endpoint names share: FNV-1a 64 over the
+// UTF-16 code units of a path, ASCII lower-cased and '/' normalized to '\',
+// so the same --socket argument names the same pipe and capture-stop event
+// in every process that derives them, in either language.
+std::uint64_t HashCanonicalPath(const std::u16string_view path) noexcept {
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (char16_t character : path) {
+    if (character >= u'A' && character <= u'Z') {
+      character = static_cast<char16_t>(character - u'A' + u'a');
+    }
+    if (character == u'/') {
+      character = u'\\';
+    }
+    hash ^= static_cast<std::uint64_t>(character);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+std::string Hex16(const std::uint64_t value) {
+  std::string hex;
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    hex.push_back(kHex[(value >> static_cast<unsigned>(shift)) & 0x0fU]);
+  }
+  return hex;
+}
+
+// UTF-8 to UTF-16, replacing an invalid sequence with U+FFFD: a socket path
+// the operator typed is hashed the same way whatever it holds.
+std::u16string Utf8ToUtf16(const std::string_view text) {
+  std::u16string wide;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const auto byte = static_cast<unsigned char>(text[index]);
+    std::uint32_t code_point = 0;
+    std::size_t length = 0;
+    if (byte < 0x80) {
+      code_point = byte;
+      length = 1;
+    } else if ((byte & 0xe0) == 0xc0) {
+      code_point = byte & 0x1f;
+      length = 2;
+    } else if ((byte & 0xf0) == 0xe0) {
+      code_point = byte & 0x0f;
+      length = 3;
+    } else if ((byte & 0xf8) == 0xf0) {
+      code_point = byte & 0x07;
+      length = 4;
+    }
+    bool valid = length != 0 && index + length <= text.size();
+    for (std::size_t offset = 1; valid && offset < length; ++offset) {
+      const auto next = static_cast<unsigned char>(text[index + offset]);
+      valid = (next & 0xc0) == 0x80;
+      code_point = (code_point << 6) | (next & 0x3f);
+    }
+    if (!valid || code_point > 0x10ffff || (code_point >= 0xd800 && code_point <= 0xdfff)) {
+      wide.push_back(static_cast<char16_t>(0xfffd));
+      ++index;
+      continue;
+    }
+    index += length;
+    if (code_point >= 0x10000) {
+      code_point -= 0x10000;
+      wide.push_back(static_cast<char16_t>(0xd800 + (code_point >> 10)));
+      wide.push_back(static_cast<char16_t>(0xdc00 + (code_point & 0x3ff)));
+    } else {
+      wide.push_back(static_cast<char16_t>(code_point));
+    }
+  }
+  return wide;
+}
+
+bool IsPipePath(const std::u16string_view path) noexcept {
+  constexpr std::u16string_view kPipePrefix = u"\\\\.\\pipe\\";
+  if (path.size() <= kPipePrefix.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < kPipePrefix.size(); ++index) {
+    char16_t character = path[index];
+    if (character >= u'A' && character <= u'Z') {
+      character = static_cast<char16_t>(character - u'A' + u'a');
+    }
+    if (character != kPipePrefix[index]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 #if defined(_WIN32)
@@ -89,22 +179,9 @@ std::string FormatWin32Error(const DWORD error) {
 // file name the operator chose.
 std::wstring PipeNameForPath(const std::string& path) {
   const std::wstring wide = evidence_detail::Utf8ToWide(path);
-  constexpr std::wstring_view kPipePrefix = L"\\\\.\\pipe\\";
-  if (wide.size() > kPipePrefix.size()) {
-    bool is_pipe_path = true;
-    for (std::size_t index = 0; index < kPipePrefix.size(); ++index) {
-      wchar_t character = wide[index];
-      if (character >= L'A' && character <= L'Z') {
-        character = static_cast<wchar_t>(character - L'A' + L'a');
-      }
-      if (character != kPipePrefix[index]) {
-        is_pipe_path = false;
-        break;
-      }
-    }
-    if (is_pipe_path) {
-      return wide;
-    }
+  const std::u16string units(wide.begin(), wide.end());
+  if (IsPipePath(units)) {
+    return wide;
   }
   std::wstring absolute = wide;
   const DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
@@ -114,17 +191,8 @@ std::wstring PipeNameForPath(const std::string& path) {
       absolute.assign(buffer.data());
     }
   }
-  std::uint64_t hash = 14695981039346656037ULL;
-  for (wchar_t character : absolute) {
-    if (character >= L'A' && character <= L'Z') {
-      character = static_cast<wchar_t>(character - L'A' + L'a');
-    }
-    if (character == L'/') {
-      character = L'\\';
-    }
-    hash ^= static_cast<std::uint64_t>(static_cast<std::uint16_t>(character));
-    hash *= 1099511628211ULL;
-  }
+  const std::u16string absolute_units(absolute.begin(), absolute.end());
+  const std::uint64_t hash = HashCanonicalPath(absolute_units);
   std::wstring base = absolute.substr(absolute.find_last_of(L"\\/") + 1);
   std::wstring sanitized;
   for (const wchar_t character : base) {
@@ -140,11 +208,8 @@ std::wstring PipeNameForPath(const std::string& path) {
   if (sanitized.empty()) {
     sanitized = L"endpoint";
   }
-  std::wstring hex;
-  for (int shift = 60; shift >= 0; shift -= 4) {
-    hex.push_back(static_cast<wchar_t>(kHex[(hash >> static_cast<unsigned>(shift)) & 0x0fU]));
-  }
-  return L"\\\\.\\pipe\\reb-" + sanitized + L"-" + hex;
+  const std::string hex = Hex16(hash);
+  return L"\\\\.\\pipe\\reb-" + sanitized + L"-" + std::wstring(hex.begin(), hex.end());
 }
 
 struct PipeConnection final {
@@ -322,6 +387,31 @@ bool RenameWithoutReplacing(const std::string& from, const std::string& to) {
 #endif
 
 }  // namespace
+
+std::string CaptureStopEventNameForSocketPath(const std::string& path) {
+  std::u16string units = Utf8ToUtf16(path);
+  if (!IsPipePath(units)) {
+#if defined(_WIN32)
+    const std::wstring wide = evidence_detail::Utf8ToWide(path);
+    const DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+    if (needed != 0) {
+      std::vector<wchar_t> buffer(needed);
+      if (GetFullPathNameW(wide.c_str(), needed, buffer.data(), nullptr) != 0) {
+        const std::wstring absolute(buffer.data());
+        units.assign(absolute.begin(), absolute.end());
+      }
+    }
+#else
+    std::error_code absolute_error;
+    const std::filesystem::path absolute =
+        std::filesystem::absolute(std::filesystem::path(path), absolute_error);
+    if (!absolute_error) {
+      units = Utf8ToUtf16(absolute.lexically_normal().string());
+    }
+#endif
+  }
+  return "Local\\reb-capture-stop-" + Hex16(HashCanonicalPath(units));
+}
 
 bool DecodeLocalIpcToken(const std::string_view encoded, LocalIpcToken& token) noexcept {
   if (encoded.size() != token.size() * 2) {

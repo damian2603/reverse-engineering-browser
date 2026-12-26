@@ -40,6 +40,16 @@ static_assert(alignof(LocalIpcHello) == 8);
                                              LocalIpcToken& token,
                                              std::string& error);
 
+// The Windows capture-stop named event for a broker --socket path:
+// Local\reb-capture-stop-<hash>, where the hash is FNV-1a 64 over the
+// UTF-16 code units of the absolute path, ASCII lower-cased and with '/'
+// normalized to '\\' -- the same canonicalization PipeNameForPath hashes,
+// so the Rust backend derives the identical name from the same argument.
+// A path already of the form \\.\pipe\NAME is hashed as given (lower-cased,
+// separators normalized), never absolutized. Defined on every platform so
+// the derivation is testable off Windows; only Windows creates the event.
+[[nodiscard]] std::string CaptureStopEventNameForSocketPath(const std::string& path);
+
 [[nodiscard]] bool ConstantTimeTokenEquals(const LocalIpcToken& left,
                                            const LocalIpcToken& right) noexcept;
 // Creates a user-only listener without replacing an existing endpoint. On

@@ -20,7 +20,11 @@
 #include <chrono>
 #include <csignal>
 #include <initializer_list>
+#include <string>
 
+#if defined(_WIN32)
+#include "reb/evidence_guard.hpp"
+#endif
 #include "reb/local_ipc.hpp"
 
 namespace reb::services {
@@ -41,10 +45,19 @@ namespace reb::services {
 // interval bounds stop latency, never correctness: the event stays set, so
 // every later wait sees the stop too, exactly as the undrained pipe does.
 // Console Ctrl+C and Ctrl+Break arrive as SIGINT/SIGBREAK through the CRT;
-// there is no SIGUSR1, so a capture-stop distinct from session end needs a
-// named-event channel the launcher can set, which does not exist yet.
+// there is no SIGUSR1, so a capture-stop distinct from session end is the
+// named event InstallCaptureStopEvent creates and the backend signals.
 class StopSignal final {
  public:
+  // The Signal() value a capture-stop reports: SIGUSR1 where it exists, a
+  // value no console signal uses on Windows. Session-end stops are the
+  // console/termination signals; anything else is a capture-stop.
+#if defined(SIGUSR1)
+  static constexpr int kCaptureStopSignal = SIGUSR1;
+#else
+  static constexpr int kCaptureStopSignal = -1001;
+#endif
+
   enum class Wait { kReady, kStopped, kTimedOut, kInterrupted, kFailed };
 
   // Routes each signal to the stop request. False, with errno set, when the
@@ -100,7 +113,66 @@ class StopSignal final {
 #endif
   }
 
-  [[nodiscard]] static bool Requested() noexcept { return requested_ != 0; }
+  // Creates the Windows capture-stop named event for a broker --socket path
+  // (Local\reb-capture-stop-<hash>, reb::CaptureStopEventNameForSocketPath):
+  // manual-reset, a protected DACL granting the current user alone, created
+  // before the listening line so whoever can read that line can signal it.
+  // Refuses when the name already exists, as the pipe's first instance
+  // refuses a held endpoint: an event another process created first is not
+  // this session's to wait on. A no-op on POSIX, where SIGUSR1 is the
+  // channel. Call once, after Install.
+  [[nodiscard]] static bool InstallCaptureStopEvent(const std::string& socket_path,
+                                                    std::string& error) {
+#if defined(_WIN32)
+    if (capture_event_.load(std::memory_order_relaxed) != nullptr) {
+      error = "the capture-stop event is already installed";
+      return false;
+    }
+    evidence_detail::UserOnlySecurity security;
+    if (!security.valid()) {
+      error = "unable to build the capture-stop event security descriptor";
+      return false;
+    }
+    const std::string name = CaptureStopEventNameForSocketPath(socket_path);
+    const std::wstring wide_name(name.begin(), name.end());
+    const HANDLE event = CreateEventW(security.attributes(), TRUE, FALSE, wide_name.c_str());
+    const DWORD failure = GetLastError();
+    if (event == nullptr) {
+      error = "unable to create the capture-stop event " + name + " (Windows error " +
+              std::to_string(failure) + ")";
+      return false;
+    }
+    if (failure == ERROR_ALREADY_EXISTS) {
+      CloseHandle(event);
+      error = "the capture-stop event " + name + " already exists";
+      return false;
+    }
+    capture_event_.store(event, std::memory_order_relaxed);
+    return true;
+#else
+    static_cast<void>(socket_path);
+    error.clear();
+    return true;
+#endif
+  }
+
+  // Closes the capture-stop event; the name vanishes with the last handle,
+  // so a later session over the same socket path creates its own.
+  static void CloseCaptureStopEvent() noexcept {
+#if defined(_WIN32)
+    const HANDLE event = capture_event_.exchange(nullptr, std::memory_order_relaxed);
+    if (event != nullptr) {
+      CloseHandle(event);
+    }
+#endif
+  }
+
+  [[nodiscard]] static bool Requested() noexcept {
+    if (requested_ == 0) {
+      PollCaptureStopEvent();
+    }
+    return requested_ != 0;
+  }
 
   // The signal that made the first stop request, 0 before any. A service that
   // is stopped for two reasons reads which one it was: the same stop can mean
@@ -152,6 +224,18 @@ class StopSignal final {
   }
 
  private:
+  // A signaled capture-stop event is a stop request like any other, first
+  // one wins: polling it here, where every wait already looks, bounds its
+  // latency by the wait slice and needs no watcher thread.
+  static void PollCaptureStopEvent() noexcept {
+#if defined(_WIN32)
+    const HANDLE event = capture_event_.load(std::memory_order_relaxed);
+    if (event != nullptr && WaitForSingleObject(event, 0) == WAIT_OBJECT_0) {
+      Request(kCaptureStopSignal);
+    }
+#endif
+  }
+
 #if defined(_WIN32)
   [[nodiscard]] static Wait WaitWindows(const int descriptor,
                                         const int timeout_ms,
@@ -217,6 +301,7 @@ class StopSignal final {
   static inline volatile std::sig_atomic_t signal_ = 0;
 #if defined(_WIN32)
   static inline std::atomic<HANDLE> stop_event_{nullptr};
+  static inline std::atomic<HANDLE> capture_event_{nullptr};
 #else
   static inline std::atomic<int> read_end_{-1};
   static inline std::atomic<int> write_end_{-1};

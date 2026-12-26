@@ -75,10 +75,19 @@ What the port preserves from the POSIX services:
   Windows has no directory flush, so directory-entry durability rests on
   NTFS metadata journaling plus those file flushes.
 - **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
-  with the same drain and stop record as `SIGINT`/`SIGTERM`. There is no
-  `SIGUSR1`, so the broker's capture-stop that leaves the browser running
-  does not exist on Windows yet; it needs a named-event channel a launcher
-  can set.
+  with the same drain and stop record as `SIGINT`/`SIGTERM`. The broker's
+  capture-stop that leaves the browser running is a named event instead of
+  `SIGUSR1`: before its listening line the broker creates the manual-reset
+  event `Local\reb-capture-stop-<hash>` (FNV-1a 64 over the UTF-16 code
+  units of the absolute `--socket` path, ASCII lower-cased, `/` normalized
+  to `\`; a `\\.\pipe\NAME` path is hashed as given), with a protected
+  DACL granting the current user alone, and refuses to start when that name
+  already exists. The backend opens it with `EVENT_MODIFY_STATE` and sets
+  it; the broker then runs the same capture-stop drain as on `SIGUSR1` and
+  closes the event on exit. Both sides must be handed the identical
+  absolute `--socket` string: the name is derived from it, not canonicalized
+  beyond absolutizing, so aliases of one folder name different events and
+  fail closed.
 - **Decoder.** `reb-decoder` needs zlib, which a stock Windows toolchain
   does not ship, so it is off by default there. Point CMake at a zlib with
   `CMAKE_PREFIX_PATH` and configure with `-DREB_BUILD_DECODER=ON` to build
@@ -277,7 +286,7 @@ The standalone core and services above are ported. These blockers remain:
 - **Launch and packaging:** `make live` depends on `app-build`;
   [run-live-session.sh](../../scripts/run-live-session.sh) defaults to macOS
   bundle paths and `open`. There is no Windows launcher, session lifecycle,
-  capture-stop channel or installer, and no Windows acceptance suite for a
+  installer, and no Windows acceptance suite for a
   captured session; the prepared Windows workflow covers the core, services and
   producers only.
 
@@ -339,8 +348,9 @@ The remaining staged port:
 2. Port the Rust backend and Console boundaries: process supervision with
    descendant cleanup (job objects), cancellation, profile ownership,
    cooperative saves and safe evidence clearing with Windows ACL and
-   reparse-point rules matching the C++ evidence guard. Add the
-   capture-stop named-event channel the broker's `SIGUSR1` path needs.
+   reparse-point rules matching the C++ evidence guard. (The capture-stop
+   named-event channel the broker's `SIGUSR1` path needs now exists on the
+   broker side; the backend side is the Rust port's.)
 3. Make the browser overlay transport functional on Windows (named-pipe
    clients with the token hello, debugger transport) rather than silently
    accepting its current no-op stubs, and port the native-console session

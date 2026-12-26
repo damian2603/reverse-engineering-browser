@@ -62,6 +62,23 @@ int main() {
   std::error_code permission_error;
   std::filesystem::permissions(root, std::filesystem::perms::owner_all,
                                std::filesystem::perm_options::replace, permission_error);
+  // The capture-stop event name is a cross-language contract with the Rust
+  // backend: pin the hash, the case/separator normalization and the pipe
+  // path rule (hashed as given, never absolutized).
+  Expect(reb::CaptureStopEventNameForSocketPath(R"(\\.\pipe\Reb-Test)") ==
+             "Local\\reb-capture-stop-4cb000c6f1edef59",
+         "a pipe path hashes as given");
+  Expect(reb::CaptureStopEventNameForSocketPath(R"(\\.\PIPE\reb-test)") ==
+             reb::CaptureStopEventNameForSocketPath(R"(\\.\pipe\Reb-Test)"),
+         "the event name folds ASCII case");
+#if defined(_WIN32)
+  Expect(reb::CaptureStopEventNameForSocketPath(R"(C:\Sessions\Run1\broker.sock)") ==
+             "Local\\reb-capture-stop-93a6570f7eef5766",
+         "an absolute socket path hashes to the pinned event name");
+  Expect(reb::CaptureStopEventNameForSocketPath("c:/sessions/run1/broker.sock") ==
+             "Local\\reb-capture-stop-93a6570f7eef5766",
+         "separators normalize before hashing");
+#endif
   const std::string socket_path = (root / "broker.sock").string();
   const std::string token_path = (root / "token").string();
 

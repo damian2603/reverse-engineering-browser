@@ -6,7 +6,9 @@ endpoints (named pipes on Windows, Unix-domain sockets on POSIX, so the
 same script also runs against a POSIX CMake build), drives them with the
 producer programs, and checks the evidence they stored and the stop
 records they wrote. The receiver is stopped the way a console user stops
-it: Ctrl+Break on Windows, SIGTERM on POSIX.
+it: Ctrl+Break on Windows, SIGTERM on POSIX. On Windows the broker's
+capture-stop named event is also exercised: a pre-created event refuses
+startup, and signaling the event stops a listening broker cleanly.
 
 Usage: windows_e2e.py BUILD_DIR
 BUILD_DIR holds reb-event-broker[.exe] and friends (build-windows/Release
@@ -85,6 +87,95 @@ def check(condition: bool, message: str) -> None:
     print(f"ok: {message}")
 
 
+def capture_stop_event_name(socket_path: Path) -> str:
+    """The broker's Local\\reb-capture-stop-<hash> name for a socket path."""
+    value = 14695981039346656037
+    text = str(socket_path)
+    units = memoryview(text.encode("utf-16-le")).cast("H")
+    for unit in units:
+        if 0x41 <= unit <= 0x5A:
+            unit += 0x20
+        if unit == 0x2F:
+            unit = 0x5C
+        value ^= unit
+        value = (value * 1099511628211) % (1 << 64)
+    return f"Local\\reb-capture-stop-{value:016x}"
+
+
+def check_capture_stop(broker: Path, root: Path, token: Path) -> None:
+    """Windows only: already-exists refusal, then a signaled clean stop."""
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+
+    def broker_command(store: Path, socket_path: Path) -> list[str]:
+        return [
+            str(broker),
+            "--store",
+            str(store),
+            "--socket",
+            str(socket_path),
+            "--token-file",
+            str(token),
+            "--session-id",
+            SESSION,
+            "--category-mask",
+            "4095",
+            "--duration-seconds",
+            "60",
+        ]
+
+    # An event somebody else created first is not this session's to wait on.
+    held_socket = root / "held.sock"
+    held_name = capture_stop_event_name(held_socket)
+    held = kernel32.CreateEventW(None, True, False, held_name)
+    check(bool(held), "the test holds a capture-stop event name")
+    try:
+        held_store = root / "held-store"
+        held_store.mkdir()
+        held_log = root / "held-broker.log"
+        process = start(
+            broker_command(held_store / "events.jsonl", held_socket), held_log
+        )
+        code = process.wait(timeout=30)
+        check(code != 0, f"broker refused a held capture-stop event ({code})")
+        check(
+            "already exists" in held_log.read_text(errors="replace"),
+            "the refusal names the held capture-stop event",
+        )
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(held))
+
+    # Signaling the event stops a listening broker as a capture-stop: clean
+    # exit, clean stop record, long before its 60 second deadline.
+    socket_path = root / "capture-stop.sock"
+    store = root / "capture-stop-store"
+    store.mkdir()
+    log = root / "capture-stop-broker.log"
+    process = start(broker_command(store / "events.jsonl", socket_path), log)
+    try:
+        wait_for_log(log, "Broker listening", process)
+        name = capture_stop_event_name(socket_path)
+        event = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+        check(bool(event), f"the capture-stop event {name} can be opened")
+        try:
+            check(
+                bool(kernel32.SetEvent(ctypes.c_void_p(event))), "the event is signaled"
+            )
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(event))
+        code = process.wait(timeout=30)
+    except BaseException:
+        process.kill()
+        print(log.read_text(errors="replace"), file=sys.stderr)
+        raise
+    check(code == 0, f"broker stopped cleanly on capture-stop ({code})")
+    record = json.loads((store / "events.jsonl.broker-stop-v1.json").read_text())
+    check(record["clean"] is True, "capture-stop stop record is clean")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -148,6 +239,9 @@ def main() -> int:
         check(len(lines) >= 1, f"broker stored {len(lines)} event records")
         record = json.loads((store / "events.jsonl.broker-stop-v1.json").read_text())
         check(record["clean"] is True, "broker stop record is clean")
+
+        if sys.platform == "win32":
+            check_capture_stop(broker, root, token)
 
         artifacts = root / "artifacts"
         receiver_log = root / "receiver.log"
