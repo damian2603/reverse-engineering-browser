@@ -329,9 +329,18 @@ void TestSharedLocalIpcApi() {
   LocalIpcConnection server;
   Check(listener.Accept(5'000, server, error) == LocalIpcIoResult::kComplete,
         error.c_str());
+  std::array<std::byte, 1> pre_auth_byte{};
+  std::size_t pre_auth_count = 0;
+  Check(server.ReadSome(pre_auth_byte, pre_auth_count, 25, error) == LocalIpcIoResult::kError,
+        "shared API allowed application reads before authentication");
+  Check(!server.WriteExact(pre_auth_byte, 25, error),
+        "shared API allowed application writes before authentication");
+
   std::uint32_t client_pid = 0;
   Check(server.Authenticate(expected_token, kSession, client_pid, 5'000, error),
         error.c_str());
+  Check(!server.Authenticate(expected_token, kSession, client_pid, 25, error),
+        "shared API allowed a second authentication");
   Check(client_pid == GetCurrentProcessId(),
         "shared IPC API reported an unexpected authenticated peer PID");
 

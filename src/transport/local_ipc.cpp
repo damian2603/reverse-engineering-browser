@@ -420,13 +420,16 @@ bool PeerIsCurrentUser(const int descriptor, std::uint32_t& process_id,
 }  // namespace
 
 struct LocalIpcConnection::Impl final {
-  explicit Impl(const int value) noexcept : descriptor(value) {}
+  Impl(const int value, const bool server_side) noexcept
+      : descriptor(value), server(server_side), authenticated(!server_side) {}
   ~Impl() {
     if (descriptor >= 0) {
       close(descriptor);
     }
   }
   int descriptor = -1;
+  bool server = false;
+  bool authenticated = false;
 };
 
 struct LocalIpcListener::Impl final {
@@ -475,7 +478,7 @@ bool LocalIpcConnection::ConnectAuthenticated(
   if (descriptor < 0) {
     return false;
   }
-  output.impl_ = std::make_unique<Impl>(descriptor);
+  output.impl_ = std::make_unique<Impl>(descriptor, false);
   return true;
 }
 
@@ -485,8 +488,8 @@ bool LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
                                       const std::uint32_t timeout_ms,
                                       std::string& error,
                                       const LocalIpcCancelEvent cancel_event) {
-  if (!valid() || expected_session_id == 0) {
-    error = "Authentication requires a valid connection and nonzero session ID";
+  if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
+    error = "Authentication requires a connected server pipe and nonzero session ID";
     return false;
   }
   if (cancel_event != nullptr) {
@@ -543,6 +546,7 @@ bool LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
     error = "Local IPC authentication rejected an invalid hello";
     return false;
   }
+  impl_->authenticated = true;
   error.clear();
   return true;
 }
@@ -553,8 +557,8 @@ LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
                                                std::string& error,
                                                const LocalIpcCancelEvent cancel_event) const {
   bytes_read = 0;
-  if (!valid()) {
-    error = "ReadSome requires a valid local IPC connection";
+  if (!valid() || (impl_->server && !impl_->authenticated)) {
+    error = "ReadSome requires a valid authenticated local IPC connection";
     return LocalIpcIoResult::kError;
   }
   if (cancel_event != nullptr) {
@@ -631,8 +635,8 @@ bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
                                     const std::uint32_t timeout_ms,
                                     std::string& error,
                                     const LocalIpcCancelEvent cancel_event) const {
-  if (!valid()) {
-    error = "WriteExact requires a valid local IPC connection";
+  if (!valid() || (impl_->server && !impl_->authenticated)) {
+    error = "WriteExact requires a valid authenticated local IPC connection";
     return false;
   }
   if (cancel_event != nullptr) {
@@ -689,7 +693,7 @@ LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
   for (;;) {
     const int descriptor = accept(impl_->descriptor, nullptr, nullptr);
     if (descriptor >= 0) {
-      connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(descriptor);
+      connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(descriptor, true);
       error.clear();
       return LocalIpcIoResult::kComplete;
     }

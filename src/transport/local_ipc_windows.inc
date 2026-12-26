@@ -59,8 +59,11 @@ LocalIpcIoResult ClassifyIoError(const std::string& error) noexcept {
 }  // namespace
 
 struct LocalIpcConnection::Impl final {
-  explicit Impl(windows::NamedPipe value) noexcept : pipe(std::move(value)) {}
+  Impl(windows::NamedPipe value, const bool server_side) noexcept
+      : pipe(std::move(value)), server(server_side), authenticated(!server_side) {}
   windows::NamedPipe pipe;
+  bool server = false;
+  bool authenticated = false;
 };
 
 struct LocalIpcListener::Impl final {
@@ -162,7 +165,7 @@ bool LocalIpcConnection::ConnectAuthenticated(
           reinterpret_cast<HANDLE>(cancel_event))) {
     return false;
   }
-  output.impl_ = std::make_unique<Impl>(std::move(pipe));
+  output.impl_ = std::make_unique<Impl>(std::move(pipe), false);
   error.clear();
   return true;
 }
@@ -173,14 +176,18 @@ bool LocalIpcConnection::Authenticate(const LocalIpcToken& expected_token,
                                       const std::uint32_t timeout_ms,
                                       std::string& error,
                                       const LocalIpcCancelEvent cancel_event) {
-  if (!valid()) {
-    error = "Authentication requires a valid local IPC connection";
+  if (!valid() || !impl_->server || impl_->authenticated || expected_session_id == 0) {
+    error = "Authentication requires a connected server pipe and nonzero session ID";
     return false;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
-  return impl_->pipe.AuthenticateClient(
-      expected_token, expected_session_id, client_process_id, timeout, error,
-      reinterpret_cast<HANDLE>(cancel_event));
+  if (!impl_->pipe.AuthenticateClient(
+          expected_token, expected_session_id, client_process_id, timeout, error,
+          reinterpret_cast<HANDLE>(cancel_event))) {
+    return false;
+  }
+  impl_->authenticated = true;
+  return true;
 }
 
 LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
@@ -189,8 +196,8 @@ LocalIpcIoResult LocalIpcConnection::ReadSome(const std::span<std::byte> output,
                                                std::string& error,
                                                const LocalIpcCancelEvent cancel_event) const {
   bytes_read = 0;
-  if (!valid()) {
-    error = "ReadSome requires a valid local IPC connection";
+  if (!valid() || (impl_->server && !impl_->authenticated)) {
+    error = "ReadSome requires a valid authenticated local IPC connection";
     return LocalIpcIoResult::kError;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
@@ -205,8 +212,8 @@ bool LocalIpcConnection::ReadExact(const std::span<std::byte> output,
                                    const std::uint32_t timeout_ms,
                                    std::string& error,
                                    const LocalIpcCancelEvent cancel_event) const {
-  if (!valid()) {
-    error = "ReadExact requires a valid local IPC connection";
+  if (!valid() || (impl_->server && !impl_->authenticated)) {
+    error = "ReadExact requires a valid authenticated local IPC connection";
     return false;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
@@ -218,8 +225,8 @@ bool LocalIpcConnection::WriteExact(const std::span<const std::byte> input,
                                     const std::uint32_t timeout_ms,
                                     std::string& error,
                                     const LocalIpcCancelEvent cancel_event) const {
-  if (!valid()) {
-    error = "WriteExact requires a valid local IPC connection";
+  if (!valid() || (impl_->server && !impl_->authenticated)) {
+    error = "WriteExact requires a valid authenticated local IPC connection";
     return false;
   }
   const auto timeout = timeout_ms == UINT32_MAX ? INFINITE : timeout_ms;
@@ -272,7 +279,7 @@ LocalIpcIoResult LocalIpcListener::Accept(const std::uint32_t timeout_ms,
                               reinterpret_cast<HANDLE>(cancel_event))) {
     return ClassifyIoError(error);
   }
-  connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(std::move(pipe));
+  connection.impl_ = std::make_unique<LocalIpcConnection::Impl>(std::move(pipe), true);
   error.clear();
   return LocalIpcIoResult::kComplete;
 }
