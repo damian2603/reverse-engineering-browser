@@ -1032,6 +1032,13 @@ bool CloseLocalIpc(const int descriptor) noexcept {
   }
   if (listener != nullptr) {
     CancelIoEx(listener->pending, nullptr);
+    if (listener->connect_pending) {
+      // CancelIoEx is asynchronous: wait for the connect IRP to finish
+      // before the OVERLAPPED and event it writes are freed.
+      DWORD transferred = 0;
+      static_cast<void>(GetOverlappedResult(listener->pending, &listener->connect_overlapped,
+                                            &transferred, TRUE));
+    }
     CloseHandle(listener->pending);
     CloseHandle(listener->connect_event);
   }

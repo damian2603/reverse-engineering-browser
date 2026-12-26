@@ -258,7 +258,9 @@ constexpr DWORD kContentAccessMask = kWriteAccessMask | FILE_READ_DATA | FILE_EX
 // user and the trusted principals. A missing DACL grants everyone everything,
 // so it fails. This is the Windows reading of mode 0600 / not group-or-other
 // writable.
-inline bool ValidateHandleSecurity(const HANDLE handle, const bool strict) noexcept {
+inline bool ValidateHandleSecurity(const HANDLE handle,
+                                   const bool strict,
+                                   const bool allow_trusted_owner = false) noexcept {
   PSID owner = nullptr;
   PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -267,10 +269,19 @@ inline bool ValidateHandleSecurity(const HANDLE handle, const bool strict) noexc
                       &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
     return false;
   }
-  bool valid = owner != nullptr && IsTrustedSid(owner) && [&] {
-    const std::vector<std::byte>& user = CurrentUserSid();
-    return !user.empty() && EqualSid(owner, const_cast<std::byte*>(user.data())) != FALSE;
-  }() && dacl != nullptr;
+  // Files must be owned by the current user exactly. A directory root may
+  // instead be owned by a trusted principal: an elevated token's default
+  // owner is the Administrators group, so a store root an elevated shell
+  // or launcher created is Administrators-owned through no fault of its
+  // DACL, which the scan below still holds to user-only write access.
+  bool valid =
+      owner != nullptr && IsTrustedSid(owner) &&
+      (allow_trusted_owner ||
+       [&] {
+         const std::vector<std::byte>& user = CurrentUserSid();
+         return !user.empty() && EqualSid(owner, const_cast<std::byte*>(user.data())) != FALSE;
+       }()) &&
+      dacl != nullptr;
   if (valid) {
     ACL_SIZE_INFORMATION acl_info{};
     valid = GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) != FALSE;
@@ -359,7 +370,7 @@ inline bool IdentityOf(const HANDLE handle, FileIdentity& identity) noexcept {
 // The entry at `path` is the same file `handle` pins, reached without
 // following a reparse point, so a swapped name cannot pass for it.
 inline bool EntryMatchesHandle(const std::wstring& path, const HANDLE handle) noexcept {
-  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (entry == INVALID_HANDLE_VALUE) {
@@ -386,7 +397,7 @@ inline bool ValidateDirectoryHandle(const HANDLE handle, const bool allow_repars
   return GetFileInformationByHandle(handle, &info) != FALSE &&
          (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
          (allow_reparse_root || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) &&
-         ValidateHandleSecurity(handle, false);
+         ValidateHandleSecurity(handle, false, true);
 }
 
 inline std::wstring AbsoluteWidePath(const std::filesystem::path& path) {
@@ -641,7 +652,7 @@ struct EvidenceEntryInfo final {
   }
   const std::wstring path =
       evidence_detail::JoinWide(parent.path, evidence_detail::Utf8ToWide(name));
-  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+  const HANDLE entry = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (entry == INVALID_HANDLE_VALUE) {
@@ -861,10 +872,10 @@ class EvidenceGuard final {
     // An explicitly configured root may be a symlink or junction; all entries
     // below it, including the guard itself, must be direct entries.
     const std::wstring root_path = evidence_detail::AbsoluteWidePath(root);
-    const HANDLE directory =
-        CreateFileW(root_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const HANDLE directory = CreateFileW(
+        root_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (directory == INVALID_HANDLE_VALUE) {
       return false;
     }
@@ -875,6 +886,10 @@ class EvidenceGuard final {
     const std::wstring guard_path =
         evidence_detail::JoinWide(root_path, evidence_detail::Utf8ToWide(name));
     evidence_detail::UserOnlySecurity security;
+    if (!security.valid()) {
+      CloseHandle(directory);
+      return false;
+    }
     HANDLE guard = CreateFileW(guard_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, security.attributes(),
                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1014,7 +1029,7 @@ class EvidenceGuard final {
       errno = EINVAL;
       return -1;
     }
-    DWORD access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    DWORD access = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     // MSVC's <fcntl.h> has no O_ACCMODE; the access-mode bits are the
     // three oldnames, and O_RDWR is 2 there rather than O_RDONLY|O_WRONLY.
     switch (flags & (O_RDONLY | O_WRONLY | O_RDWR)) {
@@ -1237,10 +1252,10 @@ class EvidenceDirectory final {
         GetLastError() != ERROR_ALREADY_EXISTS) {
       return false;
     }
-    const HANDLE handle =
-        CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const HANDLE handle = CreateFileW(
+        path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE ||
         !evidence_detail::ValidateDirectoryHandle(handle, false) ||
         !evidence_detail::EntryMatchesHandle(path, handle)) {
