@@ -159,10 +159,10 @@ int main() {
     if (raw < 0) {
       return;
     }
-    Check(reb::LocalIpcPeerIsCurrentUser(raw), "the peer is the current user");
-    const std::uint32_t peer_pid = reb::LocalIpcPeerProcessId(raw);
-    Check(peer_pid == 0 || peer_pid == detail::CurrentProcessId(),
-          "the peer process is this one, where the platform names it");
+    // Read the hello before the peer proof: on Windows the proof
+    // impersonates the pipe client, which races the client's first write
+    // if it runs before that write is consumed (the services order it
+    // the same way).
     reb::LocalIpcHello hello;
     std::string hello_error;
     Check(reb::ReadExact(raw, std::as_writable_bytes(std::span(&hello, 1)), hello_error),
@@ -170,6 +170,10 @@ int main() {
     Check(hello.magic == reb::kLocalIpcMagic && hello.session_id == kSessionId &&
               reb::ConstantTimeTokenEquals(hello.token, token),
           "the hello carries the session and token");
+    Check(reb::LocalIpcPeerIsCurrentUser(raw), "the peer is the current user");
+    const std::uint32_t peer_pid = reb::LocalIpcPeerProcessId(raw);
+    Check(peer_pid == 0 || peer_pid == detail::CurrentProcessId(),
+          "the peer process is this one, where the platform names it");
     ServeConnection(raw, recorder);
     served.store(true);
   });

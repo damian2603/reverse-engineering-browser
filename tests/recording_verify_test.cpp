@@ -33,14 +33,19 @@ namespace {
 using namespace reb::recording;
 using namespace reb::recording::test;
 
-std::string ReadFile(const std::string& path) {
+std::string ReadWholeFile(const std::string& path) {
   std::ifstream file(path, std::ios::binary);
   return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 }
 
-void WriteFile(const std::string& path, const std::string& content) {
+void WriteWholeFile(const std::string& path, const std::string& content) {
   std::ofstream file(path, std::ios::binary | std::ios::trunc);
   file.write(content.data(), static_cast<std::streamsize>(content.size()));
+  file.close();
+  if (!file) {
+    std::cerr << "cannot write " << path << '\n';
+    ++failures;
+  }
 }
 
 std::string Replace(std::string text, const std::string& from, const std::string& to) {
@@ -97,7 +102,7 @@ ChunkRecord WriteChunkFile(const std::string& directory,
   header.words = words.size();
   std::string bytes(reinterpret_cast<const char*>(&header), sizeof(header));
   bytes.append(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(std::uint64_t));
-  WriteFile(ChunkPath(directory, stream, number), bytes);
+  WriteWholeFile(ChunkPath(directory, stream, number), bytes);
   reb::artifact_detail::Sha256 digest;
   digest.Update(reinterpret_cast<const std::uint8_t*>(words.data()),
                 words.size() * sizeof(std::uint64_t));
@@ -132,7 +137,7 @@ void WriteRecording(const std::string& directory,
     }
     manifest.streams.push_back(record);
   }
-  WriteFile(ManifestPath(directory), ManifestToJson(manifest));
+  WriteWholeFile(ManifestPath(directory), ManifestToJson(manifest));
 }
 
 // What one hand-built stream makes of the verifier: which conditions hold.
@@ -650,7 +655,7 @@ void TestSessionRules() {
     // The manifest forgets stream 2.
     Manifest manifest = ReadManifestFile(directory.path());
     manifest.streams.pop_back();
-    WriteFile(ManifestPath(directory.path()), ManifestToJson(manifest));
+    WriteWholeFile(ManifestPath(directory.path()), ManifestToJson(manifest));
     const VerifyReport report = VerifyRecording(directory.path());
     Check(!report.complete() && report.unlisted_streams.size() == 1 &&
               report.unlisted_streams[0] == "2",
@@ -661,12 +666,12 @@ void TestSessionRules() {
     VerifyReport report = VerifyRecording(directory.path());
     Check(!report.manifest_readable && !report.complete(),
           "a folder with no manifest is not complete");
-    WriteFile(ManifestPath(directory.path()), "this is not a manifest");
+    WriteWholeFile(ManifestPath(directory.path()), "this is not a manifest");
     report = VerifyRecording(directory.path());
     Check(!report.manifest_readable && !report.complete() &&
               FormatReport(report).find("nothing can be said") != std::string::npos,
           "a garbage manifest is refused and the report says so");
-    WriteFile(ManifestPath(directory.path()), "{\"schema\":\"reb-recording-manifest-v1\"}");
+    WriteWholeFile(ManifestPath(directory.path()), "{\"schema\":\"reb-recording-manifest-v1\"}");
     report = VerifyRecording(directory.path());
     Check(!report.manifest_readable, "a manifest without its keys is refused");
   }
@@ -732,10 +737,10 @@ void TestWhatIsNotComplete() {
     // Names that are no stream folder and no chunk file are not the recording's.
     const TempDirectory directory("verify-strays");
     WriteRecording(directory.path(), true, {}, {{1, StreamState::kEnded, WithEnd(Begin())}});
-    WriteFile(directory.path() + "/streams/.DS_Store", "x");
-    WriteFile(directory.path() + "/streams/1/.DS_Store", "x");
-    WriteFile(directory.path() + "/streams/1/._0.rebr", "x");
-    WriteFile(directory.path() + "/streams/1/notes.txt", "x");
+    WriteWholeFile(directory.path() + "/streams/.DS_Store", "x");
+    WriteWholeFile(directory.path() + "/streams/1/.DS_Store", "x");
+    WriteWholeFile(directory.path() + "/streams/1/._0.rebr", "x");
+    WriteWholeFile(directory.path() + "/streams/1/notes.txt", "x");
     VerifyReport report = VerifyRecording(directory.path());
     Check(report.complete() && report.unlisted_streams.empty(),
           "stray files that look like neither a stream nor a chunk do not spoil a recording");
@@ -746,12 +751,12 @@ void TestWhatIsNotComplete() {
               report.unlisted_streams[0] == "7",
           "a stream folder the manifest lacks is still found among the strays");
     std::filesystem::remove(directory.path() + "/streams/7");
-    WriteFile(directory.path() + "/streams/1/1.rebr", "x");
+    WriteWholeFile(directory.path() + "/streams/1/1.rebr", "x");
     report = VerifyRecording(directory.path());
     Check(!report.complete() && !report.streams[0].condition[2],
           "a chunk file the manifest lacks is still found among the strays");
     std::filesystem::remove(directory.path() + "/streams/1/1.rebr");
-    WriteFile(directory.path() + "/streams/1/00.rebr", "x");
+    WriteWholeFile(directory.path() + "/streams/1/00.rebr", "x");
     report = VerifyRecording(directory.path());
     Check(!report.complete() && !report.streams[0].condition[2],
           "a name of digits and .rebr that is not a listed chunk is found too");
@@ -777,7 +782,7 @@ void TestWhatIsNotComplete() {
     record.chunks.push_back(WriteChunkFile(directory.path(), 1, 0, 0, head));
     record.chunks.push_back(WriteChunkFile(directory.path(), 1, 1, head.size(), tail));
     manifest.streams.push_back(record);
-    WriteFile(ManifestPath(directory.path()), ManifestToJson(manifest));
+    WriteWholeFile(ManifestPath(directory.path()), ManifestToJson(manifest));
     const VerifyReport report = VerifyRecording(directory.path());
     Check(!report.complete() && !report.streams[0].condition[2],
           "a chunk that is not the last and not full is a break of condition 2");
@@ -797,7 +802,7 @@ void TestBrowserStatus() {
   Check(VerifyRecording(directory.path(), status_path).complete(),
         "a status file that does not exist says the browser reported nothing wrong");
   BrowserStatus status;
-  WriteFile(status_path, BrowserStatusToJson(status));
+  WriteWholeFile(status_path, BrowserStatusToJson(status));
   Check(VerifyRecording(directory.path(), status_path).complete(),
         "a status file that counts nothing wrong changes nothing");
   struct Case {
@@ -814,7 +819,7 @@ void TestBrowserStatus() {
   for (const Case& failure : {Case{"an announce that failed", announce, "2 page process"},
                               Case{"a grant nobody answered", grant, "3 request"},
                               Case{"a grant that was short", shortfall, "1 time"}}) {
-    WriteFile(status_path, BrowserStatusToJson(failure.status));
+    WriteWholeFile(status_path, BrowserStatusToJson(failure.status));
     const VerifyReport report = VerifyRecording(directory.path(), status_path);
     Check(!report.complete() && report.manifest_readable && report.closed &&
               report.streams[0].whole(),
@@ -827,7 +832,7 @@ void TestBrowserStatus() {
   }
   for (const char* damaged : {"", "{", "[]", "{\"schema\": \"other\"}",
                               "{\"schema\": \"reb-recording-browser-status-v1\"}"}) {
-    WriteFile(status_path, damaged);
+    WriteWholeFile(status_path, damaged);
     const VerifyReport report = VerifyRecording(directory.path(), status_path);
     Check(!report.complete() && FormatReport(report).find("damaged") != std::string::npos,
           std::string("a damaged status file (") + damaged + ") is not taken for a good one");
@@ -836,7 +841,7 @@ void TestBrowserStatus() {
   std::filesystem::remove(ManifestPath(directory.path()));
   BrowserStatus lost;
   lost.grants_failed = 1;
-  WriteFile(status_path, BrowserStatusToJson(lost));
+  WriteWholeFile(status_path, BrowserStatusToJson(lost));
   const VerifyReport nothing = VerifyRecording(directory.path(), status_path);
   Check(!nothing.complete() && FormatReport(nothing).find("1 request") != std::string::npos,
         "a recording with no manifest still reports the browser's account");
@@ -967,7 +972,7 @@ std::string RunVerifier(const std::vector<std::string>& arguments, int& status) 
   }
   char buffer[4096];
   DWORD got = 0;
-  while (ReadFile(read_end, buffer, sizeof(buffer), &got, nullptr) != FALSE && got > 0) {
+  while (::ReadFile(read_end, buffer, sizeof(buffer), &got, nullptr) != FALSE && got > 0) {
     output.append(buffer, got);
   }
   CloseHandle(read_end);
@@ -1015,7 +1020,7 @@ void TestDamageMatrix() {
   const std::string chunk1 = ChunkPath(recording, baseline.big, 1);
   const std::string chunk2 = ChunkPath(recording, baseline.big, 2);
   const std::string manifest_path = ManifestPath(recording);
-  const std::string manifest = ReadFile(manifest_path);
+  const std::string manifest = ReadWholeFile(manifest_path);
   const std::string saved_chunk1_path = recording + "/chunk1.saved";
 
   auto flip = [](const std::string& path, const std::uint64_t offset) {
@@ -1126,50 +1131,50 @@ void TestDamageMatrix() {
        }},
       {"a digest in the manifest that is wrong", 2,
        [&] {
-         WriteFile(manifest_path, Replace(manifest, "\"sha256\": \"" + manifest_digest0,
+         WriteWholeFile(manifest_path, Replace(manifest, "\"sha256\": \"" + manifest_digest0,
                                           "\"sha256\": \"00000000"));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a word count in the manifest that is one too many", 2,
        [&] {
          const std::string words = std::to_string(big_words);
-         WriteFile(manifest_path, Replace(manifest, "\"words\": " + words + ",",
+         WriteWholeFile(manifest_path, Replace(manifest, "\"words\": " + words + ",",
                                           "\"words\": " + std::to_string(big_words + 1) + ","));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a manifest that says closed is false", 1,
        [&] {
-         WriteFile(manifest_path, Replace(manifest, "\"closed\": true", "\"closed\": false"));
+         WriteWholeFile(manifest_path, Replace(manifest, "\"closed\": true", "\"closed\": false"));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a stream the manifest calls writing", 1,
        [&] {
-         WriteFile(manifest_path,
+         WriteWholeFile(manifest_path,
                    Replace(manifest, "\"state\": \"ended\"", "\"state\": \"writing\""));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a stream the manifest calls gave_up", 1,
        [&] {
-         WriteFile(manifest_path,
+         WriteWholeFile(manifest_path,
                    Replace(manifest, "\"state\": \"ended\"", "\"state\": \"gave_up\""));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a stream the manifest calls disk_full", 1,
        [&] {
-         WriteFile(manifest_path,
+         WriteWholeFile(manifest_path,
                    Replace(manifest, "\"state\": \"ended\"", "\"state\": \"disk_full\""));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a stream the manifest calls lost", 1,
        [&] {
-         WriteFile(manifest_path, Replace(manifest, "\"state\": \"ended\"", "\"state\": \"lost\""));
+         WriteWholeFile(manifest_path, Replace(manifest, "\"state\": \"ended\"", "\"state\": \"lost\""));
        },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a manifest that is gone", 0, [&] { std::filesystem::remove(manifest_path); },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest); }},
       {"a manifest of garbage", 0,
-       [&] { WriteFile(manifest_path, manifest.substr(0, manifest.size() / 2)); },
-       [&] { WriteFile(manifest_path, manifest); }},
+       [&] { WriteWholeFile(manifest_path, manifest.substr(0, manifest.size() / 2)); },
+       [&] { WriteWholeFile(manifest_path, manifest); }},
   };
 
   for (const Damage& damage : damages) {

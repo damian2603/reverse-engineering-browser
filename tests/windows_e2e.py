@@ -47,7 +47,22 @@ def start(command: list[str], log_path: Path) -> subprocess.Popen:
     kwargs = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+    try:
+        return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+    finally:
+        # The child holds its own handle; keeping ours open blocks
+        # TemporaryDirectory cleanup on Windows.
+        log.close()
+
+
+def kill_and_wait(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.kill()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
 
 
 def wait_for_log(log_path: Path, needle: str, process: subprocess.Popen) -> None:
@@ -79,7 +94,7 @@ def stop(process: subprocess.Popen, log_path: Path) -> None:
     try:
         code = process.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        process.kill()
+        kill_and_wait(process)
         raise SystemExit(
             f"service did not stop; log:\n{log_path.read_text(errors='replace')}"
         ) from None
@@ -176,7 +191,7 @@ def check_capture_stop(broker: Path, root: Path, token: Path) -> None:
             kernel32.CloseHandle(ctypes.c_void_p(event))
         code = process.wait(timeout=30)
     except BaseException:
-        process.kill()
+        kill_and_wait(process)
         print(log.read_text(errors="replace"), file=sys.stderr)
         raise
     check(code == 0, f"broker stopped cleanly on capture-stop ({code})")
@@ -213,7 +228,7 @@ def check_recorder(recorder: Path, verify: Path, root: Path, token: Path) -> Non
     try:
         wait_for_log(log, "Recorder listening", process)
     except BaseException:
-        process.kill()
+        kill_and_wait(process)
         print(log.read_text(errors="replace"), file=sys.stderr)
         raise
     stop(process, log)
@@ -296,6 +311,7 @@ def check_console(console: Path, root: Path, token: Path) -> None:
          "--session", SESSION],
         stdin=subprocess.PIPE, stdout=log_file, stderr=subprocess.STDOUT, **kwargs,
     )
+    log_file.close()  # the child holds its own handle
     try:
         token_bytes = bytes.fromhex(token.read_text().strip())
         hello = struct.pack("<IHHQ", 0x52454249, 1, 64, int(SESSION)) + token_bytes + bytes(16)
@@ -379,7 +395,7 @@ def check_console(console: Path, root: Path, token: Path) -> None:
         check("targets[0]" in log.read_text(errors="replace"),
               "the console printed the empty target listing")
     except BaseException:
-        process.kill()
+        kill_and_wait(process)
         print(log.read_text(errors="replace"), file=sys.stderr)
         raise
     finally:
@@ -399,7 +415,7 @@ def main() -> int:
     verify = executable(build_dir, "reb-recording-verify")
     console = executable(build_dir, "reb-console")
 
-    with tempfile.TemporaryDirectory(prefix="reb-windows-e2e-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="reb-windows-e2e-", ignore_cleanup_errors=True) as temporary:
         root = Path(temporary)
         store = root / "store"
         store.mkdir()
@@ -444,7 +460,7 @@ def main() -> int:
             )
             code = broker_process.wait(timeout=30)
         except BaseException:
-            broker_process.kill()
+            kill_and_wait(broker_process)
             print(broker_log.read_text(errors="replace"), file=sys.stderr)
             raise
         check(code == 0, f"broker exited cleanly ({code})")
@@ -488,7 +504,7 @@ def main() -> int:
                 ]
             )
         except BaseException:
-            receiver_process.kill()
+            kill_and_wait(receiver_process)
             print(receiver_log.read_text(errors="replace"), file=sys.stderr)
             raise
         stop(receiver_process, receiver_log)
@@ -520,7 +536,7 @@ if __name__ == "__main__":
             raise
         # Surface the reason as an annotation: the automation maintaining
         # this branch cannot read Actions job logs.
-        for line in str(failure).splitlines()[-15:]:
+        for line in str(failure).splitlines()[-9:]:
             if line.strip():
                 escaped = line.replace("%", "%25").replace("\r", "%0D")
                 print(f"::error::e2e: {escaped[:900]}", flush=True)
