@@ -690,3 +690,39 @@ impl Recording {
         Ok(files)
     }
 }
+
+
+#[cfg(test)]
+mod positional_read_tests {
+    use super::read_exact_at;
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn positional_reads_do_not_change_the_shared_file_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("words.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(path).unwrap();
+        file.seek(SeekFrom::Start(7)).unwrap();
+
+        let mut bytes = [0u8; 4];
+        read_exact_at(&file, &mut bytes, 2).unwrap();
+
+        assert_eq!(&bytes, b"2345");
+        let mut cursor_bytes = [0u8; 2];
+        file.read_exact(&mut cursor_bytes).unwrap();
+        assert_eq!(&cursor_bytes, b"78");
+    }
+
+    #[test]
+    fn positional_reads_report_short_files_as_unexpected_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("short.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = File::open(path).unwrap();
+        let mut bytes = [0u8; 4];
+
+        let error = read_exact_at(&file, &mut bytes, 0).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}
