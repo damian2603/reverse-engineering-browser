@@ -23,11 +23,11 @@ bool ParseManifestRecord(std::string_view line,
                          std::uint64_t& artifact_id,
                          std::uint64_t& session_id);
 inline constexpr std::uint64_t kUnreadableManifest = std::numeric_limits<std::uint64_t>::max();
-std::uint64_t CompleteManifestBytes(int descriptor, std::uint64_t size) noexcept;
-bool TruncateManifest(int directory, std::uint64_t size) noexcept;
+std::uint64_t CompleteManifestBytes(const EvidenceFile& manifest, std::uint64_t size) noexcept;
+bool TruncateManifest(EvidenceNativeHandle directory, std::uint64_t size) noexcept;
 
 std::string StreamFileName(std::uint64_t artifact_id);
-[[nodiscard]] bool RemoveAbandonedStreamFiles(int directory, std::uint64_t& removed);
+[[nodiscard]] bool RemoveAbandonedStreamFiles(EvidenceNativeHandle directory, std::uint64_t& removed);
 
 }  // namespace artifact_detail
 

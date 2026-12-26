@@ -1,8 +1,5 @@
 #include "reb/artifact.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -415,13 +412,13 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
   const int directory = evidence_guard_.Directory();
   const std::string temporary_name = StreamFileName(header.artifact_id);
   EvidenceFile temporary;
-  temporary.Open(EvidenceGuard::OpenFile(directory, temporary_name, O_WRONLY | O_CREAT | O_EXCL),
+  temporary.Open(EvidenceGuard::OpenFile(directory, temporary_name, EvidenceOpenMode::kWriteCreateExclusive),
                  true);
   if (!temporary) {
     return RejectFrame(stream, 0, header.content_size, ArtifactReceiveStatus::kIoError,
                        "Unable to create safe temporary artifact file");
   }
-  const auto remove_temporary = [&] { return unlinkat(directory, temporary_name.c_str(), 0) == 0; };
+  const auto remove_temporary = [&] { return EvidenceGuard::RemoveFile(directory, temporary_name); };
   if (open) {
     stream_position_ = ArtifactStreamPosition::kFrameBoundary;
     temporary.close();
@@ -470,7 +467,7 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
   // starts here.
   stream_position_ = ArtifactStreamPosition::kFrameBoundary;
   temporary.flush();
-  if (!temporary || fsync(temporary.Descriptor()) != 0) {
+  if (!temporary || !temporary.Flush(false)) {
     temporary.close();
     remove_temporary();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably flush artifact content");
@@ -505,28 +502,28 @@ std::uint64_t ArtifactReceiver::ManifestBytes() const noexcept {
   return manifest_bytes_;
 }
 
-int ArtifactReceiver::StoreDirectoryDescriptor() const noexcept {
+EvidenceNativeHandle ArtifactReceiver::StoreDirectoryDescriptor() const noexcept {
   return evidence_guard_.Directory();
 }
 
 bool ArtifactReceiver::SyncStore(const bool full) noexcept {
-  const auto sync = [full](const int descriptor) {
-#if defined(F_FULLFSYNC)
-    if (full && fcntl(descriptor, F_FULLFSYNC) == 0) {
-      return true;
-    }
-#endif
-    static_cast<void>(full);
-    return fsync(descriptor) == 0;
-  };
-  const int manifest =
-      EvidenceGuard::OpenFile(evidence_guard_.Directory(), "manifest.jsonl", O_RDONLY);
-  bool synced = manifest < 0 ? errno == ENOENT : sync(manifest);
-  if (manifest >= 0) {
-    close(manifest);
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
+  bool synced = true;
+
+  EvidenceFileInfo manifest_info;
+  EvidenceFile manifest;
+  if (EvidenceGuard::InspectFile(directory, "manifest.jsonl", manifest_info)) {
+    manifest.Open(
+        EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kReadWrite), true);
+    synced = static_cast<bool>(manifest) && manifest.Flush(full);
+    manifest.close();
+    synced = synced && static_cast<bool>(manifest);
+  } else if (errno != ENOENT) {
+    synced = false;
   }
-  synced = sync(evidence_guard_.Directory()) && synced;
-  return sync(blob_directory_.Descriptor()) && synced;
+
+  return SyncEvidenceDirectory(directory) && SyncEvidenceDirectory(blob_directory_.Descriptor()) &&
+         synced;
 }
 
 std::uint64_t ArtifactReceiver::LastArtifactId() const noexcept {

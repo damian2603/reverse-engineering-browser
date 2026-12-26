@@ -295,7 +295,7 @@ class ArtifactReceiver final {
   [[nodiscard]] std::uint64_t ManifestBytes() const noexcept;
   // The descriptor of the pinned store directory that holds the evidence guard:
   // where the service keeps its own stop record. Valid for the receiver's life.
-  [[nodiscard]] int StoreDirectoryDescriptor() const noexcept;
+  [[nodiscard]] EvidenceNativeHandle StoreDirectoryDescriptor() const noexcept;
   // Writes the manifest, the store directory and the blobs directory to the
   // medium, with the drive's cache asked where the platform has F_FULLFSYNC.
   // For the end of a session, once. False when a sync failed.

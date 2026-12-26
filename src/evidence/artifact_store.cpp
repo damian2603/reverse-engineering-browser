@@ -1,10 +1,5 @@
 #include "reb/artifact.hpp"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
-
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -18,6 +13,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "artifact_internal.hpp"
 
@@ -106,65 +102,50 @@ ArtifactReceiver::ArtifactReceiver(std::filesystem::path store_directory,
   if (!evidence_guard_.Acquire(store_directory_, "evidence.reb-lock-v1")) {
     throw std::runtime_error("Artifact store is busy or has an unsupported evidence guard");
   }
-  const int directory = evidence_guard_.Directory();
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
   if (!RemoveAbandonedStreamFiles(directory, removed_stream_files_)) {
     throw std::runtime_error("Unable to remove partial artifact stream files");
   }
   if (!blob_directory_.Open(directory, "blobs")) {
     throw std::runtime_error("Unable to open safe artifact blob directory");
   }
-  const int iterator_descriptor = dup(blob_directory_.Descriptor());
-  DIR* const entries = iterator_descriptor < 0 ? nullptr : fdopendir(iterator_descriptor);
-  if (!entries) {
-    if (iterator_descriptor >= 0) {
-      close(iterator_descriptor);
-    }
+
+  std::vector<std::string> blob_names;
+  if (!EvidenceGuard::EnumerateFiles(blob_directory_.Descriptor(), blob_names)) {
     throw std::runtime_error("Unable to inspect artifact blob directory");
   }
   bool valid_blobs = true;
-  while (true) {
-    errno = 0;
-    const auto* entry = readdir(entries);
-    if (!entry) {
-      valid_blobs = errno == 0;
-      break;
-    }
-    const std::string name(entry->d_name);
+  for (const std::string& name : blob_names) {
     if (!name.ends_with(".bin")) {
       continue;
     }
-    struct stat metadata {};
-    if (fstatat(blob_directory_.Descriptor(), name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !EvidenceGuard::SafeFile(metadata) || metadata.st_size < 0 ||
-        static_cast<std::uint64_t>(metadata.st_size) >
-            std::numeric_limits<std::uint64_t>::max() - stored_bytes_) {
+    EvidenceFileInfo metadata;
+    if (!EvidenceGuard::InspectFile(blob_directory_.Descriptor(), name, metadata) ||
+        metadata.size > std::numeric_limits<std::uint64_t>::max() - stored_bytes_) {
       valid_blobs = false;
       break;
     }
-    stored_bytes_ += static_cast<std::uint64_t>(metadata.st_size);
+    stored_bytes_ += metadata.size;
   }
-  closedir(entries);
   if (!valid_blobs) {
     throw std::runtime_error("Existing artifact blobs are unsafe");
   }
-  struct stat metadata {};
-  if (fstatat(directory, "manifest.jsonl", &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+
+  EvidenceFileInfo manifest_metadata;
+  if (!EvidenceGuard::InspectFile(directory, "manifest.jsonl", manifest_metadata)) {
     if (errno == ENOENT) {
       return;
     }
     throw std::runtime_error("Unable to inspect artifact manifest");
   }
-  if (!EvidenceGuard::SafeFile(metadata) || metadata.st_size < 0) {
-    throw std::runtime_error("Existing artifact manifest is unsafe");
-  }
-  manifest_bytes_ = static_cast<std::uint64_t>(metadata.st_size);
+  manifest_bytes_ = manifest_metadata.size;
   EvidenceFile manifest;
-  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", O_RDONLY), false);
+  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kReadOnly),
+                false);
   if (!manifest) {
     throw std::runtime_error("Unable to read safe artifact manifest");
   }
-  const std::uint64_t complete_bytes =
-      CompleteManifestBytes(manifest.Descriptor(), manifest_bytes_);
+  const std::uint64_t complete_bytes = CompleteManifestBytes(manifest, manifest_bytes_);
   if (complete_bytes == kUnreadableManifest) {
     throw std::runtime_error("Unable to inspect the end of the artifact manifest");
   }
@@ -179,7 +160,16 @@ ArtifactReceiver::ArtifactReceiver(std::filesystem::path store_directory,
     recovered_manifest_bytes_ = manifest_bytes_ - complete_bytes;
     manifest_bytes_ = complete_bytes;
   }
-  std::string line;
+  manifest.close();
+  if (!manifest) {
+    throw std::runtime_error("Unable to close the inspected artifact manifest");
+  }
+  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kReadOnly),
+                false);
+  if (!manifest) {
+    throw std::runtime_error("Unable to reopen the artifact manifest");
+  }
+    std::string line;
   while (std::getline(manifest, line)) {
     std::uint64_t artifact_id = 0;
     std::uint64_t session_id = 0;
@@ -201,46 +191,48 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
                                                 const std::string& temporary_name,
                                                 const std::array<std::uint8_t, 32>& digest,
                                                 const ArtifactCompletion completion) {
-  const int directory = evidence_guard_.Directory();
-  const auto remove_temporary = [&] { return unlinkat(directory, temporary_name.c_str(), 0) == 0; };
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
   if (store_state_ == StoreState::kFailed) {
-    remove_temporary();
+    static_cast<void>(EvidenceGuard::RemoveFile(directory, temporary_name));
     return Reject(ArtifactReceiveStatus::kIoError,
                   "Artifact store stopped accepting after an unrecoverable manifest failure");
   }
   const std::string digest_hex = DigestHex(digest);
   const std::string blob_name = digest_hex + ".bin";
   bool blob_created = false;
-  if (linkat(directory, temporary_name.c_str(), blob_directory_.Descriptor(), blob_name.c_str(),
-             0) != 0) {
-    if (errno != EEXIST) {
-      remove_temporary();
+  if (!EvidenceGuard::PublishFileNoReplace(directory, temporary_name,
+                                           blob_directory_.Descriptor(), blob_name)) {
+    const int publish_error = errno;
+    if (publish_error != EEXIST) {
+      static_cast<void>(EvidenceGuard::RemoveFile(directory, temporary_name));
+      errno = publish_error;
       return Reject(ArtifactReceiveStatus::kIoError, "Unable to commit artifact blob");
     }
-    const int existing = EvidenceGuard::OpenFile(blob_directory_.Descriptor(), blob_name, O_RDONLY);
-    if (existing < 0) {
-      remove_temporary();
+    EvidenceFile existing;
+    existing.Open(EvidenceGuard::OpenFile(blob_directory_.Descriptor(), blob_name,
+                                          EvidenceOpenMode::kReadOnly), false);
+    if (!existing) {
+      static_cast<void>(EvidenceGuard::RemoveFile(directory, temporary_name));
       return Reject(ArtifactReceiveStatus::kIoError, "Existing artifact blob is unsafe");
     }
-    close(existing);
+    existing.close();
+    if (!existing || !EvidenceGuard::RemoveFile(directory, temporary_name)) {
+      return Reject(ArtifactReceiveStatus::kIoError, "Unable to retire temporary artifact file");
+    }
   } else {
-    // The blob is on disk from here, so it counts until it is retired again.
+    // The blob is durably published and the temporary name is retired.
     blob_created = true;
     stored_bytes_ += header.content_size;
   }
-  // Removes a blob this frame created while no manifest record names it. A
-  // blob that cannot be removed stays counted, as a restart would count it.
+
   const auto retire_blob = [&] {
-    if (blob_created && unlinkat(blob_directory_.Descriptor(), blob_name.c_str(), 0) == 0) {
+    if (blob_created && EvidenceGuard::RemoveFile(blob_directory_.Descriptor(), blob_name)) {
       stored_bytes_ -= header.content_size;
-      static_cast<void>(fsync(blob_directory_.Descriptor()));
+      static_cast<void>(SyncEvidenceDirectory(blob_directory_.Descriptor()));
     }
   };
-  if (!remove_temporary()) {
-    retire_blob();
-    return Reject(ArtifactReceiveStatus::kIoError, "Unable to retire temporary artifact link");
-  }
-  if (fsync(blob_directory_.Descriptor()) != 0 || fsync(directory) != 0) {
+  if (!SyncEvidenceDirectory(blob_directory_.Descriptor()) ||
+      !SyncEvidenceDirectory(directory)) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably commit artifact directories");
   }
@@ -266,15 +258,14 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   const std::string manifest_line = manifest_entry.str();
 
   EvidenceFile manifest;
-  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", O_WRONLY | O_APPEND | O_CREAT),
+  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kWriteAppend),
                 true);
   if (!manifest) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to open safe artifact manifest");
   }
-  struct stat manifest_metadata {};
-  if (fstat(manifest.Descriptor(), &manifest_metadata) != 0 ||
-      static_cast<std::uint64_t>(manifest_metadata.st_size) != manifest_bytes_) {
+  std::uint64_t manifest_size = 0;
+  if (!manifest.Size(manifest_size) || manifest_size != manifest_bytes_) {
     // Appending after bytes this receiver did not write would hide them behind
     // an acknowledged record.
     manifest.close();
@@ -285,9 +276,9 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   }
   manifest << manifest_line;
   manifest.flush();
-  bool durable = static_cast<bool>(manifest) && fsync(manifest.Descriptor()) == 0;
+  bool durable = static_cast<bool>(manifest) && manifest.Flush(false);
   manifest.close();
-  durable = durable && static_cast<bool>(manifest) && fsync(directory) == 0;
+  durable = durable && static_cast<bool>(manifest) && SyncEvidenceDirectory(directory);
   if (!durable) {
     // Nothing is acknowledged yet, so remove whatever part of the record
     // reached the file. Only then may the blob it names be retired.
@@ -314,17 +305,11 @@ const char* ArtifactReceiver::DiskReserveRefusal(const std::uint64_t bytes,
   // Read at every admission rather than cached: fstatvfs costs well under a
   // microsecond, about 1% of hashing and writing one 64 KiB frame, and each
   // reading also counts what other writers on the volume used since the last.
-  struct statvfs volume {};
-  if (fstatvfs(evidence_guard_.Directory(), &volume) != 0) {
+  std::uint64_t available = 0;
+  if (!EvidenceGuard::AvailableBytes(evidence_guard_.Directory(), available)) {
     status = ArtifactReceiveStatus::kIoError;
     return "Unable to read the free space of the artifact store's volume";
   }
-  // Blocks available to this user, so a root-only reserve never counts.
-  const std::uint64_t blocks = volume.f_bavail;
-  const std::uint64_t block_size = volume.f_frsize;
-  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
-  const std::uint64_t available =
-      block_size != 0 && blocks > kMax / block_size ? kMax : blocks * block_size;
   if (available >= limits_.disk_reserve_bytes && bytes <= available - limits_.disk_reserve_bytes) {
     return nullptr;
   }

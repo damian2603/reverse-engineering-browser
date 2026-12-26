@@ -1,8 +1,5 @@
 #include "artifact_internal.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -233,14 +230,15 @@ bool ParseManifestRecord(const std::string_view line,
 
 // Returns the length of the manifest prefix that ends in a newline: `size`
 // when the final record is complete, or the end of the last complete record.
-std::uint64_t CompleteManifestBytes(const int descriptor, const std::uint64_t size) noexcept {
+std::uint64_t CompleteManifestBytes(const EvidenceFile& manifest,
+                                    const std::uint64_t size) noexcept {
   std::array<char, 4096> buffer{};
   std::uint64_t end = size;
   while (end > 0) {
     const std::uint64_t begin = end > buffer.size() ? end - buffer.size() : 0;
     const auto count = static_cast<std::size_t>(end - begin);
-    if (pread(descriptor, buffer.data(), count, static_cast<off_t>(begin)) !=
-        static_cast<ssize_t>(count)) {
+    const std::span<std::byte> output(reinterpret_cast<std::byte*>(buffer.data()), count);
+    if (!manifest.ReadAt(output, begin)) {
       return kUnreadableManifest;
     }
     for (std::size_t index = count; index > 0; --index) {
@@ -253,16 +251,18 @@ std::uint64_t CompleteManifestBytes(const int descriptor, const std::uint64_t si
   return 0;
 }
 
-// Shortens the manifest to `size` bytes, durably. Opens its own descriptor so
-// no buffered stream can write pending bytes back after the cut.
-bool TruncateManifest(const int directory, const std::uint64_t size) noexcept {
-  const int descriptor = EvidenceGuard::OpenFile(directory, "manifest.jsonl", O_WRONLY);
-  if (descriptor < 0) {
+// Shortens the manifest to `size` bytes, durably. Opens a separate file
+// object so no buffered stream can write pending bytes back after the cut.
+bool TruncateManifest(const EvidenceNativeHandle directory, const std::uint64_t size) noexcept {
+  EvidenceFile manifest;
+  manifest.Open(EvidenceGuard::OpenFile(directory, "manifest.jsonl", EvidenceOpenMode::kReadWrite),
+                true);
+  if (!manifest) {
     return false;
   }
-  const bool truncated =
-      ftruncate(descriptor, static_cast<off_t>(size)) == 0 && fsync(descriptor) == 0;
-  return close(descriptor) == 0 && truncated;
+  const bool truncated = manifest.Truncate(size) && manifest.Flush(false);
+  manifest.close();
+  return truncated && static_cast<bool>(manifest);
 }
 
 }  // namespace artifact_detail

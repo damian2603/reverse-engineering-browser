@@ -1,9 +1,5 @@
 #include "reb/artifact.hpp"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -47,39 +43,21 @@ namespace {
 // is exclusive, so none can belong to a live stream. They sit outside the
 // manifest and the byte limit, and a request or response body is sensitive, so
 // they must not outlive the session that wrote them.
-[[nodiscard]] bool RemoveAbandonedStreamFiles(const int directory, std::uint64_t& removed) {
-  const int iterator_descriptor = dup(directory);
-  DIR* const entries = iterator_descriptor < 0 ? nullptr : fdopendir(iterator_descriptor);
-  if (!entries) {
-    if (iterator_descriptor >= 0) {
-      close(iterator_descriptor);
-    }
+[[nodiscard]] bool RemoveAbandonedStreamFiles(const EvidenceNativeHandle directory,
+                                                std::uint64_t& removed) {
+  std::vector<std::string> names;
+  if (!EvidenceGuard::EnumerateFiles(directory, names)) {
     return false;
   }
-  rewinddir(entries);
-  std::vector<std::string> names;
-  bool valid = true;
-  while (true) {
-    errno = 0;
-    const auto* entry = readdir(entries);
-    if (!entry) {
-      valid = errno == 0;
-      break;
-    }
-    if (IsStreamFileName(entry->d_name)) {
-      names.emplace_back(entry->d_name);
-    }
-  }
-  rewinddir(entries);
-  closedir(entries);
   for (const std::string& name : names) {
-    if (unlinkat(directory, name.c_str(), 0) != 0) {
-      valid = false;
-      break;
+    if (IsStreamFileName(name)) {
+      if (!EvidenceGuard::RemoveFile(directory, name)) {
+        return false;
+      }
+      ++removed;
     }
-    ++removed;
   }
-  return valid;
+  return true;
 }
 
 }  // namespace artifact_detail
@@ -158,17 +136,19 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveStreamFrame(std::istream& stream,
     return Reject(ArtifactReceiveStatus::kInvalid, "Truncated artifact stream data");
   }
   stream_position_ = ArtifactStreamPosition::kFrameBoundary;
-  const int descriptor = EvidenceGuard::OpenFile(evidence_guard_.Directory(), open.temporary_name,
-                                                 O_WRONLY | O_APPEND);
-  std::size_t written = 0;
-  while (descriptor >= 0 && written < frame.data_size) {
-    const ssize_t count = write(descriptor, buffer.data() + written, frame.data_size - written);
-    if (count <= 0 && errno != EINTR) {
-      break;
-    }
-    written += count > 0 ? static_cast<std::size_t>(count) : 0;
+  EvidenceFile chunk;
+  chunk.Open(EvidenceGuard::OpenFile(evidence_guard_.Directory(), open.temporary_name,
+                                     EvidenceOpenMode::kWriteAppend), true);
+  if (!chunk) {
+    DropStream(frame.artifact_id);
+    return Reject(ArtifactReceiveStatus::kIoError, "Unable to open artifact stream data file");
   }
-  if (descriptor < 0 || close(descriptor) != 0 || written != frame.data_size) {
+  chunk.write(reinterpret_cast<const char*>(buffer.data()),
+              static_cast<std::streamsize>(frame.data_size));
+  chunk.flush();
+  const bool write_ok = static_cast<bool>(chunk);
+  chunk.close();
+  if (!write_ok || !chunk) {
     DropStream(frame.artifact_id);
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to write artifact stream data");
   }
@@ -200,9 +180,9 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
   const int directory = evidence_guard_.Directory();
   const std::string snapshot_name = StreamFileName(snapshot_id);
   EvidenceFile source;
-  source.Open(EvidenceGuard::OpenFile(directory, open.temporary_name, O_RDONLY), false);
+  source.Open(EvidenceGuard::OpenFile(directory, open.temporary_name, EvidenceOpenMode::kReadOnly), false);
   EvidenceFile copy;
-  copy.Open(EvidenceGuard::OpenFile(directory, snapshot_name, O_WRONLY | O_CREAT | O_EXCL), true);
+  copy.Open(EvidenceGuard::OpenFile(directory, snapshot_name, EvidenceOpenMode::kWriteCreateExclusive), true);
   bool copied = static_cast<bool>(source) && static_cast<bool>(copy);
   std::array<char, 64 * 1024> buffer{};
   for (std::uint64_t remaining = open.size; copied && remaining > 0;) {
@@ -215,11 +195,11 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
     remaining -= static_cast<std::uint64_t>(requested);
   }
   copy.flush();
-  copied = copied && static_cast<bool>(copy) && fsync(copy.Descriptor()) == 0;
+  copied = copied && static_cast<bool>(copy) && copy.Flush(false);
   copy.close();
   source.close();
   if (!copied || !copy) {
-    static_cast<void>(unlinkat(directory, snapshot_name.c_str(), 0));
+    static_cast<void>(EvidenceGuard::RemoveFile(directory, snapshot_name));
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to copy artifact checkpoint");
   }
   ArtifactHeader header = open.header;
@@ -252,13 +232,13 @@ ArtifactReceiveStatus ArtifactReceiver::End(const std::uint64_t artifact_id,
     DropStream(artifact_id);
     return Reject(ArtifactReceiveStatus::kInvalid, "Invalid artifact stream end");
   }
-  const int directory = evidence_guard_.Directory();
-  const int descriptor = EvidenceGuard::OpenFile(directory, open.temporary_name, O_RDONLY);
-  const bool durable = descriptor >= 0 && fsync(descriptor) == 0;
-  if (descriptor >= 0) {
-    close(descriptor);
-  }
-  if (!durable) {
+  const EvidenceNativeHandle directory = evidence_guard_.Directory();
+  EvidenceFile durable_file;
+  durable_file.Open(EvidenceGuard::OpenFile(directory, open.temporary_name,
+                                            EvidenceOpenMode::kReadWrite), true);
+  const bool durable = static_cast<bool>(durable_file) && durable_file.Flush(false);
+  durable_file.close();
+  if (!durable || !durable_file) {
     DropStream(artifact_id);
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably flush artifact stream");
   }
@@ -278,7 +258,7 @@ void ArtifactReceiver::DropStream(const std::uint64_t artifact_id) noexcept {
     return;
   }
   static_cast<void>(
-      unlinkat(evidence_guard_.Directory(), found->second->temporary_name.c_str(), 0));
+      EvidenceGuard::RemoveFile(evidence_guard_.Directory(), found->second->temporary_name));
   streams_.erase(found);
 }
 
@@ -292,10 +272,15 @@ void ArtifactReceiver::AbortStream(const std::uint64_t artifact_id,
   bool stored = false;
   if (reason == ArtifactStreamAbortReason::kAlreadyStored && open.size != 0) {
     Sha256 bytes = open.sha256;
-    const int blob = EvidenceGuard::OpenFile(blob_directory_.Descriptor(),
-                                             DigestHex(bytes.Final()) + ".bin", O_RDONLY);
-    stored = blob >= 0;
-    if (stored) {
+    EvidenceFile blob;
+    blob.Open(EvidenceGuard::OpenFile(blob_directory_.Descriptor(),
+                                      DigestHex(bytes.Final()) + ".bin",
+                                      EvidenceOpenMode::kReadOnly), false);
+    stored = static_cast<bool>(blob);
+    blob.close();
+    stored = stored && static_cast<bool>(blob);
+  }
+  if (stored) {
       close(blob);
     }
   }
