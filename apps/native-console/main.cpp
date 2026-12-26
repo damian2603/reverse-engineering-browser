@@ -1,9 +1,20 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include "reb/local_ipc.hpp"
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +36,7 @@
 
 namespace {
 
+#if !defined(_WIN32)
 class Descriptor final {
  public:
   explicit Descriptor(int value = -1) noexcept : value_(value) {}
@@ -39,6 +51,112 @@ class Descriptor final {
  private:
   int value_;
 };
+using ConsoleConnection = int;
+#else
+using ConsoleConnection = reb::LocalIpcConnection;
+
+std::uint32_t TimeoutMilliseconds(const reb::NativeConsoleDeadline deadline) noexcept {
+  if (deadline == reb::NativeConsoleDeadline::max()) {
+    return UINT32_MAX;
+  }
+  const auto remaining = deadline - std::chrono::steady_clock::now();
+  if (remaining <= decltype(remaining)::zero()) {
+    return 0;
+  }
+  const auto millis = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+  return static_cast<std::uint32_t>(
+      std::min<std::int64_t>(millis, std::numeric_limits<std::uint32_t>::max() - 1ULL));
+}
+
+bool NativeConsoleRead(ConsoleConnection& connection,
+                       std::span<std::byte> bytes,
+                       const reb::NativeConsoleDeadline deadline) noexcept {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    std::string error;
+    std::size_t received = 0;
+    const auto result = connection.ReadSome(bytes.subspan(offset), received,
+                                             TimeoutMilliseconds(deadline), error);
+    if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
+      return false;
+    }
+    offset += received;
+  }
+  return true;
+}
+
+bool NativeConsoleRead(ConsoleConnection& connection,
+                       std::span<std::byte> bytes,
+                       const std::chrono::milliseconds stall) noexcept {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto deadline = std::chrono::steady_clock::now() + stall;
+    std::string error;
+    std::size_t received = 0;
+    const auto result = connection.ReadSome(bytes.subspan(offset), received,
+                                             TimeoutMilliseconds(deadline), error);
+    if (result != reb::LocalIpcIoResult::kComplete || received == 0) {
+      return false;
+    }
+    offset += received;
+  }
+  return true;
+}
+
+bool NativeConsoleWrite(ConsoleConnection& connection,
+                        std::span<const std::byte> bytes,
+                        const std::chrono::milliseconds stall) noexcept {
+  // Bound each transfer chunk independently: a large record may take longer
+  // than the stall interval overall, but every chunk must make progress.
+  constexpr std::size_t kChunkBytes = 64U * 1024U;
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
+    std::string error;
+    if (!connection.WriteExact(chunk, static_cast<std::uint32_t>(stall.count()), error)) {
+      return false;
+    }
+    offset += chunk.size();
+  }
+  return true;
+}
+
+bool NativeConsoleWrite(ConsoleConnection& connection,
+                        std::span<const std::byte> bytes,
+                        const reb::NativeConsoleDeadline deadline) noexcept {
+  constexpr std::size_t kChunkBytes = 64U * 1024U;
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto chunk = bytes.subspan(offset, std::min(kChunkBytes, bytes.size() - offset));
+    std::string error;
+    if (!connection.WriteExact(chunk, TimeoutMilliseconds(deadline), error)) {
+      return false;
+    }
+    offset += chunk.size();
+  }
+  return true;
+}
+
+void NativeConsoleWidenBuffers(ConsoleConnection&) noexcept {}
+
+bool NativeConsoleReadPayload(ConsoleConnection& connection,
+                              const std::size_t bytes,
+                              const std::chrono::milliseconds stall,
+                              std::string& out) {
+  constexpr std::size_t kFirstStep = 1U << 20;
+  out.clear();
+  while (out.size() < bytes) {
+    const std::size_t offset = out.size();
+    out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
+    if (!NativeConsoleRead(connection,
+                           std::as_writable_bytes(std::span(out).subspan(offset)), stall)) {
+      out.clear();
+      return false;
+    }
+  }
+  return true;
+}
+#endif
 
 std::string Quote(std::string_view value) {
   std::string result = "\"";
@@ -91,6 +209,7 @@ bool Number(std::string_view text, std::uint64_t& value) {
   return error == std::errc{} && end == text.data() + text.size() && value != 0;
 }
 
+#if !defined(_WIN32)
 bool PrivateDirectory(const std::string& socket) {
   const auto slash = socket.rfind('/');
   if (slash == std::string::npos || socket.empty() || socket.front() != '/')
@@ -150,6 +269,7 @@ bool SameUser(int socket) {
          credentials.uid == geteuid();
 #endif
 }
+#endif  // !defined(_WIN32)
 
 const char* StatusName(reb::NativeConsoleStatus status) {
   constexpr std::array names{"OK",        "MALFORMED", "STALE_TARGET", "FORBIDDEN",
@@ -169,7 +289,7 @@ constexpr std::chrono::milliseconds kStall(reb::kNativeConsoleTransferMillis);
 
 class Console final {
  public:
-  explicit Console(int socket) : socket_(socket) {}
+  explicit Console(ConsoleConnection& socket) : socket_(socket) {}
   int ExitCode() const noexcept { return exit_code_; }
   bool Targets() {
     reb::NativeConsoleRequest request;
@@ -282,7 +402,7 @@ class Console final {
     Error("PROTOCOL_ERROR", message, "Restart with make native-console REB_BRAVE_BINARY=<binary>");
     return false;
   }
-  const int socket_;
+  ConsoleConnection& socket_;
   int exit_code_ = 0;
   std::uint64_t next_request_ = 1;
   std::uint64_t selected_ = 0;
@@ -306,6 +426,7 @@ void Help() {
 // Blocking reads of the owner's pipe. A pipe is not a socket, so this does not
 // share NativeConsoleRead. False on EOF or error; `*eof` reports a clean EOF
 // before the first byte.
+#if !defined(_WIN32)
 bool ReadInput(std::span<std::byte> bytes, bool* eof = nullptr) {
   const std::size_t wanted = bytes.size();
   while (!bytes.empty()) {
@@ -322,6 +443,29 @@ bool ReadInput(std::span<std::byte> bytes, bool* eof = nullptr) {
   }
   return true;
 }
+#else
+bool ReadInput(std::span<std::byte> bytes, bool* eof = nullptr) {
+  const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  const std::size_t wanted = bytes.size();
+  while (!bytes.empty()) {
+    const DWORD requested = static_cast<DWORD>(
+        std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
+    DWORD received = 0;
+    if (!ReadFile(input, bytes.data(), requested, &received, nullptr)) {
+      if (eof)
+        *eof = bytes.size() == wanted;
+      return false;
+    }
+    if (received == 0) {
+      if (eof)
+        *eof = bytes.size() == wanted;
+      return false;
+    }
+    bytes = bytes.subspan(received);
+  }
+  return true;
+}
+#endif
 
 // Reads a `bytes`-long payload from the owner's pipe into `out`, which grows
 // with the bytes that actually arrived.
@@ -337,6 +481,7 @@ bool ReadInputPayload(std::size_t bytes, std::string& out) {
   return true;
 }
 
+#if !defined(_WIN32)
 bool WriteOutput(std::span<const std::byte> bytes) {
   while (!bytes.empty()) {
     const ssize_t count = write(STDOUT_FILENO, bytes.data(), bytes.size());
@@ -347,12 +492,28 @@ bool WriteOutput(std::span<const std::byte> bytes) {
   }
   return true;
 }
+#else
+bool WriteOutput(std::span<const std::byte> bytes) {
+  const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+  while (!bytes.empty()) {
+    const DWORD requested = static_cast<DWORD>(
+        std::min<std::size_t>(bytes.size(), std::numeric_limits<DWORD>::max()));
+    DWORD written = 0;
+    if (!WriteFile(output, bytes.data(), requested, &written, nullptr) || written == 0) {
+      return false;
+    }
+    bytes = bytes.subspan(written);
+  }
+  return true;
+}
+#endif
 
 // Forwards the owner's records verbatim. A command runs as long as it runs:
 // while it is in flight the only record the owner may send is a Stop naming
 // it, which is forwarded at once, and the command's own answer still follows.
 // Nothing here times a command out.
-int Bridge(int socket) {
+#if !defined(_WIN32)
+int Bridge(ConsoleConnection& socket) {
   std::string buffer;
   std::uint64_t previous = 0;
   for (;;) {
@@ -412,10 +573,125 @@ int Bridge(int socket) {
       return 0;
   }
 }
+#else
+bool CheckOwnerStop(ConsoleConnection& connection,
+                    const std::uint64_t request_id,
+                    bool& owner_open) {
+  if (!owner_open) {
+    return true;
+  }
+  const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD available = 0;
+  if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) {
+    owner_open = false;
+    return true;
+  }
+  if (available < sizeof(reb::NativeConsoleRequest)) {
+    return true;
+  }
+  reb::NativeConsoleRequest stop;
+  bool eof = false;
+  if (!ReadInput(reb::NativeConsoleBytes(stop), &eof)) {
+    owner_open = false;
+    return eof;
+  }
+  if (!reb::IsNativeConsoleRequest(stop) ||
+      stop.operation != reb::NativeConsoleOperation::kStop || stop.request_id != request_id) {
+    return false;
+  }
+  return NativeConsoleWrite(connection, reb::NativeConsoleBytes(stop), kStall);
+}
+
+bool BridgeReadExact(ConsoleConnection& connection,
+                     std::span<std::byte> output,
+                     const std::uint64_t request_id,
+                     bool& owner_open) {
+  std::size_t offset = 0;
+  while (offset < output.size()) {
+    std::string error;
+    std::size_t received = 0;
+    const auto result = connection.ReadSome(output.subspan(offset), received, 50, error);
+    if (result == reb::LocalIpcIoResult::kComplete && received > 0) {
+      offset += received;
+      continue;
+    }
+    if (result == reb::LocalIpcIoResult::kTimedOut) {
+      if (!CheckOwnerStop(connection, request_id, owner_open)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool BridgeReadPayload(ConsoleConnection& connection,
+                       const std::size_t bytes,
+                       const std::uint64_t request_id,
+                       bool& owner_open,
+                       std::string& out) {
+  constexpr std::size_t kFirstStep = 1U << 20;
+  out.clear();
+  while (out.size() < bytes) {
+    const std::size_t offset = out.size();
+    out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
+    if (!BridgeReadExact(connection,
+                         std::as_writable_bytes(std::span(out).subspan(offset)),
+                         request_id, owner_open)) {
+      out.clear();
+      return false;
+    }
+  }
+  return true;
+}
+
+int Bridge(ConsoleConnection& connection) {
+  std::string buffer;
+  std::uint64_t previous = 0;
+  for (;;) {
+    reb::NativeConsoleRequest request;
+    bool eof = false;
+    if (!ReadInput(reb::NativeConsoleBytes(request), &eof)) {
+      return eof ? 0 : 1;
+    }
+    if (!reb::IsNativeConsoleRequest(request)) {
+      return 1;
+    }
+    if (request.operation == reb::NativeConsoleOperation::kStop) {
+      if (request.request_id != previous) {
+        return 1;
+      }
+      continue;
+    }
+    if (request.request_id <= previous || !ReadInputPayload(request.source_bytes, buffer)) {
+      return 1;
+    }
+    previous = request.request_id;
+    if (!NativeConsoleWrite(connection, reb::NativeConsoleBytes(request), kStall) ||
+        !NativeConsoleWrite(connection, std::as_bytes(std::span(buffer)), kStall)) {
+      return 1;
+    }
+    bool owner_open = true;
+    reb::NativeConsoleResponse response;
+    if (!BridgeReadExact(connection, reb::NativeConsoleBytes(response), previous, owner_open) ||
+        !reb::IsNativeConsoleResponseFor(response, request) ||
+        !BridgeReadPayload(connection, response.payload_bytes, previous, owner_open, buffer) ||
+        !WriteOutput(reb::NativeConsoleBytes(std::as_const(response))) ||
+        !WriteOutput(std::as_bytes(std::span(buffer)))) {
+      return 1;
+    }
+    if (!owner_open) {
+      return 0;
+    }
+  }
+}
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
   std::string socket_path;
   std::string token_path;
   std::uint64_t session = 0;
@@ -460,7 +736,120 @@ int main(int argc, char** argv) {
   }
   if (bridge && interactive)
     return Error("USAGE", "--bridge and --repl cannot be combined", "Choose one console mode", 2);
-  sockaddr_un address{};
+  reb::LocalIpcToken token{};
+  std::string error;
+  if (!session || socket_path.empty() || token_path.empty() ||
+      !reb::LoadLocalIpcToken(token_path, token, error)) {
+    return Error("CONFIGURATION",
+                 "A local Named Pipe endpoint and private token file are required",
+                 "Start a new disposable native-console session", 2);
+  }
+  reb::LocalIpcListener listener;
+  if (!reb::LocalIpcListener::Listen(socket_path, listener, error)) {
+    return Error("LISTEN_FAILED", error, "Restart with a new disposable session endpoint");
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  reb::LocalIpcConnection connection;
+  std::uint32_t client_pid = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto result = listener.Accept(250, connection, error);
+    if (result == reb::LocalIpcIoResult::kTimedOut) {
+      continue;
+    }
+    if (result != reb::LocalIpcIoResult::kComplete) {
+      return Error("LISTEN_FAILED", error, "Restart with a new disposable session endpoint");
+    }
+    const auto authenticated =
+        connection.Authenticate(token, session, client_pid, 1000, error);
+    if (authenticated == reb::LocalIpcIoResult::kComplete) {
+      break;
+    }
+    connection.Close();
+  }
+  if (!connection.valid()) {
+    return Error("CONNECTION_TIMEOUT",
+                 "The custom browser did not authenticate within 30 seconds",
+                 "Rebuild Brave with this integration and run a new native-console session");
+  }
+  std::cerr << "Native console connected. Commands can change the disposable page. "
+               "No CDP attachment.\n";
+  if (bridge) {
+    return Bridge(connection);
+  }
+  Console console(connection);
+  if (!console.Targets()) {
+    return 1;
+  }
+  std::string line;
+  std::string expression;
+  bool multiline = false;
+  int input_exit_code = 0;
+  for (;;) {
+    if (interactive) {
+      std::cerr << (multiline ? "... " : "js> ");
+      std::cerr.flush();
+    }
+    if (!std::getline(std::cin, line)) {
+      break;
+    }
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line == ":quit") {
+      break;
+    }
+    if (multiline) {
+      if (line == ":end") {
+        multiline = false;
+        if (!console.Evaluate(expression)) {
+          return 1;
+        }
+        expression.clear();
+        continue;
+      }
+      expression += line;
+      expression += '\n';
+      continue;
+    }
+    if (line == ":begin") {
+      multiline = true;
+      expression.clear();
+      continue;
+    }
+    if (line == ":targets") {
+      if (!console.Targets()) {
+        return 1;
+      }
+      continue;
+    }
+    if (line.starts_with(":use ")) {
+      console.Select(std::string_view(line).substr(5));
+      continue;
+    }
+    if (line == ":help") {
+      Help();
+      continue;
+    }
+    if (line.empty()) {
+      continue;
+    }
+    if (line.front() == ':') {
+      input_exit_code = 2;
+      Error("USAGE", "Unknown console command",
+            "Commands: :targets, :use <id>, :begin, :end, :quit, :help", 2);
+      continue;
+    }
+    if (!console.Evaluate(line)) {
+      return 1;
+    }
+  }
+  if (multiline) {
+    return Error("INCOMPLETE_INPUT", "Multiline input ended before :end",
+                 "Close multiline input with :end", 2);
+  }
+  return std::max(input_exit_code, console.ExitCode());
+#else
+  std::string socket_path;
   reb::NativeProbeLocalIpcToken token{};
   if (!session || !PrivateDirectory(socket_path) ||
       socket_path.size() >= sizeof(address.sun_path) || !LoadToken(token_path, token)) {
@@ -588,4 +977,5 @@ int main(int argc, char** argv) {
     return Error("INCOMPLETE_INPUT", "Multiline input ended before :end",
                  "Close multiline input with :end", 2);
   return std::max(input_exit_code, console.ExitCode());
+#endif
 }
