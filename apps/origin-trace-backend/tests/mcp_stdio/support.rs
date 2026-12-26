@@ -32,6 +32,7 @@ impl Server {
         Self::start_config(port, None, &[])
     }
     /// A backend that serves the pausing debugger through this peer socket.
+    #[cfg(unix)]
     pub(crate) fn start_with_debugger(socket: &std::path::Path) -> Self {
         Self::start_with_args(&[
             "--native-debugger-socket".into(),
