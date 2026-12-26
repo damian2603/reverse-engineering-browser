@@ -706,11 +706,16 @@ void CheckCompletions() {
 }
 
 int main() {
-  CheckFraming();
-  CheckManifestRollback();
-  CheckCanvasReopens();
-  CheckStreams();
-  CheckCompletions();
+  try {
+    CheckFraming();
+    CheckManifestRollback();
+    CheckCanvasReopens();
+    CheckStreams();
+    CheckCompletions();
+  } catch (const std::exception& error) {
+    std::cerr << "artifact_test: uncaught exception: " << error.what() << '\n';
+    return 1;
+  }
   if (failures != 0) {
     return 1;
   }
