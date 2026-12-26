@@ -50,6 +50,7 @@ if(MSVC AND REB_MSVC_DIAGNOSTIC)
   # configure passes REB_MSVC_DIAGNOSTIC=OFF so it cannot recurse. This
   # comes out once the windows-latest build is green again; do not
   # remove it on a compile-only pass, the build step must go green.
+  # Kept for the SEH fault-guard fix until that run confirms it.
   find_program(REB_DIAGNOSTIC_PYTHON NAMES python python3 py)
   if(REB_DIAGNOSTIC_PYTHON)
     execute_process(

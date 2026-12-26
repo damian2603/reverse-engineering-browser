@@ -13,13 +13,14 @@
 //
 // On Windows a mapped file cannot be truncated while a view of it exists, so
 // the same attack mostly fails in the page process instead. The guard is
-// still there, as a vectored exception handler: an in-page error or access
-// violation inside `Run` (a view whose backing file was cut by a route the
-// mapping did not block, a device error reading the ring) seals that one
-// stream as lost the same way, and a fault anywhere else continues the
-// search and ends the process as it would have. A genuine bug inside the
-// guarded copy is indistinguishable from a ring fault on either platform and
-// is treated as one; the guarded work is a bounded copy, so that trade is
+// still there, as structured exception handling around the guarded work: an
+// in-page error or access violation inside `Run` (a view whose backing file
+// was cut by a route the mapping did not block, a device error reading the
+// ring) seals that one stream as lost the same way, and a fault anywhere
+// else is not caught here and ends the process as it would have. A genuine
+// bug inside the guarded copy is indistinguishable from a ring fault on
+// either platform and is treated as one; the guarded work is a bounded
+// copy, so that trade is
 // the same one SIGSEGV already makes on POSIX.
 //
 // The recorder touches a ring only inside `FaultGuard::Run`. A fault in there
@@ -40,7 +41,6 @@
 //
 // Not for sanitizer builds, which own SIGSEGV and SIGBUS themselves.
 
-#include <setjmp.h>
 #include <type_traits>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -50,9 +50,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-
-#include <atomic>
 #else
+#include <setjmp.h>
 #include <signal.h>
 #endif
 
@@ -75,12 +74,11 @@ class FaultGuard final {
  public:
   // Routes a fault on a mapped ring to the guard of the thread that faulted.
   // Without one the fault is not ours: the default action runs, as before.
+  // On Windows there is nothing to install: the guard is the __try block in
+  // RunGuarded itself, scoped to the guarded work on its own thread.
   static void Install() noexcept {
 #if defined(_WIN32)
-    static std::atomic<bool> installed{false};
-    if (!installed.exchange(true)) {
-      AddVectoredExceptionHandler(1, &FaultGuard::OnFault);
-    }
+    // No process-wide handler to register; see RunGuarded.
 #else
     struct sigaction action {};
     action.sa_sigaction = &FaultGuard::OnFault;
@@ -103,10 +101,9 @@ class FaultGuard final {
 #endif
   template <typename Work>
   static bool Run(Work&& work) noexcept {
-    // The setjmp itself lives in RunGuarded, whose locals are all plain
-    // data, so no destructor is ever skipped by the jump back and MSVC's
-    // C4611 (setjmp interacting with C++ object destruction) does not
-    // apply. The rule above still binds `work`: its own locals get no
+    // The fault landing pad lives in RunGuarded, whose locals are all
+    // plain data, so no destructor is ever skipped on the fault path.
+    // The rule above still binds `work`: its own locals get no
     // destructors on the fault path either.
     using WorkObject = std::remove_cvref_t<Work>;
     return RunGuarded([](void* const context) noexcept { (*static_cast<WorkObject*>(context))(); },
@@ -117,20 +114,29 @@ class FaultGuard final {
 #endif
 
  private:
-  // Only plain-data locals live here, between the setjmp and a jump back
-  // to it, so the jump skips no destructor.
+#if defined(_WIN32)
+  // Only a ring fault is ours to absorb; anything else continues the
+  // search and the default action decides, as without the guard.
+  static int Filter(const DWORD code) noexcept {
+    return (code == EXCEPTION_IN_PAGE_ERROR || code == EXCEPTION_ACCESS_VIOLATION)
+               ? EXCEPTION_EXECUTE_HANDLER
+               : EXCEPTION_CONTINUE_SEARCH;
+  }
+#endif
+
+  // Only plain-data locals live here, so the fault path skips no
+  // destructor (and MSVC's C2712 stays away from the __try block). SEH
+  // rather than setjmp/longjmp on Windows: MSVC warns C4611 on setjmp
+  // under /EHsc however plain the locals are, and __try scopes the
+  // catch to exactly the guarded work with no process-wide handler.
   static bool RunGuarded(void (*const work)(void*) noexcept, void* const context) noexcept {
 #if defined(_WIN32)
-    jmp_buf environment;
-    jmp_buf* const outer = active_;
-    if (setjmp(environment) == 0) {
-      active_ = &environment;
+    __try {
       work(context);
-      active_ = outer;
       return true;
+    } __except (Filter(GetExceptionCode())) {
+      return false;
     }
-    active_ = outer;
-    return false;
 #else
     sigjmp_buf environment;
     sigjmp_buf* const outer = active_;
@@ -145,20 +151,7 @@ class FaultGuard final {
 #endif
   }
 
-#if defined(_WIN32)
-  static LONG WINAPI OnFault(EXCEPTION_POINTERS* const pointers) noexcept {
-    const DWORD code = pointers->ExceptionRecord->ExceptionCode;
-    if (active_ != nullptr &&
-        (code == EXCEPTION_IN_PAGE_ERROR || code == EXCEPTION_ACCESS_VIOLATION)) {
-      longjmp(*active_, 1);
-    }
-    // Not inside a guard, or not a ring fault: the next handler, and the
-    // default action after it, decide as they would have without us.
-    return EXCEPTION_CONTINUE_SEARCH;
-  }
-
-  static inline thread_local jmp_buf* active_ = nullptr;
-#else
+#if !defined(_WIN32)
   static void OnFault(const int signal_number, siginfo_t*, void*) noexcept {
     if (active_ != nullptr) {
       siglongjmp(*active_, 1);

@@ -86,7 +86,8 @@ What the port preserves from the POSIX services:
   process and sends the handle values as `uint64`s trailing the reply
   struct. The folder lock is `LockFileEx`, chunk and manifest durability
   is `FlushFileBuffers` with directory entries on NTFS journaling, the
-  ring-touch fault guard is a vectored exception handler, and the
+  ring-touch fault guard is structured exception handling around the
+  guarded copy (in-page error and access violation only), and the
   descriptor limit is the CRT table. A mapped ring file cannot be cut or
   deleted while a view exists, so a sealed ring's blocks return when the
   recorder ends (or a later recorder removes the leftover) instead of at
