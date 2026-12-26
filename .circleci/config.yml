@@ -1,0 +1,300 @@
+# CircleCI: manual Windows Brave build (free plan, windows.medium).
+#
+# Nothing here runs on push. Both workflows are gated by pipeline
+# parameters that default to false, so an ordinary push creates a pipeline
+# with no jobs and spends no credits. Trigger manually from the CircleCI
+# UI (Trigger Pipeline) and set exactly one parameter to true:
+#
+#   run_brave_probe=true   quick environment/pin probe (minutes)
+#   run_brave_build=true   probe -> approval hold -> full Brave build (hours)
+#
+# windows.medium is 4 vCPU / 16 GB RAM / 200 GB disk, the largest Windows
+# class on the Free plan and the only one whose disk fits a Brave
+# checkout+build (~150 GiB). At 40 credits/minute the 30,000 free monthly
+# credits buy ~750 minutes; a full build is estimated at 3-6 hours, so
+# expect roughly 2-4 full builds per month. See
+# docs/development/circleci-brave-build.md for click-by-click instructions.
+#
+# This mirrors scripts/bootstrap-brave.sh + scripts/sync-browser-integration.sh
+# + scripts/brave-toolchain.sh, which are macOS/bash-only. The sync step uses
+# the cross-platform scripts/brave_sync.py instead of the shell script.
+# Nothing here is verified by a completed CircleCI run yet; the first probe
+# run is the environment proof, the first build run is the toolchain proof.
+
+version: 2.1
+
+parameters:
+  run_brave_probe:
+    type: boolean
+    default: false
+  run_brave_build:
+    type: boolean
+    default: false
+
+executors:
+  windows-brave:
+    machine:
+      image: 'windows-server-2022-gui:current'
+      shell: 'powershell.exe -ExecutionPolicy Bypass'
+    resource_class: windows.medium
+    # Short root path: Chromium tooling breaks on long paths and spaces.
+    working_directory: 'C:\reb'
+
+commands:
+  prepare-checkout:
+    description: >-
+      Line-ending and long-path guards before any Brave/Chromium clone.
+      Patches were authored on macOS; CRLF conversion would make git apply
+      see different bytes (scripts/brave_sync.py refuses autocrlf too).
+    steps:
+      - run:
+          name: Git guards (autocrlf off, long paths on)
+          command: |
+            git config --global core.autocrlf false
+            git config --global core.longpaths true
+            git config --global --list | Select-String 'core\.(autocrlf|longpaths)'
+
+  environment-report:
+    description: Disk, toolchain and pin report; fails only on disk < 150 GiB in build mode.
+    parameters:
+      require-disk:
+        type: boolean
+        default: false
+    steps:
+      - run:
+          name: Environment report
+          command: |
+            $ErrorActionPreference = 'Continue'
+            Write-Host "== Disk =="
+            Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGiB';e={[math]::Round($_.Used/1GB,1)}}
+            $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+            Write-Host "Free on C: $freeGiB GiB (Brave init needs >= 150 GiB)"
+            Write-Host "== Tools =="
+            git --version
+            node --version
+            python --version
+            corepack --version
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              & $vswhere -latest -products * -property installationPath
+              & $vswhere -latest -products * -property installationVersion
+            } else {
+              Write-Host "vswhere not found: Visual Studio installation unknown"
+            }
+            Write-Host "== Pins and patch stacks =="
+            python scripts/brave_sync.py --pins
+            if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 150) {
+              Write-Error "Only $freeGiB GiB free; Brave initialization requires at least 150 GiB."
+              exit 1
+            }
+
+jobs:
+  brave-probe:
+    executor: windows-brave
+    steps:
+      - checkout
+      - prepare-checkout
+      - environment-report
+      - run:
+          name: Probe verdict
+          command: |
+            Write-Host "Probe only: no Brave checkout was downloaded and no build ran."
+            Write-Host "If disk >= 150 GiB, Node >= 24.16 and VS2022 are reported above,"
+            Write-Host "trigger again with run_brave_build=true and approve the hold job."
+
+  brave-build:
+    executor: windows-brave
+    steps:
+      - checkout
+      - prepare-checkout
+      - environment-report:
+          require-disk: true
+
+      # Windows equivalent of scripts/bootstrap-brave.sh --init:
+      # pinned brave-core at browser/worktree/src/brave, depot_tools pin and
+      # lean_sync in .env, init patches, then Brave's own pnpm init fetching
+      # Chromium+V8 via gclient (shallow history, win/x64 target).
+      - run:
+          name: Bootstrap pinned brave-core and init (downloads Chromium+V8)
+          no_output_timeout: 120m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $root = (Get-Location).Path
+            $braveDir = Join-Path $root 'browser\worktree\src\brave'
+            $braveRev = (Get-Content 'browser\config\brave-core.rev' -Raw).Trim()
+            $depotRev = (Get-Content 'browser\config\depot_tools.rev' -Raw).Trim()
+            if ($depotRev -notmatch '^[0-9a-f]{40}$') { throw 'depot_tools.rev must name a full commit' }
+
+            $nodeVersion = (node -p 'process.versions.node')
+            $parts = $nodeVersion.Split('.')
+            if ([int]$parts[0] -ne 24 -or [int]$parts[1] -lt 16) {
+              throw "Brave needs Node.js >=24.16.0 <25; found $nodeVersion"
+            }
+
+            New-Item -ItemType Directory -Force -Path (Split-Path $braveDir) | Out-Null
+            if (-not (Test-Path (Join-Path $braveDir '.git'))) {
+              git -C (Split-Path $braveDir) init -q brave
+              git -C $braveDir remote add origin https://github.com/brave/brave-core.git
+            }
+            git -C $braveDir config core.autocrlf false
+            git -C $braveDir config core.longpaths true
+            $fetchRef = $braveRev
+            if ($braveRev -match '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+              $fetchRef = "refs/tags/${braveRev}:refs/tags/${braveRev}"
+            }
+            git -C $braveDir fetch --quiet --depth 1 origin $fetchRef
+            if ($LASTEXITCODE -ne 0) { throw 'brave-core fetch failed' }
+            git -C $braveDir checkout --quiet --detach 'FETCH_HEAD^{commit}'
+            if ($LASTEXITCODE -ne 0) { throw 'brave-core checkout failed' }
+            Write-Host "brave-core $braveRev at $braveDir"
+
+            $envFile = Join-Path $braveDir '.env'
+            foreach ($setting in @("projects_depot_tools_revision=$depotRev", 'lean_sync=true')) {
+              $key = $setting.Split('=')[0]
+              $existing = @()
+              if (Test-Path $envFile) { $existing = Get-Content $envFile | Where-Object { $_ -like "$key=*" } }
+              if ($existing -and $existing -notcontains $setting) {
+                throw ".env sets a different $key : $existing (expected $setting)"
+              }
+              if (-not $existing) { Add-Content -Path $envFile -Value $setting }
+            }
+
+            $initPatches = Get-ChildItem 'browser\integration\brave\patches\init\*.patch' -ErrorAction SilentlyContinue | Sort-Object Name
+            foreach ($patch in $initPatches) {
+              git -C $braveDir apply --reverse --check $patch.FullName 2>$null
+              if ($LASTEXITCODE -eq 0) { Write-Host "Init patch already applied: $($patch.Name)"; continue }
+              git -C $braveDir apply --check $patch.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Pre-initialization patch does not apply: $($patch.Name)" }
+              git -C $braveDir apply $patch.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Pre-initialization patch failed: $($patch.Name)" }
+              Write-Host "Applied pre-initialization patch $($patch.Name)"
+            }
+
+            # Chromium must become its own repository at browser/worktree/src;
+            # without this ceiling git can mistake this repo for the checkout.
+            $env:GIT_CEILING_DIRECTORIES = $root
+            Push-Location $braveDir
+            try {
+              # Heartbeat: gclient sync can be silent for long stretches and
+              # CircleCI kills steps with no output (see no_output_timeout).
+              $init = Start-Process -FilePath 'corepack' `
+                -ArgumentList @('pnpm','run','init','--target_os=win','--target_arch=x64','--no-history') `
+                -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-init.log" -RedirectStandardError "$root\brave-init.err.log"
+              $shown = 0
+              while (-not $init.HasExited) {
+                Start-Sleep -Seconds 60
+                $lines = @(Get-Content "$root\brave-init.log" -ErrorAction SilentlyContinue)
+                if ($lines.Count -gt $shown) { $lines[$shown..($lines.Count-1)] | ForEach-Object { Write-Host $_ }; $shown = $lines.Count }
+                else { Write-Host "[heartbeat] brave init still running $(Get-Date -Format HH:mm:ss)" }
+              }
+              Get-Content "$root\brave-init.err.log" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              if ($init.ExitCode -ne 0) { throw "pnpm run init failed with exit code $($init.ExitCode); see brave-init logs" }
+            } finally { Pop-Location }
+
+      # Ordered patch stacks + overlay, cross-platform port of
+      # sync-browser-integration.sh. Dry-run plan first, then apply with a
+      # receipt so the run records exactly what was synchronized.
+      - run:
+          name: Sync REB patches and overlay (brave_sync.py)
+          no_output_timeout: 60m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            python scripts/brave_sync.py
+            if ($LASTEXITCODE -ne 0) { throw 'brave_sync dry-run refused the checkout' }
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            python scripts/brave_sync.py --apply --receipt build\circleci-brave-sync-receipt.json
+            if ($LASTEXITCODE -ne 0) { throw 'brave_sync --apply failed; a rerun resumes from the applied patch prefix' }
+
+      # Windows equivalent of brave-toolchain.sh gen + build: gn from the
+      # Chromium checkout, component build, symbols off (fast-browser-builds).
+      - run:
+          name: gn gen out\Component_x64
+          no_output_timeout: 60m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $src = Join-Path (Get-Location).Path 'browser\worktree\src'
+            $gn = Join-Path $src 'buildtools\win\gn.exe'
+            if (-not (Test-Path $gn)) { throw "gn.exe missing at $gn; init did not finish the Chromium checkout" }
+            Push-Location $src
+            try {
+              & $gn gen 'out\Component_x64' '--args=is_component_build=true symbol_level=0 target_cpu="x64"'
+              if ($LASTEXITCODE -ne 0) { throw "gn gen failed with exit code $LASTEXITCODE" }
+            } finally { Pop-Location }
+
+      - run:
+          name: Build Brave component (autoninja)
+          no_output_timeout: 180m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $root = (Get-Location).Path
+            $src = Join-Path $root 'browser\worktree\src'
+            $autoninja = Join-Path $src 'brave\vendor\depot_tools\autoninja.bat'
+            if (-not (Test-Path $autoninja)) { $autoninja = 'autoninja' }
+            Push-Location $src
+            try {
+              $build = Start-Process -FilePath $autoninja `
+                -ArgumentList @('-C','out\Component_x64','brave') `
+                -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
+              $shown = 0
+              while (-not $build.HasExited) {
+                Start-Sleep -Seconds 60
+                $lines = @(Get-Content "$root\brave-build.log" -ErrorAction SilentlyContinue)
+                if ($lines.Count -gt $shown) {
+                  $tail = $lines[[math]::Max($shown, $lines.Count - 5)..($lines.Count - 1)]
+                  $tail | ForEach-Object { Write-Host $_ }
+                  $shown = $lines.Count
+                } else { Write-Host "[heartbeat] brave build still running $(Get-Date -Format HH:mm:ss)" }
+              }
+              Get-Content "$root\brave-build.err.log" -Tail 50 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              if ($build.ExitCode -ne 0) { throw "autoninja failed with exit code $($build.ExitCode); see brave-build logs" }
+            } finally { Pop-Location }
+            $exe = Join-Path $src 'out\Component_x64\brave.exe'
+            if (-not (Test-Path $exe)) { throw "Build finished but brave.exe is missing at $exe" }
+            Write-Host "Built $exe"
+
+      - run:
+          name: Package component build zip
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $out = 'browser\worktree\src\out\Component_x64'
+            $stage = 'build\brave-windows-component'
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item "$out\brave.exe" $stage
+            Copy-Item "$out\*.dll" $stage -ErrorAction SilentlyContinue
+            Copy-Item "$out\*.pak" $stage -ErrorAction SilentlyContinue
+            Copy-Item "$out\*.dat" $stage -ErrorAction SilentlyContinue
+            Copy-Item "$out\*.bin" $stage -ErrorAction SilentlyContinue
+            if (Test-Path "$out\locales") { Copy-Item "$out\locales" $stage -Recurse }
+            if (Test-Path 'build\circleci-brave-sync-receipt.json') {
+              Copy-Item 'build\circleci-brave-sync-receipt.json' $stage
+            }
+            Compress-Archive -Path "$stage\*" -DestinationPath 'build\brave-windows-component.zip' -Force
+            Get-Item 'build\brave-windows-component.zip' | Format-List Name, Length
+
+      - store_artifacts:
+          path: build/brave-windows-component.zip
+          destination: brave-windows-component.zip
+      - store_artifacts:
+          path: brave-init.log
+          destination: logs/brave-init.log
+      - store_artifacts:
+          path: brave-build.log
+          destination: logs/brave-build.log
+
+workflows:
+  brave-probe:
+    when: << pipeline.parameters.run_brave_probe >>
+    jobs:
+      - brave-probe
+
+  brave-build:
+    when: << pipeline.parameters.run_brave_build >>
+    jobs:
+      - brave-probe
+      - hold-for-build:
+          type: approval
+          requires:
+            - brave-probe
+      - brave-build:
+          requires:
+            - hold-for-build
