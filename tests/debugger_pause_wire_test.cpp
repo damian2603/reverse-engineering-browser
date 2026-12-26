@@ -94,10 +94,11 @@ void Names() {
            statuses[code]);
   }
   for (const auto& [reason, name] :
-       {std::pair<std::uint8_t, const char*>{reb::kNativeDebuggerPauseClearNavigated, "navigated"},
-        {reb::kNativeDebuggerPauseClearReleased, "released"},
-        {reb::kNativeDebuggerPauseClearReplaced, "replaced"},
-        {reb::kNativeDebuggerPauseClearPeerLost, "peer_lost"}}) {
+       {std::pair<std::uint8_t, const char*>{std::uint8_t{reb::kNativeDebuggerPauseClearNavigated},
+                                             "navigated"},
+        {std::uint8_t{reb::kNativeDebuggerPauseClearReleased}, "released"},
+        {std::uint8_t{reb::kNativeDebuggerPauseClearReplaced}, "replaced"},
+        {std::uint8_t{reb::kNativeDebuggerPauseClearPeerLost}, "peer_lost"}}) {
     Expect(std::strcmp(reb::NativeDebuggerPauseClearName(reason), name) == 0, name);
   }
   // The overlay keeps its own copy of these numbers; they are the record

@@ -403,8 +403,9 @@ void Log() {
 
   // An entry it refuses is passed over and counted, and what follows is read:
   // one of a kind that came later, and one with a reason longer than any.
-  for (const auto& [offset, damage] :
-       {std::pair<std::size_t, std::uint8_t>{32, 9}, {32 + 16, 0}, {32 + 2, 7}}) {
+  for (const auto& [offset, damage] : {std::pair<std::size_t, std::uint8_t>{32, std::uint8_t{9}},
+                                       {32 + 16, std::uint8_t{0}},
+                                       {32 + 2, std::uint8_t{7}}}) {
     auto odd = bytes;
     odd[offset] = damage;
     reb::WebSocketLogReader past(std::as_bytes(std::span(odd)));

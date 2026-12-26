@@ -73,22 +73,22 @@ reb::EventRecord Request(const reb::EventType type, const std::uint8_t scheme_cl
 }
 
 void SchemeClasses() {
-  for (const auto& [scheme, code] :
-       std::vector<std::pair<std::string_view, std::uint8_t>>{{"http", 1},
-                                                              {"https", 2},
-                                                              {"ws", 3},
-                                                              {"wss", 4},
-                                                              {"data", 5},
-                                                              {"blob", 6},
-                                                              {"file", 7},
-                                                              {"chrome-extension", 8},
-                                                              {"about", 15},
-                                                              {"", 15},
-                                                              {"chrome", 16},
-                                                              {"chrome-untrusted", 17},
-                                                              {"brave", 18},
-                                                              {"devtools", 19},
-                                                              {"chrome-search", 20}}) {
+  for (const auto& [scheme, code] : std::vector<std::pair<std::string_view, std::uint8_t>>{
+           {"http", std::uint8_t{1}},
+           {"https", std::uint8_t{2}},
+           {"ws", std::uint8_t{3}},
+           {"wss", std::uint8_t{4}},
+           {"data", std::uint8_t{5}},
+           {"blob", std::uint8_t{6}},
+           {"file", std::uint8_t{7}},
+           {"chrome-extension", std::uint8_t{8}},
+           {"about", std::uint8_t{15}},
+           {"", std::uint8_t{15}},
+           {"chrome", std::uint8_t{16}},
+           {"chrome-untrusted", std::uint8_t{17}},
+           {"brave", std::uint8_t{18}},
+           {"devtools", std::uint8_t{19}},
+           {"chrome-search", std::uint8_t{20}}}) {
     const auto value = reb::ClassifyNativeScheme(scheme);
     Check(static_cast<std::uint8_t>(value) == code, std::string("class of ") + std::string(scheme));
     Check(reb::IsKnownSchemeClass(code), "core knows class");
