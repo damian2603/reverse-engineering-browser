@@ -131,8 +131,8 @@ bool NativeConsoleReadPayload(LocalIpcConnection& connection,
   while (out.size() < bytes) {
     const std::size_t offset = out.size();
     out.resize(std::min(bytes, std::max(kFirstStep, offset * 2)));
-    if (!NativeConsoleRead(connection,
-                           std::as_writable_bytes(std::span(out).subspan(offset)), stall)) {
+    if (!NativeConsoleRead(connection, std::as_writable_bytes(std::span(out).subspan(offset)),
+                           stall)) {
       out.clear();
       return false;
     }
