@@ -167,6 +167,7 @@ using reb::NativeConsoleRead;
 using reb::NativeConsoleReadPayload;
 using reb::NativeConsoleWidenBuffers;
 using reb::NativeConsoleWrite;
+#endif
 
 std::string Quote(std::string_view value) {
   std::string result = "\"";
