@@ -308,6 +308,7 @@ async fn complete_recording_server(socket: &std::path::Path) -> Server {
     server
 }
 
+#[cfg(unix)]
 async fn clear(server: &Server) -> reqwest::Response {
     server
         .action(

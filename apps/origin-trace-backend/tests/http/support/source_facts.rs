@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 pub(crate) fn source_facts_document(source: &str) -> Value {
     json!({
         "schema":"reb-javascript-source-facts-v2", "ok":true,

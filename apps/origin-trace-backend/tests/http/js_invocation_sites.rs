@@ -24,6 +24,7 @@ fn invocation_site_worker(directory: &Path) -> std::path::PathBuf {
 
 /// What the worker indexes in `source`: a function whose `(` is at each
 /// anchor, the first bound to `window.hsw`.
+#[cfg(unix)]
 fn invocation_site_index(source: &str, anchors: &[usize]) -> Value {
     let functions = anchors
         .iter()
