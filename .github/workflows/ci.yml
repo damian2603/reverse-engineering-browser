@@ -12,20 +12,15 @@ name: Continuous integration
 # - Parallel C++ compilation. Cargo stays one invocation at a time.
 # - Whole Rust suites run under cargo-nextest, which runs the tests of every
 #   test binary at once instead of one binary after another.
-# - Independent gates run on separate runners. `test (ubuntu-latest)` and
-#   `test (macos-latest)` keep their names and fail if any part fails: Linux
-#   `make check` and sanitizers; macOS `make check` with the offscreen layout
-#   check after it, the packaged app with its native smoke and lifecycle
-#   checks, and the rendered UI. The rendered UI job builds the same bundle
-#   without the smoke checks, which the package job runs.
-# - Documentation-only diffs skip native, Rust, and macOS gates. Rust-backend
-#   diffs still run those tests and skip the macOS app archive and rendered UI.
-#   Every other diff, plus push, schedule, and workflow_dispatch, runs the
-#   full gate. The classifier fails closed.
-# Linux runner queue was zero in the November 2026 audit. macOS jobs share 5
-# concurrent slots per account, so this file adds a macOS job only where it
-# shortens the longest path, and release.yml refuses a stale browser pin
-# before it builds.
+# - Independent gates run on separate Ubuntu runners. `test (ubuntu-latest)`
+#   keeps its name and fails if either part fails: Linux `make check` and
+#   sanitizers. This fork targets Windows, so macOS jobs were removed from CI;
+#   native Windows verification runs in windows.yml and windows-rust-backend.yml.
+# - Documentation-only diffs skip native and Rust gates. Every other diff, plus
+#   push, schedule, and workflow_dispatch, runs the full Ubuntu gate. The
+#   classifier fails closed.
+# Linux runner queue was zero in the November 2026 audit, and release.yml
+# refuses a stale browser pin before it builds.
 
 on:
   push:
@@ -53,7 +48,6 @@ concurrency:
 # Each job reads only its own target's name.
 env:
   CXX_x86_64_unknown_linux_gnu: g++-14
-  CXX_aarch64_apple_darwin: clang++
   # Line tables keep file and line numbers in panics and backtraces. Full
   # debug info made each compiler cache entry reach its cap and slowed every
   # link.
@@ -275,250 +269,6 @@ jobs:
           echo "ubuntu-sanitize ${UBUNTU_SANITIZE}"
           test "${UBUNTU_CHECK}" = success
           test "${UBUNTU_SANITIZE}" = success
-
-  macos-check:
-    name: macos-check
-    runs-on: macos-latest
-    timeout-minutes: 60
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Prepare repository
-        id: prep
-        uses: ./.github/actions/ci-prepare
-
-      - name: Record narrowed gate
-        if: success() && steps.prep.outputs.mode == 'docs'
-        run: echo "Documentation-only diff; macOS make check runs on main and the daily schedule."
-
-      - name: Restore compiler cache
-        id: cache
-        if: success() && steps.prep.outputs.mode != 'docs'
-        uses: ./.github/actions/ci-cache
-        with:
-          role: macos-debug
-
-      - name: Install the Rust test runner
-        if: success() && steps.prep.outputs.mode != 'docs'
-        run: tools/ci-install-nextest.sh
-
-      - name: Build and test native tools and Rust components
-        if: success() && steps.prep.outputs.mode != 'docs'
-        run: ./tools/ci-run-make.sh check
-
-      - name: Check the layout in an offscreen WebKit view
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: make webkit-layout-check
-
-      - name: Keep the layout faults
-        if: failure() && steps.prep.outputs.mode == 'full'
-        uses: actions/upload-artifact@v7
-        with:
-          name: webkit-layout-${{ github.run_id }}
-          path: |
-            build/webkit-layout/*.txt
-            build/webkit-layout/*.png
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Report compiler cache
-        if: always() && steps.cache.outcome == 'success'
-        run: sccache --show-stats
-
-  macos-package:
-    name: macos-package
-    runs-on: macos-latest
-    timeout-minutes: 35
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Prepare repository
-        id: prep
-        uses: ./.github/actions/ci-prepare
-
-      - name: Record narrowed gate
-        if: success() && steps.prep.outputs.mode != 'full'
-        env:
-          CI_SCOPE: ${{ steps.prep.outputs.mode }}
-        run: |
-          echo "CI scope is ${CI_SCOPE}; skipping the macOS app archive and package checks."
-          echo "Push to main, the daily schedule, and workflow_dispatch run that gate."
-
-      - name: Restore compiler cache
-        id: cache
-        if: success() && steps.prep.outputs.mode == 'full'
-        uses: ./.github/actions/ci-cache
-        with:
-          role: macos-release
-
-      - name: Build macOS application bundle
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: ./tools/ci-run-make.sh app-build
-
-      - name: Verify macOS application signature
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: codesign --verify --deep --strict "build/Origin Trace.app"
-
-      - name: Exercise relocated macOS package and live launcher
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: |
-          export ORIGIN_TRACE_TEST_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          test -x "$ORIGIN_TRACE_TEST_BROWSER"
-          node tools/check-origin-trace-package.mjs
-
-      - name: Upload native package diagnostics
-        if: always() && steps.prep.outputs.mode == 'full'
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-package-${{ github.run_id }}
-          path: build/package-qa
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Upload named native Save-panel screenshots
-        if: always() && steps.prep.outputs.mode == 'full'
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-har-save-panels-${{ github.run_id }}
-          path: |
-            build/package-qa/har-save-panels/*-panel.png
-            build/package-qa/har-save-panels/phase-attachments.json
-            build/package-qa/har-save-panels/result.json
-            build/package-qa/har-save-panels/attachment-export-error.log
-            build/package-qa/har-save-panels/native-smoke.log
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Exercise native Analyst close and Quit lifecycle
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: node tools/check-origin-trace-native-close.mjs
-
-      - name: Upload native close diagnostics
-        if: always() && steps.prep.outputs.mode == 'full'
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-close-${{ github.run_id }}
-          path: build/native-close-qa
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Archive macOS application preview
-        if: success() && steps.prep.outputs.mode == 'full' && github.event_name == 'pull_request'
-        run: >-
-          ditto -c -k --sequesterRsrc --keepParent
-          "build/Origin Trace.app"
-          "build/Origin-Trace-macos-preview.zip"
-
-      - name: Upload macOS application preview
-        if: success() && steps.prep.outputs.mode == 'full' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: origin-trace-macos-${{ github.run_id }}
-          path: build/Origin-Trace-macos-preview.zip
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Report compiler cache
-        if: always() && steps.cache.outcome == 'success'
-        run: sccache --show-stats
-
-  # The rendered UI was the last of five serial steps in macos-package. It
-  # builds the same bundle here without the native smoke checks, which
-  # macos-package runs on this source, and both finish sooner.
-  macos-rendered-ui:
-    name: macos-rendered-ui
-    runs-on: macos-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Prepare repository
-        id: prep
-        uses: ./.github/actions/ci-prepare
-
-      - name: Record narrowed gate
-        if: success() && steps.prep.outputs.mode != 'full'
-        env:
-          CI_SCOPE: ${{ steps.prep.outputs.mode }}
-        run: |
-          echo "CI scope is ${CI_SCOPE}; skipping the rendered UI."
-          echo "Push to main, the daily schedule, and workflow_dispatch run that gate."
-
-      - name: Restore compiler cache
-        id: cache
-        if: success() && steps.prep.outputs.mode == 'full'
-        uses: ./.github/actions/ci-cache
-        with:
-          role: macos-rendered
-
-      - name: Build macOS application bundle without the smoke checks
-        if: success() && steps.prep.outputs.mode == 'full'
-        env:
-          REB_APP_SMOKE_CHECKS: "0"
-        run: ./tools/ci-run-make.sh app-build
-
-      - name: Verify macOS application signature
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: codesign --verify --deep --strict "build/Origin Trace.app"
-
-      - name: Exercise rendered packaged UI with hosted XCTest
-        if: success() && steps.prep.outputs.mode == 'full'
-        run: |
-          make e2e native-wasm-golden-check vm-observed-evidence
-          node tools/check-origin-trace-rendered-ui.mjs
-
-      - name: Upload rendered UI screenshots
-        if: always() && steps.prep.outputs.mode == 'full'
-        uses: actions/upload-artifact@v7
-        with:
-          name: rendered-ui-${{ github.run_id }}
-          path: |
-            build/rendered-ui-qa/screenshots
-            build/rendered-ui-qa/result.json
-            build/rendered-ui-qa/xcodebuild.log
-            build/rendered-ui-qa/backend.log
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Report compiler cache
-        if: always() && steps.cache.outcome == 'success'
-        run: sccache --show-stats
-
-  macos-gate:
-    name: test (macos-latest)
-    needs: [macos-check, macos-package, macos-rendered-ui]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require every macOS gate
-        env:
-          MACOS_CHECK: ${{ needs.macos-check.result }}
-          MACOS_PACKAGE: ${{ needs.macos-package.result }}
-          MACOS_RENDERED_UI: ${{ needs.macos-rendered-ui.result }}
-        run: |
-          set -eu
-          echo "macos-check ${MACOS_CHECK}"
-          echo "macos-package ${MACOS_PACKAGE}"
-          echo "macos-rendered-ui ${MACOS_RENDERED_UI}"
-          test "${MACOS_CHECK}" = success
-          test "${MACOS_PACKAGE}" = success
-          test "${MACOS_RENDERED_UI}" = success
 
   public-quickjs-binding:
     runs-on: ubuntu-latest

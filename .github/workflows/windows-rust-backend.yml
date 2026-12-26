@@ -9,6 +9,10 @@ on:
   push:
     branches:
       - windows-port-gemini
+    paths:
+      - ".github/workflows/windows-rust-backend.yml"
+      - "apps/origin-trace-backend/**"
+      - "apps/js-lexer/**"
   pull_request:
     paths:
       - ".github/workflows/windows-rust-backend.yml"
@@ -46,14 +50,24 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check Rust formatting
-        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
+      - name: Cache Cargo registry, git, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/origin-trace-backend/target
+          key: cargo-windows-backend-${{ runner.os }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-backend-${{ runner.os }}-
 
-      - name: Check Origin Trace backend (Windows MSVC)
-        run: cargo check --locked --manifest-path apps/origin-trace-backend/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+      - name: Test Origin Trace backend (Windows MSVC)
+        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
 
       - name: Clippy Origin Trace backend (Windows MSVC)
         run: cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets -- -D warnings
 
-      - name: Test Origin Trace backend (Windows MSVC)
-        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/origin-trace-backend/Cargo.toml
