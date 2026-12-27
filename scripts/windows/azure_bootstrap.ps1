@@ -577,6 +577,16 @@ try {
     -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($nodeDir) { Add-MachinePath $nodeDir.FullName }
 
+  # Windows Developer Mode: brave-core devPreinstall refuses to run
+  # without it (Azure VM, 2026-12-27), and Chromium checkout needs
+  # unprivileged symlink creation. Set on EVERY run, before the phase
+  # loop, because a rerun after a failed init skips the tools phase.
+  $unlock = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+  if (-not (Test-Path $unlock)) { New-Item -Path $unlock -Force | Out-Null }
+  Set-ItemProperty $unlock -Name AllowDevelopmentWithoutDevLicense -Value 1 -Type DWord
+  Set-ItemProperty $unlock -Name AllowAllTrustedApps -Value 1 -Type DWord
+  Write-Log 'Windows Developer Mode enabled (AppModelUnlock)'
+
   Write-Log "azure_bootstrap start: branch $Branch, root $Root, work $WorkDir"
   Write-Log 'reminder: set Azure auto-shutdown in the portal (Operations -> Auto-shutdown)'
   Write-Status 'RUNNING' 'starting'
