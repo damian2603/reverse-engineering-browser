@@ -111,12 +111,11 @@ const STILL_ACTIVE: u32 = 0x103;
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (attribute 7 with the input
 /// flag); windows-sys 0.61 does not export it under the enabled features.
 const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: u32 = 0x0002_0007;
-/// `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY` (attribute 15
-/// with the input flag): opting out makes the worker a less-privileged
-/// AppContainer (LPAC), so `ALL APPLICATION PACKAGES` grants no longer
-/// apply to it.
-const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: u32 = 0x0002_000f;
-const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
+// LPAC (the ALL APPLICATION PACKAGES opt-out attribute) was evaluated in
+// slice 3 and rejected for now: on windows-latest it breaks WSAStartup
+// inside the worker (WSASYSCALLFAILURE 10107, run 52125675657), and the
+// contained probe's loopback-denial proof needs Winsock initialized to
+// observe the denial. Regular AppContainer with zero capabilities stays.
 /// Slice-3 mitigation policies, always on: no legacy extension points
 /// (AppInit DLLs, Winsock LSPs, hooks), no images from remote devices,
 /// no images carrying a low mandatory label. `BLOCK_NON_MICROSOFT_BINARIES`
@@ -1644,8 +1643,7 @@ fn spawn_contained_worker_once(
 
     // Attribute list: security capabilities (zero), handle list (the three
     // child pipe ends), child-process policy (restricted), mitigation
-    // policy (extension points off, no remote/low-label images), and the
-    // LPAC opt-out from ALL APPLICATION PACKAGES.
+    // policy (extension points off, no remote/low-label images).
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.0,
         Capabilities: std::ptr::null_mut(),
@@ -1654,11 +1652,10 @@ fn spawn_contained_worker_once(
     };
     let mut child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     let mut mitigation_policy = JS_WORKER_MITIGATION_POLICY;
-    let mut lpac_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let mut attribute_bytes = 0usize;
     // SAFETY: a null list is the documented size query.
     unsafe {
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 5, 0, &mut attribute_bytes);
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 4, 0, &mut attribute_bytes);
     }
     if attribute_bytes == 0 {
         cleanup_pipes(&child_handles);
@@ -1685,7 +1682,7 @@ fn spawn_contained_worker_once(
     };
     // SAFETY: `attribute_storage` is aligned storage of `attribute_bytes`.
     let initialized = unsafe {
-        InitializeProcThreadAttributeList(attribute_list, 5, 0, &mut attribute_bytes) != FALSE
+        InitializeProcThreadAttributeList(attribute_list, 4, 0, &mut attribute_bytes) != FALSE
     };
     let attributes_ok = initialized
         && update(
@@ -1707,11 +1704,6 @@ fn spawn_contained_worker_once(
             PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
             (&mut mitigation_policy as *mut u64).cast(),
             std::mem::size_of::<u64>(),
-        )
-        && update(
-            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-            (&mut lpac_policy as *mut u32).cast(),
-            std::mem::size_of::<u32>(),
         );
     if !attributes_ok {
         let error = io::Error::last_os_error();
