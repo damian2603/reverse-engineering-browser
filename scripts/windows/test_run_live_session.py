@@ -192,6 +192,73 @@ class BraveCommandTest(unittest.TestCase):
             launcher.Options(brave_profile=Path("relative")).validate()
 
 
+class NativeDebuggerTest(unittest.TestCase):
+    """--native-debugger: one socket string, Brave and backend alike.
+
+    The overlay host reads --reb-native-debugger=<path>
+    (kNativeDebuggerPauseSwitch) and the backend reads
+    --native-debugger-socket <path>; both derive the named pipe from
+    that string, so the two spellings must be byte-identical.
+    """
+
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def _commands(self, options):
+        brave = launcher.brave_command(self.binaries, self.paths, options)
+        backend = launcher.backend_command(
+            self.binaries, self.paths, options,
+            broker_pid=7, launcher_pid=8)
+        return brave, backend
+
+    def test_off_by_default_neither_side_is_told(self):
+        options = launcher.Options(brave_binary=Path("/brave/brave.exe"))
+        brave, backend = self._commands(options)
+        self.assertFalse(any(
+            arg.startswith("--reb-native-debugger") for arg in brave))
+        self.assertNotIn("--native-debugger-socket", backend)
+
+    def test_on_passes_identical_socket_string_to_both(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), native_debugger=True)
+        options.validate()
+        brave, backend = self._commands(options)
+        brave_switches = [arg for arg in brave
+                          if arg.startswith("--reb-native-debugger")]
+        self.assertEqual(len(brave_switches), 1)
+        # Value form only: a bare switch would tell the host nothing.
+        self.assertTrue(brave_switches[0].startswith("--reb-native-debugger="))
+        brave_socket = brave_switches[0].split("=", 1)[1]
+        backend_socket = backend[backend.index("--native-debugger-socket") + 1]
+        self.assertEqual(brave_socket, backend_socket)
+        self.assertEqual(brave_socket, self.paths.native_debugger_socket)
+        self.assertTrue(brave_socket.endswith("native-debugger.sock"))
+        self.assertNotIn("/", brave_socket)
+        # Its own endpoint, never aliased onto another child's socket.
+        self.assertNotIn(brave_socket, (
+            self.paths.broker_socket, self.paths.artifact_socket,
+            self.paths.recorder_socket, self.paths.console_socket))
+
+    def test_refused_without_brave_binary(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(native_debugger=True).validate()
+
+    def test_summary_states_on_and_off(self):
+        on = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe"),
+                             native_debugger=True),
+            "off"))
+        self.assertIn("Pausing debugger: experiment on", on)
+        self.assertIn("nothing is armed until a document is selected", on)
+        off = "\n".join(launcher.session_summary_lines(
+            self.paths, launcher.Options(), "off"))
+        self.assertIn(
+            "Pausing debugger: off; pass --native-debugger", off)
+
+
 class SessionSummaryTest(unittest.TestCase):
     def setUp(self):
         self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
