@@ -177,7 +177,7 @@ class BraveCommandTest(unittest.TestCase):
         self.assertIn(
             "--component-updater=url-source=http://127.0.0.1:9/", command)
         self.assertNotIn("--disable-component-update", command)
-        self.assertIn("--user-data-dir=/profiles/research", command)
+        self.assertIn(f"--user-data-dir={Path('/profiles/research')}", command)
         self.assertNotIn("--reb-complete-recording", command)
 
     def test_brave_command_requires_binary(self):
@@ -300,7 +300,7 @@ class SessionSummaryTest(unittest.TestCase):
         text = "\n".join(launcher.session_summary_lines(
             self.paths, options, "not_confirmed"))
         self.assertIn("Shields filter lists: not confirmed", text)
-        self.assertIn("/profiles/research (--brave-profile)", text)
+        self.assertIn(f"{Path('/profiles/research')} (--brave-profile)", text)
         self.assertIn("Light recording: on", text)
         self.assertIn("Native Console: on", text)
         self.assertIn("Sensitive artifacts: allowed", text)
