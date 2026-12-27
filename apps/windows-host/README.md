@@ -86,12 +86,16 @@ Evergreen by default: the WebView2 runtime installed with Windows/Edge
 is used as-is, so the ZIP carries no runtime and security fixes arrive
 with the OS. The cost is determinism — the runtime version is whatever
 the machine has, with 120.0.0.0 as the floor this shell's boundary
-needs, refused by name below that. `--runtime-dir <folder>` is the
-fixed-version alternative: a folder holding `msedgewebview2.exe` from
-a fixed WebView2 runtime distribution, validated before startup. The
-packaging decision (ship a fixed runtime in the ZIP or not) stays
-Damian's; the shell supports both and reports which one it found via
-`--check`.
+needs, refused by name below that (including by `--check`, exit 4,
+with the download page and the offline standalone installer named).
+`--runtime-dir <folder>` is the fixed-version alternative: a folder
+holding `msedgewebview2.exe` from a fixed WebView2 runtime
+distribution, validated before startup; the launcher passes it through
+as `--webview-runtime-dir`. The packaging decision and its open points
+are in
+[`docs/development/windows-webview2-runtime-decision.md`](../../docs/development/windows-webview2-runtime-decision.md);
+the shell supports both modes and reports which one it found via
+`--check` (`runtime_mode=evergreen|fixed`).
 
 The SDK is the pinned `Microsoft.Web.WebView2` NuGet package, fetched
 by CMake with a SHA-256 check like the decoder's zlib, and the loader

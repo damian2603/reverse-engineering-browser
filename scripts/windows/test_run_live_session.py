@@ -381,6 +381,29 @@ class RecorderDrainVerifyTest(unittest.TestCase):
             str(self.paths.endpoint_file),
         )
 
+    def test_windows_host_fixed_runtime_dir_passed_through(self):
+        runtime = Path.cwd() / "webview2-fixed"
+        command = launcher.windows_host_command(
+            self.binaries, self.paths, runtime)
+        self.assertEqual(
+            command[command.index("--runtime-dir") + 1], str(runtime))
+        # Evergreen is the default: no flag without an explicit folder.
+        self.assertNotIn(
+            "--runtime-dir",
+            launcher.windows_host_command(self.binaries, self.paths))
+
+    def test_webview_runtime_dir_validation(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(
+                webview_runtime_dir=Path.cwd() / "webview2-fixed").validate()
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(
+                webview_host=True,
+                webview_runtime_dir=Path("relative")).validate()
+        launcher.Options(
+            webview_host=True,
+            webview_runtime_dir=Path.cwd() / "webview2-fixed").validate()
+
     def test_windows_host_required_only_when_requested(self):
         self.assertNotIn(self.binaries.windows_host, self.binaries.missing())
         self.assertIn(

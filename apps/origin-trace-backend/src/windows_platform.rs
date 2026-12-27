@@ -118,10 +118,92 @@ const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: u32 = 0x0002_0007;
 // observe the denial. Regular AppContainer with zero capabilities stays.
 /// Slice-3 mitigation policies, always on: no legacy extension points
 /// (AppInit DLLs, Winsock LSPs, hooks), no images from remote devices,
-/// no images carrying a low mandatory label. `BLOCK_NON_MICROSOFT_BINARIES`
-/// and dynamic-code prohibition stay off until proven against the real
-/// DLL set (Triskel bridge, test harness).
-const JS_WORKER_MITIGATION_POLICY: u64 = (1u64 << 32) | (1u64 << 52) | (1u64 << 56);
+/// no images carrying a low mandatory label. Bit positions are the
+/// `PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON` values from `winnt.h`;
+/// windows-sys does not export them under the enabled features.
+/// `BLOCK_NON_MICROSOFT_BINARIES` and dynamic-code prohibition stay off by
+/// default until proven against the real DLL set (packaged backend layout,
+/// test harness); see the assessment opt-in below and
+/// `docs/development/windows-js-worker-sandbox.md` section 11.
+const MITIGATION_EXTENSION_POINT_DISABLE: u64 = 1u64 << 32;
+const MITIGATION_IMAGE_LOAD_NO_REMOTE: u64 = 1u64 << 52;
+const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL: u64 = 1u64 << 56;
+const JS_WORKER_MITIGATION_POLICY: u64 = MITIGATION_EXTENSION_POINT_DISABLE
+    | MITIGATION_IMAGE_LOAD_NO_REMOTE
+    | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL;
+
+/// Assessment-only mitigation policies, never on by default:
+/// `BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON` (only Microsoft-signed images
+/// may load into the worker) and `PROHIBIT_DYNAMIC_CODE_ALWAYS_ON`
+/// (Arbitrary Code Guard: no new or modified executable pages).
+const MITIGATION_BLOCK_NON_MICROSOFT_BINARIES: u64 = 1u64 << 44;
+const MITIGATION_PROHIBIT_DYNAMIC_CODE: u64 = 1u64 << 36;
+const MITIGATION_ASSESSMENT_MASK: u64 =
+    MITIGATION_BLOCK_NON_MICROSOFT_BINARIES | MITIGATION_PROHIBIT_DYNAMIC_CODE;
+
+/// Parent-side opt-in for the assessment policies above. Read from the
+/// backend/test process environment at spawn time; the worker environment
+/// stays the pinned profile set, so a worker can neither see nor forge it.
+/// Accepted values: `block-non-microsoft`, `prohibit-dynamic-code`, `both`,
+/// or a comma-separated combination. Unset or empty keeps the default
+/// policy exactly as before. An unrecognized value refuses the spawn
+/// (fail-closed) instead of silently assessing nothing.
+const MITIGATION_ASSESSMENT_ENV: &str = "REB_JS_WORKER_MITIGATION_ASSESSMENT";
+
+fn parse_mitigation_assessment(value: Option<&str>) -> io::Result<u64> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(0);
+    };
+    let mut bits = 0u64;
+    for token in value.split(',') {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "block-non-microsoft" => bits |= MITIGATION_BLOCK_NON_MICROSOFT_BINARIES,
+            "prohibit-dynamic-code" => bits |= MITIGATION_PROHIBIT_DYNAMIC_CODE,
+            "both" => bits |= MITIGATION_ASSESSMENT_MASK,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unknown {MITIGATION_ASSESSMENT_ENV} value {other:?}: expected \
+                         block-non-microsoft, prohibit-dynamic-code, or both"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(bits)
+}
+
+/// The assessment bits requested through [`MITIGATION_ASSESSMENT_ENV`].
+/// These only ever add policies on top of [`JS_WORKER_MITIGATION_POLICY`];
+/// there is no environment value that weakens the default, and no fallback
+/// spawn without the requested bits if the worker then fails to start.
+fn mitigation_assessment_bits() -> io::Result<u64> {
+    let value = match std::env::var_os(MITIGATION_ASSESSMENT_ENV) {
+        None => None,
+        Some(value) => Some(value.into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{MITIGATION_ASSESSMENT_ENV} is not valid Unicode"),
+            )
+        })?),
+    };
+    let bits = parse_mitigation_assessment(value.as_deref())?;
+    if bits != 0 {
+        // Once per process: an assessment run spawns many workers, and the
+        // operator must be able to tell from the log that the stricter
+        // policy, not the default, produced the result.
+        static ANNOUNCED: OnceLock<()> = OnceLock::new();
+        ANNOUNCED.get_or_init(|| {
+            eprintln!(
+                "reb: JS worker mitigation assessment active \
+                 ({MITIGATION_ASSESSMENT_ENV}={:?}); this is not the default policy",
+                value.as_deref().unwrap_or_default()
+            );
+        });
+    }
+    Ok(bits)
+}
 
 /// Job backstops for a contained worker: process memory at the allocator
 /// ceiling plus a measured-overhead allowance (exe, stacks, pipe buffers)
@@ -1585,16 +1667,53 @@ pub(crate) fn spawn_contained_worker(
     memory_limit: Option<u64>,
     cpu_time_limit_100ns: Option<i64>,
 ) -> io::Result<ContainedChild> {
+    // Assessment opt-in (section 11 of the sandbox doc): unset in normal
+    // operation, so the default mitigation policy is unchanged. A bad
+    // value refuses the spawn before any worker exists.
+    let assessment_bits = mitigation_assessment_bits()?;
+    spawn_contained_worker_with_assessment(
+        exe,
+        args,
+        memory_limit,
+        cpu_time_limit_100ns,
+        assessment_bits,
+    )
+}
+
+/// [`spawn_contained_worker`] with explicit assessment bits, so the probe
+/// tests can assess without mutating the process environment (which would
+/// race parallel contained spawns in the same test process).
+fn spawn_contained_worker_with_assessment(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    memory_limit: Option<u64>,
+    cpu_time_limit_100ns: Option<i64>,
+    assessment_bits: u64,
+) -> io::Result<ContainedChild> {
+    debug_assert_eq!(assessment_bits & !MITIGATION_ASSESSMENT_MASK, 0);
     // One retry: profile creation and the exe ACL grant are shared,
     // per-user state that parallel workers and backend processes touch at
     // the same time, and a lost race there is transient. A deterministic
     // failure still fails closed on the second attempt; there is no
-    // uncontained fallback either way.
-    match spawn_contained_worker_once(exe, args, memory_limit, cpu_time_limit_100ns) {
+    // uncontained fallback either way, and the retry keeps the same
+    // assessment bits — never a quiet downgrade to the default policy.
+    match spawn_contained_worker_once(
+        exe,
+        args,
+        memory_limit,
+        cpu_time_limit_100ns,
+        assessment_bits,
+    ) {
         Ok(child) => Ok(child),
         Err(_) => {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            spawn_contained_worker_once(exe, args, memory_limit, cpu_time_limit_100ns)
+            spawn_contained_worker_once(
+                exe,
+                args,
+                memory_limit,
+                cpu_time_limit_100ns,
+                assessment_bits,
+            )
         }
     }
 }
@@ -1604,6 +1723,7 @@ fn spawn_contained_worker_once(
     args: &[std::ffi::OsString],
     memory_limit: Option<u64>,
     cpu_time_limit_100ns: Option<i64>,
+    assessment_bits: u64,
 ) -> io::Result<ContainedChild> {
     let profile = js_worker_profile_sid()?;
     ensure_exe_acl_grant(exe, profile.0)?;
@@ -1652,7 +1772,8 @@ fn spawn_contained_worker_once(
 
     // Attribute list: security capabilities (zero), handle list (the three
     // child pipe ends), child-process policy (restricted), mitigation
-    // policy (extension points off, no remote/low-label images).
+    // policy (extension points off, no remote/low-label images, plus any
+    // assessment opt-in bits).
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.0,
         Capabilities: std::ptr::null_mut(),
@@ -1660,7 +1781,9 @@ fn spawn_contained_worker_once(
         Reserved: 0,
     };
     let mut child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-    let mut mitigation_policy = JS_WORKER_MITIGATION_POLICY;
+    // Default policies plus any assessment opt-in; assessment bits can
+    // only tighten, never clear a default bit.
+    let mut mitigation_policy = JS_WORKER_MITIGATION_POLICY | assessment_bits;
     let mut attribute_bytes = 0usize;
     // SAFETY: a null list is the documented size query.
     unsafe {
@@ -2204,5 +2327,363 @@ mod tests {
             stdout.contains("REB-CONTAINED-OK"),
             "contained probe marker missing; stdout: {stdout}; stderr: {stderr}"
         );
+    }
+
+    #[test]
+    fn mitigation_assessment_parse_is_opt_in_and_fail_closed() {
+        // Unset/empty keeps the default policy untouched.
+        assert_eq!(parse_mitigation_assessment(None).unwrap(), 0);
+        assert_eq!(parse_mitigation_assessment(Some("")).unwrap(), 0);
+        assert_eq!(parse_mitigation_assessment(Some("  ")).unwrap(), 0);
+        assert_eq!(
+            parse_mitigation_assessment(Some("block-non-microsoft")).unwrap(),
+            MITIGATION_BLOCK_NON_MICROSOFT_BINARIES
+        );
+        assert_eq!(
+            parse_mitigation_assessment(Some("prohibit-dynamic-code")).unwrap(),
+            MITIGATION_PROHIBIT_DYNAMIC_CODE
+        );
+        assert_eq!(
+            parse_mitigation_assessment(Some("both")).unwrap(),
+            MITIGATION_ASSESSMENT_MASK
+        );
+        assert_eq!(
+            parse_mitigation_assessment(Some(" Block-Non-Microsoft , prohibit-dynamic-code "))
+                .unwrap(),
+            MITIGATION_ASSESSMENT_MASK
+        );
+        // A typo must refuse the spawn, not silently assess nothing and
+        // report a false green.
+        for bad in ["block", "dynamic-code", "off", "1", "both,block"] {
+            let error = parse_mitigation_assessment(Some(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(error.to_string().contains(MITIGATION_ASSESSMENT_ENV));
+        }
+    }
+
+    #[test]
+    fn mitigation_default_policy_is_unchanged_by_assessment_bits() {
+        // The slice-3 default, bit for bit; flipping either assessment
+        // policy into the default is a deliberate change to this test and
+        // the sandbox doc, after the section-11 assessment passes.
+        assert_eq!(
+            JS_WORKER_MITIGATION_POLICY,
+            (1u64 << 32) | (1u64 << 52) | (1u64 << 56)
+        );
+        assert_eq!(JS_WORKER_MITIGATION_POLICY & MITIGATION_ASSESSMENT_MASK, 0);
+        assert_eq!(MITIGATION_BLOCK_NON_MICROSOFT_BINARIES, 1u64 << 44);
+        assert_eq!(MITIGATION_PROHIBIT_DYNAMIC_CODE, 1u64 << 36);
+    }
+
+    /// Runs only inside the contained worker spawned by
+    /// `run_mitigation_probe`. Reports, one per line: every loaded module
+    /// (`REB-MODULE <path>` — the DLL set `BLOCK_NON_MICROSOFT_BINARIES`
+    /// would judge), the effective signature/dynamic-code policy flags
+    /// (`REB-POLICY ...`), and whether creating executable memory is
+    /// allowed (`REB-DYNAMIC-CODE-ALLOC/PROTECT allowed|denied error=<n>`).
+    /// It asserts nothing about the policies themselves, so the same probe
+    /// serves the default-policy report and the strict assessment.
+    #[test]
+    #[ignore = "runs only inside spawn_contained_worker"]
+    fn mitigation_assessment_probe_child() {
+        use windows_sys::Win32::{
+            Foundation::HMODULE,
+            System::{
+                Memory::{
+                    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ,
+                    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+                    VirtualProtect,
+                },
+                ProcessStatus::{EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL},
+                SystemServices::{
+                    PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY,
+                    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY,
+                },
+                Threading::{
+                    GetProcessMitigationPolicy, ProcessDynamicCodePolicy, ProcessSignaturePolicy,
+                },
+            },
+        };
+        verify_js_worker_containment().unwrap();
+        // SAFETY: pseudo-handle for the current process, never closed.
+        let process = unsafe { GetCurrentProcess() };
+
+        let mut needed = 0u32;
+        // SAFETY: null module buffer is the documented size query.
+        unsafe {
+            EnumProcessModulesEx(
+                process,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+                LIST_MODULES_ALL,
+            );
+        }
+        assert!(needed > 0, "module enumeration size query failed");
+        let mut modules = vec![
+            std::ptr::null_mut::<core::ffi::c_void>() as HMODULE;
+            needed as usize / std::mem::size_of::<HMODULE>()
+        ];
+        // SAFETY: `modules` holds `needed` bytes; `needed` is rewritten
+        // with the byte count actually required.
+        let listed = unsafe {
+            EnumProcessModulesEx(
+                process,
+                modules.as_mut_ptr(),
+                needed,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        assert_ne!(listed, FALSE, "EnumProcessModulesEx failed");
+        modules.truncate(needed as usize / std::mem::size_of::<HMODULE>());
+        for module in modules {
+            let mut buffer = [0u16; 1024];
+            // SAFETY: `module` came from the enumeration above; `buffer`
+            // is writable for its full length.
+            let len = unsafe {
+                GetModuleFileNameExW(process, module, buffer.as_mut_ptr(), buffer.len() as u32)
+            };
+            if len > 0 {
+                println!(
+                    "REB-MODULE {}",
+                    String::from_utf16_lossy(&buffer[..len as usize])
+                );
+            }
+        }
+
+        let mut signature = PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY::default();
+        // SAFETY: `signature` is writable storage of the struct's size.
+        let queried = unsafe {
+            GetProcessMitigationPolicy(
+                process,
+                ProcessSignaturePolicy,
+                (&mut signature as *mut PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY).cast(),
+                std::mem::size_of::<PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY>(),
+            )
+        };
+        assert_ne!(
+            queried, FALSE,
+            "GetProcessMitigationPolicy(signature) failed"
+        );
+        let mut dynamic = PROCESS_MITIGATION_DYNAMIC_CODE_POLICY::default();
+        // SAFETY: `dynamic` is writable storage of the struct's size.
+        let queried = unsafe {
+            GetProcessMitigationPolicy(
+                process,
+                ProcessDynamicCodePolicy,
+                (&mut dynamic as *mut PROCESS_MITIGATION_DYNAMIC_CODE_POLICY).cast(),
+                std::mem::size_of::<PROCESS_MITIGATION_DYNAMIC_CODE_POLICY>(),
+            )
+        };
+        assert_ne!(queried, FALSE, "GetProcessMitigationPolicy(dynamic) failed");
+        // SAFETY: both unions were initialized by the queries above; bit 0
+        // of `Flags` is MicrosoftSignedOnly / ProhibitDynamicCode.
+        let (signature_flags, dynamic_flags) =
+            unsafe { (signature.Anonymous.Flags, dynamic.Anonymous.Flags) };
+        println!(
+            "REB-POLICY microsoft-signed-only={} prohibit-dynamic-code={}",
+            signature_flags & 1,
+            dynamic_flags & 1
+        );
+
+        // Dynamic-code usage, both shapes a JIT would need: allocate RWX,
+        // and flip an RW page to RX. Under the prohibition both must be
+        // denied; the raw error code is part of the assessment record.
+        // SAFETY: allocation request only; freed below when it succeeds.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if page.is_null() {
+            println!(
+                "REB-DYNAMIC-CODE-ALLOC denied error={}",
+                io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            );
+        } else {
+            println!("REB-DYNAMIC-CODE-ALLOC allowed");
+            // SAFETY: `page` is the allocation above, released whole.
+            unsafe {
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+        }
+        // SAFETY: plain RW allocation, freed below.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!page.is_null(), "RW allocation must succeed in the worker");
+        let mut old_protect = 0u32;
+        // SAFETY: `page` is one committed page; `old_protect` is an out
+        // pointer.
+        let protected = unsafe { VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut old_protect) };
+        if protected == FALSE {
+            println!(
+                "REB-DYNAMIC-CODE-PROTECT denied error={}",
+                io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            );
+        } else {
+            println!("REB-DYNAMIC-CODE-PROTECT allowed");
+        }
+        // SAFETY: `page` is the allocation above, released whole.
+        unsafe {
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+        println!("REB-MITIGATION-PROBE-OK");
+    }
+
+    /// Spawns the mitigation probe child with the given assessment bits
+    /// and returns (exit code, stdout, stderr). A worker killed at DLL
+    /// load by `BLOCK_NON_MICROSOFT_BINARIES` shows up here as a non-zero
+    /// exit with no probe marker — that is the assessment signal, so this
+    /// helper reports instead of asserting.
+    fn run_mitigation_probe(assessment_bits: u64) -> (i32, String, String) {
+        use std::io::Read as _;
+        let exe = std::env::current_exe().unwrap();
+        let mut child = spawn_contained_worker_with_assessment(
+            &exe,
+            &[
+                std::ffi::OsString::from("--exact"),
+                std::ffi::OsString::from(
+                    "windows_platform::tests::mitigation_assessment_probe_child",
+                ),
+                std::ffi::OsString::from("--ignored"),
+                std::ffi::OsString::from("--nocapture"),
+            ],
+            None,
+            None,
+            assessment_bits,
+        )
+        .unwrap();
+        drop(child.take_stdin());
+        let mut stdout = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .take_stderr()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (child.wait().unwrap(), stdout, stderr)
+    }
+
+    #[test]
+    fn mitigation_assessment_probe_reports_modules_and_dynamic_code() {
+        // Default policy: pins both assessment policies off and records
+        // the DLL set / dynamic-code behavior the assessment will judge.
+        // Run with --nocapture to see the candidate list.
+        let (code, stdout, stderr) = run_mitigation_probe(0);
+        assert_eq!(
+            code, 0,
+            "mitigation probe failed; stdout: {stdout}; stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("REB-MITIGATION-PROBE-OK"),
+            "mitigation probe marker missing; stdout: {stdout}; stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("REB-POLICY microsoft-signed-only=0 prohibit-dynamic-code=0"),
+            "default policy must keep both assessment policies off; stdout: {stdout}"
+        );
+        let modules: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("REB-MODULE "))
+            .collect();
+        assert!(!modules.is_empty(), "probe reported no modules: {stdout}");
+        let exe_name = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        assert!(
+            modules
+                .iter()
+                .any(|module| module.to_ascii_lowercase().ends_with(&exe_name)),
+            "probe modules do not include the worker exe {exe_name}: {modules:?}"
+        );
+        // Candidates for BLOCK_NON_MICROSOFT_BINARIES: anything outside
+        // SystemRoot. Signature is not checked here — a non-system path
+        // can still be Microsoft-signed and vice versa — so this is a
+        // report for the assessment, not a verdict.
+        let system_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".to_owned())
+            .to_ascii_lowercase();
+        for module in &modules {
+            if !module.to_ascii_lowercase().starts_with(&system_root) {
+                eprintln!(
+                    "mitigation assessment: non-system module (signature unchecked): {module}"
+                );
+            }
+        }
+        for line in stdout
+            .lines()
+            .filter(|line| line.starts_with("REB-DYNAMIC-CODE"))
+        {
+            eprintln!("mitigation assessment: {line}");
+        }
+    }
+
+    /// Strict assessment: the worker must start, report the requested
+    /// policies effective, and (for the dynamic-code bit) be denied
+    /// executable memory. Ignored because a red result is the expected
+    /// signal until the real DLL set is proven; run it explicitly per
+    /// section 11 of `docs/development/windows-js-worker-sandbox.md`.
+    /// With `REB_JS_WORKER_MITIGATION_ASSESSMENT` set it assesses exactly
+    /// that value (one policy at a time); unset assesses both.
+    #[test]
+    #[ignore = "assessment only: run explicitly with --ignored --nocapture; see windows-js-worker-sandbox.md section 11"]
+    fn mitigation_assessment_strict() {
+        let bits = match std::env::var(MITIGATION_ASSESSMENT_ENV) {
+            Ok(value) => parse_mitigation_assessment(Some(&value)).unwrap(),
+            Err(_) => MITIGATION_ASSESSMENT_MASK,
+        };
+        assert_ne!(
+            bits, 0,
+            "{MITIGATION_ASSESSMENT_ENV} is set but selects no policy; unset it to assess both"
+        );
+        let (code, stdout, stderr) = run_mitigation_probe(bits);
+        eprintln!("mitigation assessment report (bits {bits:#x}):\n{stdout}");
+        assert_eq!(
+            code, 0,
+            "worker did not survive assessment bits {bits:#x} \
+             (a DLL load blocked by BLOCK_NON_MICROSOFT_BINARIES looks like this); \
+             stdout: {stdout}; stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("REB-MITIGATION-PROBE-OK"),
+            "mitigation probe marker missing; stdout: {stdout}; stderr: {stderr}"
+        );
+        let expected_policy = format!(
+            "REB-POLICY microsoft-signed-only={} prohibit-dynamic-code={}",
+            u8::from(bits & MITIGATION_BLOCK_NON_MICROSOFT_BINARIES != 0),
+            u8::from(bits & MITIGATION_PROHIBIT_DYNAMIC_CODE != 0),
+        );
+        assert!(
+            stdout.contains(&expected_policy),
+            "assessment policies not effective in the worker; expected {expected_policy:?}; stdout: {stdout}"
+        );
+        if bits & MITIGATION_PROHIBIT_DYNAMIC_CODE != 0 {
+            assert!(
+                stdout.contains("REB-DYNAMIC-CODE-ALLOC denied"),
+                "RWX allocation not denied under dynamic-code prohibition; stdout: {stdout}"
+            );
+            assert!(
+                stdout.contains("REB-DYNAMIC-CODE-PROTECT denied"),
+                "RW->RX protect not denied under dynamic-code prohibition; stdout: {stdout}"
+            );
+        }
     }
 }

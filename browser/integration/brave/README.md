@@ -806,6 +806,21 @@ not end in time. Without `--reb-native-debugger` no condition or throttle is mad
 and the other two find nobody to tell. The order this gives is in
 [What a stopped page still does](../../../protocol/native-debugger-pause-v1.md#what-a-stopped-page-still-does).
 
+`--reb-live-wasm=<socket path>` makes the browser open the live Wasm
+instance command socket of
+[live Wasm instance commands v1](../../../protocol/live-wasm-instance-v1.md),
+served by `browser/native_live_wasm_host.cc` over the same verified local
+IPC as the pausing debugger, with the wire records and payload rules in
+`common/native_live_wasm.h` (`tests/live_wasm_wire_test.cpp` compiles that
+header on the host). No launcher passes the switch or the backend's
+`--live-wasm-socket` yet, and no renderer adapter attaches an instance, so
+the host answers fail-closed: a list reports the unsupported state and every
+action is refused `unavailable` with nothing read, written or entered. The
+remaining slice is the renderer agent that enters the real instance the
+dispatch hooks are attached to; it replaces the host's answer, not the
+socket. Without the switch nothing is created and nothing listens, and the
+switch is not forwarded to renderers, which have no agent to create yet.
+
 ## Native Wasm dispatch (opt-in)
 
 Rebuilt browsers can record physical `br_table` operands with

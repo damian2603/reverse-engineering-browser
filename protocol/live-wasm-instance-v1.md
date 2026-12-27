@@ -15,15 +15,29 @@ do not emit broker events.
 
 ## Named omission: `live_wasm_browser_adapter`
 
-No current Brave or V8 patch serves this socket. Rebuilding Brave from the
-pinned revisions does not make a live capture session answer these commands.
-When `--live-wasm-socket` is unset, `get_live_wasm` returns
+The browser-process host serves this socket, fail-closed. Brave patch
+`0034-serve-live-wasm-commands` starts it from
+`--reb-live-wasm=<socket path>` (the same path the backend is given with
+`--live-wasm-socket`; no launcher passes either yet), over the same verified
+local IPC as the pausing debugger: a first-instance user-only named pipe on
+Windows, a `0600` socket on POSIX, the peer proved to run as the same user
+before a command byte is read. Without the switch nothing is created and
+nothing listens.
+
+What is still missing is the renderer adapter: no Brave or V8 patch attaches
+an instance, so the host has nothing to enter. A list therefore returns
 `availability: unsupported` and `reason: browser_command_unsupported`, with
-null budget and counters and no attachments. A configured socket that cannot
-be used returns the same availability with `reason: peer_unavailable`.
-`live_wasm_action` then returns 503 `dependency_unavailable` and sends
-nothing. The API does not invent a guest PC, a dispatch sample, memory
-bytes, or a return value.
+null budget and counters and no attachments — the same state the backend
+reports when `--live-wasm-socket` is unset. A well-formed action is refused
+`unavailable` with the requested identity echoed, `entered: false`, no
+sample spent and no memory or result invented, exactly as the contract peer
+refuses a detached attachment; a malformed frame or payload is a framing
+reject with no body. A configured socket that cannot be used returns the
+unsupported state with `reason: peer_unavailable`, and `live_wasm_action`
+then returns 503 `dependency_unavailable` and sends nothing. Rebuilding
+Brave from the pinned revisions does not make a live capture session answer
+these commands against a real instance yet. The API does not invent a guest
+PC, a dispatch sample, memory bytes, or a return value.
 
 The peer in `apps/origin-trace-backend/src/live_wasm/peer.rs` (with its
 interpreter in `live_wasm/engine.rs` and `live_wasm/body.rs`) is the contract

@@ -1,0 +1,21 @@
+diff --git a/browser/brave_content_browser_client.cc b/browser/brave_content_browser_client.cc
+--- a/browser/brave_content_browser_client.cc
++++ b/browser/brave_content_browser_client.cc
+@@ -93,6 +93,7 @@
+ #include "brave/components/reverse_engineering_browser/browser/native_console_session.h"
+ #include "brave/components/reverse_engineering_browser/browser/native_debugger_leave.h"
+ #include "brave/components/reverse_engineering_browser/browser/native_debugger_pause_host.h"
++#include "brave/components/reverse_engineering_browser/browser/native_live_wasm_host.h"
+ #include "brave/components/reverse_engineering_browser/browser/native_network_capture_sink.h"
+ #include "brave/components/reverse_engineering_browser/browser/native_probe_session.h"
+ #include "brave/components/request_otr/common/buildflags/buildflags.h"
+@@ -609,6 +610,9 @@ void BraveContentBrowserClient::RenderProcessWillLaunch(
+   // The pausing debugger experiment, off unless --reb-native-debugger names
+   // a socket path. See protocol/native-debugger-pause-v1.md.
+   reb::StartNativeDebuggerPauseHost();
++  // The live Wasm instance commands, off unless --reb-live-wasm names a
++  // socket path. See protocol/live-wasm-instance-v1.md.
++  reb::StartNativeLiveWasmHost();
+   Profile* profile = Profile::FromBrowserContext(host->GetBrowserContext());
+   // The BraveRendererUpdater might be null for some irregular profiles, e.g.
+   // the System Profile.

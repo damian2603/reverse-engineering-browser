@@ -328,6 +328,7 @@ if(REB_BUILD_TESTS)
     event_test
     js_dispatch_test
     js_invocation_test
+    live_wasm_wire_test
     local_ipc_test
     native_local_ipc_name_test
     native_local_ipc_server_test

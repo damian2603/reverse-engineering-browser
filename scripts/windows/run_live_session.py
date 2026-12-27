@@ -302,6 +302,9 @@ class Options:
     native_console: bool = False
     native_debugger: bool = False
     webview_host: bool = False
+    # Fixed-version WebView2 runtime folder for the shell; None is the
+    # evergreen default (docs/development/windows-webview2-runtime-decision.md).
+    webview_runtime_dir: Path | None = None
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -316,6 +319,14 @@ class Options:
             ("http://", "https://", "about:")
         ):
             raise LauncherError(f"start URL scheme refused: {self.start_url!r}")
+        if self.webview_runtime_dir is not None:
+            if not self.webview_host:
+                raise LauncherError(
+                    "--webview-runtime-dir needs --webview-host: without "
+                    "the shell nothing would use that runtime")
+            if not self.webview_runtime_dir.is_absolute():
+                raise LauncherError(
+                    "WebView2 runtime dir must be an absolute path")
         if self.native_debugger and self.brave_binary is None:
             # The backend would report the pausing debugger available for
             # a socket no Brave serves. Refuse instead of lying.
@@ -378,7 +389,10 @@ def console_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
     ]
 
 
-def windows_host_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
+def windows_host_command(
+    binaries: Binaries, paths: SessionPaths,
+    runtime_dir: Path | None = None,
+) -> list[str]:
     """The WebView2 shell against this session's backend endpoint.
 
     The endpoint file, not a URL the launcher assembles: the backend
@@ -390,10 +404,16 @@ def windows_host_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
             "--webview-host needs reb-windows-host.exe in the build "
             "directory; this launcher was not given one"
         )
-    return [
+    command = [
         str(binaries.windows_host),
         "--endpoint-file", str(paths.endpoint_file),
     ]
+    if runtime_dir is not None:
+        # The shell validates the folder (msedgewebview2.exe present,
+        # version floor) and refuses by name; the launcher only passes
+        # the operator's choice through, evergreen stays the default.
+        command += ["--runtime-dir", str(runtime_dir)]
+    return command
 
 
 def vm_analyzer_command(
@@ -1341,7 +1361,9 @@ def launch(
 
         if options.webview_host:
             host = session.start(
-                "windows-host", windows_host_command(binaries, paths)
+                "windows-host",
+                windows_host_command(
+                    binaries, paths, options.webview_runtime_dir)
             )
             # The shell refuses a missing runtime, a non-loopback
             # endpoint and a second instance before its window opens,
@@ -1406,6 +1428,11 @@ def main(argv: list[str] | None = None) -> int:
              "(reb-windows-host.exe from --build-dir); closing its "
              "window ends the session")
     parser.add_argument(
+        "--webview-runtime-dir", type=Path,
+        help="fixed-version WebView2 runtime folder for the shell "
+             "(default: the evergreen runtime installed with "
+             "Windows/Edge); needs --webview-host")
+    parser.add_argument(
         "--native-debugger", action="store_true",
         help="pausing debugger experiment: Brave serves "
              "--reb-native-debugger=<socket> and the backend is told "
@@ -1436,6 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
                 native_console=args.native_console,
                 native_debugger=args.native_debugger,
                 webview_host=args.webview_host,
+                webview_runtime_dir=args.webview_runtime_dir,
             ),
         )
     except LauncherError as error:

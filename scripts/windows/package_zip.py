@@ -23,7 +23,12 @@ ZIP. A zlib DLL or WebView2Loader.dll in the services directory also
 refuses it: the decoder and the host link those statically, so a DLL
 there means a build shape this package does not carry. The WebView2
 runtime itself is not packaged: the host uses the evergreen runtime, or
-a fixed-version one via --runtime-dir (apps/windows-host/README.md). Debug/link artifacts
+a fixed-version one via --runtime-dir (apps/windows-host/README.md,
+docs/development/windows-webview2-runtime-decision.md). The manifest
+declares that (`webview2_runtime`: evergreen, not bundled, version
+floor), a stray msedgewebview2.exe beside the services refuses the
+package, and --verify refuses an archive that carries one while its
+manifest says the runtime is not bundled. Debug/link artifacts
 (*.pdb, *.lib, *.exp, *.obj, *.ilk) never enter the archive. The ZIP is
 deterministic: sorted entries, fixed timestamps.
 
@@ -62,6 +67,12 @@ WEBVIEW2_LICENSE_NAMES = ("webview2-LICENSE.txt", "webview2-NOTICE.txt")
 # The host links WebView2LoaderStatic.lib; a loader DLL beside it means
 # a shared-loader build this package does not carry.
 WEBVIEW2_DLL_NAME = "WebView2Loader.dll"
+# The fixed-version runtime executable. It never ships in this package
+# (evergreen default); beside the services it means someone staged a
+# fixed runtime the manifest would not declare.
+WEBVIEW2_RUNTIME_EXE = "msedgewebview2.exe"
+# Oldest runtime the host shell accepts (apps/windows-host/main.cpp).
+WEBVIEW2_MINIMUM_VERSION = "120.0.0.0"
 BACKEND_NAME = "origin-trace-backend.exe"
 VM_ANALYZER_NAME = "origin-trace-vm.exe"
 EXCLUDED_SUFFIXES = {".pdb", ".lib", ".exp", ".obj", ".ilk", ".iobj", ".ipdb"}
@@ -141,6 +152,13 @@ def plan_entries(
             "(reb-windows-host links the loader statically; a shared "
             "loader is not a packageable shape)"
         )
+    if (services_dir / WEBVIEW2_RUNTIME_EXE).is_file():
+        raise PackageError(
+            f"unexpected fixed WebView2 runtime beside the services: "
+            f"{services_dir / WEBVIEW2_RUNTIME_EXE} "
+            "(the package carries no runtime; the host uses the "
+            "evergreen runtime or an operator-supplied --runtime-dir)"
+        )
     for name in WEBVIEW2_LICENSE_NAMES:
         source = services_dir / name
         if not source.is_file():
@@ -184,9 +202,17 @@ Requires Python 3.11+ on PATH. From the extracted directory:
 
 Point the launcher at the packaged binaries: services and backend live in
 `bin\\`, Brave in `brave\\brave.exe`. Pass `--webview-host` to open the
-Origin Trace UI in its WebView2 window (needs the Microsoft Edge WebView2
-Runtime, installed with Windows/Edge; closing the window ends the
-session). Session data is created in a fresh user-only directory; the
+Origin Trace UI in its WebView2 window (closing the window ends the
+session). That window needs the Microsoft Edge WebView2 Runtime,
+version 120 or newer: it is installed with Windows 11 and eligible
+Windows 10 devices and updates itself, and this package deliberately
+carries no copy of it. If the shell refuses with "no usable WebView2
+runtime", install it from
+https://developer.microsoft.com/microsoft-edge/webview2/consumer/
+(the Evergreen Standalone Installer there works offline), or point
+the launcher at a fixed-version runtime folder you supply yourself:
+`--webview-host --webview-runtime-dir <folder>`. Session data is
+created in a fresh user-only directory; the
 launcher refuses to reuse an existing one.
 
 ## Contents
@@ -221,6 +247,11 @@ def manifest_for(entries: list[Entry], version: str, commit: str) -> dict:
         "version": version,
         "commit": commit,
         "signed": False,
+        "webview2_runtime": {
+            "mode": "evergreen",
+            "bundled": False,
+            "minimum_version": WEBVIEW2_MINIMUM_VERSION,
+        },
         "files": files,
     }
 
@@ -278,6 +309,13 @@ def verify_package(package: Path) -> list[str]:
         for name in names:
             if name != manifests[0] and name not in listed:
                 problems.append(f"unlisted file: {name}")
+        runtime = manifest.get("webview2_runtime") or {}
+        if runtime.get("bundled") is False:
+            for name in names:
+                if name.rsplit("/", 1)[-1].lower() == WEBVIEW2_RUNTIME_EXE:
+                    problems.append(
+                        f"fixed WebView2 runtime in package but manifest "
+                        f"says not bundled: {name}")
     return problems
 
 

@@ -49,6 +49,14 @@ source_set("debugger_pause_protocol") {
   deps = [ "//base" ]
 }
 
+# Wire records, bounds, payload rules and the fail-closed answers of the
+# live Wasm instance commands, shared by the browser socket host and the
+# renderer agent that will attach the instance so neither can drift.
+# tests/live_wasm_wire_test.cpp compiles this header on the host.
+source_set("live_wasm_protocol") {
+  sources = [ "common/native_live_wasm.h" ]
+}
+
 source_set("worker_metadata") {
   sources = [
     "common/native_worker_observation.cc",
@@ -313,6 +321,8 @@ source_set("browser") {
     "browser/native_debugger_pause_host.h",
     "browser/native_factory_scope.cc",
     "browser/native_factory_scope.h",
+    "browser/native_live_wasm_host.cc",
+    "browser/native_live_wasm_host.h",
     "browser/native_local_ipc_client.cc",
     "browser/native_local_ipc_client.h",
     "browser/native_network_capture_answers.cc",
@@ -390,6 +400,7 @@ source_set("browser") {
     ":console_protocol",
     ":debugger_pause_protocol",
     ":factory_owner_hook",
+    ":live_wasm_protocol",
     ":mojom",
     ":network_headers_hook",
     ":queue",

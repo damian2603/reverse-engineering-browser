@@ -27,7 +27,8 @@ with the fault travelling in argv (`reb-js-test-fault=...` /
 unknown options but accepts an extra filter pattern), mitigation
 policies are on (extension points disabled, no remote-device or
 low-label images; `BLOCK_NON_MICROSOFT_BINARIES` and dynamic-code
-prohibition stay off until proven against the real DLL set), and job
+prohibition stay off by default, with an env-gated assessment opt-in and
+probe tests ready for the real DLL set — section 11), and job
 memory/CPU backstops are set (memory at the allocator ceiling plus
 4 GiB so the `REBJSOOM` refusal fires first, CPU at eight times the
 wall-clock deadline). LPAC was evaluated and rejected for now: the
@@ -245,7 +246,8 @@ and `JOBOBJECT_BASIC_UI_RESTRICTIONS`:
   `BLOCK_NON_MICROSOFT_BINARIES` and dynamic-code prohibition against the
   actual DLL set (Triskel bridge, test harness) before enabling; the
   parser does not JIT, so dynamic code should be deniable, but this must
-  be proven by tests, not assumed.
+  be proven by tests, not assumed. The assessment prep for both policies
+  (opt-in, probe, procedure) is section 11.
 - Handle whitelist: `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing exactly
   the three pipe handles (stdin read, stdout write, stderr write), all
   created non-inheritable except through the list. This replaces the Unix
@@ -386,3 +388,102 @@ derivation per process, not across runs.
 4. Un-gate test batches per module (section 8.4).
 5. Hardening follow-ups: mitigation policies one at a time, LPAC
    evaluation, installer profile/WFP ownership.
+
+## 11. `BLOCK_NON_MICROSOFT_BINARIES` / dynamic-code assessment
+
+Status: prep landed, both policies still **off by default**. The default
+mitigation policy is bit-for-bit the slice-3 set (extension points off,
+no remote/low-label images), pinned by
+`mitigation_default_policy_is_unchanged_by_assessment_bits`. What exists
+now is a way to prove or refute the two remaining policies against the
+real DLL set without flipping the default first.
+
+### Opt-in
+
+`spawn_contained_worker` reads `REB_JS_WORKER_MITIGATION_ASSESSMENT` from
+the **parent** (backend/test) process environment at spawn time:
+
+- `block-non-microsoft` — `BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON`
+  (bit 44): only Microsoft-signed images may load into the worker.
+- `prohibit-dynamic-code` — `PROHIBIT_DYNAMIC_CODE_ALWAYS_ON` (bit 36,
+  Arbitrary Code Guard): no new or modified executable pages.
+- `both`, or a comma-separated combination.
+- Unset/empty: default policy, unchanged. Unrecognized value: the spawn
+  is refused before any worker exists — a typo must not produce a false
+  green. Assessment bits only ever OR onto the default; no value weakens
+  it, and the spawn retry keeps the same bits (no quiet downgrade if the
+  worker fails to start under the stricter policy). The worker
+  environment stays the pinned profile set, so the worker cannot see or
+  forge the opt-in. The first assessed spawn logs one line to the parent
+  stderr so a result can be told apart from a default-policy run.
+
+Note the worker is `origin-trace-backend.exe` re-executed (Triskel is
+statically linked), and the release ZIP ships it alone in `bin/` — no
+DLLs beside it. The DLL set being judged is therefore the backend exe's
+import/delay-load set in the packaged layout, not Brave's DLLs (a
+separate process, not contained by this sandbox).
+
+### Probe tests
+
+In `windows_platform::tests`:
+
+- `mitigation_assessment_probe_reports_modules_and_dynamic_code` runs in
+  the normal Windows suite under the default policy. It pins both
+  assessment policies off in the worker and reports (`--nocapture`):
+  loaded modules outside `SystemRoot` as `BLOCK_NON_MICROSOFT_BINARIES`
+  candidates (path heuristic only — signature is not checked; a
+  non-system path can still be Microsoft-signed), and whether RWX
+  allocation / RW→RX protect are allowed today.
+- `mitigation_assessment_strict` is `#[ignore]`d: a red result is the
+  expected signal until the DLL set is proven. It spawns the probe with
+  the env-selected policy (unset = both) and asserts the worker starts,
+  reports the policies effective via `GetProcessMitigationPolicy`, and —
+  for the dynamic-code bit — is denied executable memory. The full
+  module list is printed either way; a worker killed at DLL load shows
+  as a non-zero exit with no `REB-MITIGATION-PROBE-OK` marker.
+
+### Procedure when the Brave ZIP is ready
+
+Run on Windows, against the packaged layout (backend from the ZIP's
+`bin/`, not `target/debug`), one policy at a time, then both:
+
+1. Baseline report: run the reporting probe with `--nocapture` and save
+   the candidate module list. For each candidate, check the signature
+   (`Get-AuthenticodeSignature`): Microsoft-signed is fine under
+   `block-non-microsoft`; anything else (unsigned, or signed by us/a
+   third party) will be blocked at load and must be removed, statically
+   linked, or the policy stays off.
+2. Strict probe per policy, then both:
+
+   ```powershell
+   $env:REB_JS_WORKER_MITIGATION_ASSESSMENT = "block-non-microsoft"
+   cargo test --lib mitigation_assessment_strict -- --exact --ignored --nocapture
+   $env:REB_JS_WORKER_MITIGATION_ASSESSMENT = "prohibit-dynamic-code"
+   cargo test --lib mitigation_assessment_strict -- --exact --ignored --nocapture
+   Remove-Item Env:REB_JS_WORKER_MITIGATION_ASSESSMENT
+   cargo test --lib mitigation_assessment_strict -- --exact --ignored --nocapture
+   ```
+
+   (Exact filter matters: the env value is process-wide, so do not run
+   the whole suite in the same invocation as a one-policy assessment
+   unless that is the intent of step 3.)
+3. Full-path assessment: with the env set on the backend process
+   (`both`), exercise classify, format, and graph layout (the Triskel
+   path) from the packaged ZIP, plus the Windows Rust suite with the
+   env set for the test process. Delay-loaded DLLs and rarely-hit code
+   paths are the risk; the probe child alone does not cover them.
+4. Interpret failures: worker exit before the probe marker / classify
+   74 / graph 70 with the env set but green without it means a blocked
+   image load or a dynamic-code attempt — bisect by policy (step 2),
+   then by module (step 1 list, `REB-DYNAMIC-CODE-* denied error=<n>`
+   lines). Do not "fix" by adding a fallback spawn without the bits.
+
+### Criteria to flip the default
+
+All of: strict probe green for `both` on the packaged layout; step 3
+green (full Windows Rust suite + classify/format/graph from the ZIP);
+candidate list from step 1 empty or every entry verified
+Microsoft-signed. Then move the bits into `JS_WORKER_MITIGATION_POLICY`,
+update the pinning test and this section, and delete the opt-in (or keep
+it as a no-op for one release). Until then, rollback of an assessment is
+simply unsetting the env var; nothing about the default path changes.

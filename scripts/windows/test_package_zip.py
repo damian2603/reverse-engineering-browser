@@ -91,6 +91,10 @@ class PackageZipTest(unittest.TestCase):
                 )
             self.assertEqual(manifest["commit"], "abc1234")
             self.assertFalse(manifest["signed"])
+            self.assertEqual(
+                manifest["webview2_runtime"],
+                {"mode": "evergreen", "bundled": False,
+                 "minimum_version": package_zip.WEBVIEW2_MINIMUM_VERSION})
             record = manifest["files"]["reb-windows-0.1.0/brave/brave.exe"]
             self.assertEqual(record["size"], 5)
             self.assertEqual(record["sha256"], package_zip.sha256_bytes(b"brave"))
@@ -230,6 +234,34 @@ class PackageZipTest(unittest.TestCase):
                     tree["launcher"],
                     "0.1.0",
                 )
+
+    def test_stray_fixed_webview2_runtime_refused(self) -> None:
+        # Evergreen default: a fixed runtime staged beside the services
+        # would ship undeclared, so the package refuses it by name.
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = make_tree(Path(tmp))
+            (tree["services"] / "msedgewebview2.exe").write_bytes(b"runtime")
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"], tree["services"], tree["backend"],
+                    tree["launcher"], "0.1.0")
+
+    def test_verify_refuses_bundled_runtime_manifest_denies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            output = self.build(base)
+            smuggled = base / "smuggled.zip"
+            with zipfile.ZipFile(output) as source, zipfile.ZipFile(
+                smuggled, "w"
+            ) as target:
+                for name in source.namelist():
+                    target.writestr(name, source.read(name))
+                target.writestr(
+                    "reb-windows-0.1.0/bin/msedgewebview2.exe", b"runtime")
+            problems = package_zip.verify_package(smuggled)
+            self.assertTrue(
+                any("manifest says not bundled" in p for p in problems),
+                problems)
 
 
 if __name__ == "__main__":

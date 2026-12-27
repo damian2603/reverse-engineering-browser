@@ -73,6 +73,15 @@ constexpr int kExitNoRuntime = 4;
 constexpr int kExitStartupFailed = 5;
 constexpr int kExitProcessFailed = 6;
 
+// The oldest runtime this shell's boundary needs (download and
+// basic-auth handlers). Enforced in RuntimeVersion so --check refuses
+// by name instead of passing a runtime environment creation rejects;
+// Start() passes the same floor as TargetCompatibleBrowserVersion.
+constexpr int kMinimumRuntimeMajor = 120;
+constexpr wchar_t kMinimumRuntimeVersion[] = L"120.0.0.0";
+constexpr char kRuntimeDownloadUrl[] =
+    "https://developer.microsoft.com/microsoft-edge/webview2/consumer/";
+
 constexpr wchar_t kWindowClass[] = L"RebWindowsHostWindow";
 constexpr UINT_PTR kSmokeTimeoutTimer = 1;
 constexpr UINT_PTR kSmokeGraceTimer = 2;
@@ -381,8 +390,12 @@ bool RuntimeVersion(const Options& options, std::string& version,
     error =
         "no usable WebView2 runtime (" + HResultText(result) +
         (options.runtime_dir.empty()
-             ? "); install the Microsoft Edge WebView2 Runtime or pass "
-               "--runtime-dir with a fixed-version runtime"
+             ? "); install the Microsoft Edge WebView2 Runtime (version " +
+                   std::to_string(kMinimumRuntimeMajor) +
+                   " or newer) from " + kRuntimeDownloadUrl +
+                   " -- the Evergreen Standalone Installer there works "
+                   "offline -- or pass --runtime-dir with a fixed-version "
+                   "runtime"
              : ") in " + Narrow(options.runtime_dir));
     if (found != nullptr)
       CoTaskMemFree(found);
@@ -390,6 +403,18 @@ bool RuntimeVersion(const Options& options, std::string& version,
   }
   version = Narrow(found);
   CoTaskMemFree(found);
+  const int major = std::atoi(version.c_str());
+  if (major < kMinimumRuntimeMajor) {
+    error = "WebView2 runtime " + version + " is too old; this shell "
+            "needs version " +
+            std::to_string(kMinimumRuntimeMajor) +
+            " or newer (" +
+            (options.runtime_dir.empty()
+                 ? std::string("update it from ") + kRuntimeDownloadUrl
+                 : "point --runtime-dir at a newer fixed-version runtime") +
+            ")";
+    return false;
+  }
   return true;
 }
 
@@ -531,10 +556,8 @@ class Host final
         Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (!environment_options)
       return E_OUTOFMEMORY;
-    // The oldest runtime this shell's boundary needs (download and
-    // basic-auth handlers); older is refused by the loader by name.
     HRESULT result = environment_options->put_TargetCompatibleBrowserVersion(
-        L"120.0.0.0");
+        kMinimumRuntimeVersion);
     if (SUCCEEDED(result))
       result = environment_options->put_AllowSingleSignOnUsingOSPrimaryAccount(
           FALSE);
@@ -1021,6 +1044,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
   options.runtime_version = runtime_version;
   if (options.check) {
     PrintLine("REB_WINDOWS_HOST_CHECK_OK runtime=" + runtime_version +
+              " runtime_mode=" +
+              (options.runtime_dir.empty() ? "evergreen" : "fixed") +
               " origin=" + origin.Serialize() +
               " user_data_dir=" + Narrow(options.user_data_dir));
     return kExitOk;
