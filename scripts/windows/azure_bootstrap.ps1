@@ -595,7 +595,7 @@ function Set-BuildEnv {
   # 4 vCPU / 16 GiB: local=4 OOM-killed metagen harvest-driver at
   # 20427/84118 (clang exit 1, no error: line). Halve parallelism for
   # resume; ninja keeps the 20k done actions, only speed drops.
-  $env:SISO_LIMITS = 'local=2'
+  $env:SISO_LIMITS = 'local=4'  # metagen failure was deterministic, not OOM
   $vs = Get-VsPath
   if (-not $vs) {
     throw 'VS with ATL/MFC not found (vswhere); gn toolchain detection would fail obscurely'
@@ -911,7 +911,7 @@ function Invoke-Prepare {
     # A partial build's gn gen may have rewritten args.gn without the
     # symbol overrides; without them the out dir balloons with PDBs.
     $overrides = @('symbol_level = 0', 'blink_symbol_level = 0',
-                   'v8_symbol_level = 0')
+                   'v8_symbol_level = 0', 'v8_use_metagen = false')
     if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
       $overrides += "windows_sdk_version = `"$script:SdkVersion`""
     }
@@ -928,7 +928,10 @@ function Invoke-Prepare {
       'import("//out/Component/args_generated.gni")',
       'symbol_level = 0',
       'blink_symbol_level = 0',
-      'v8_symbol_level = 0'
+      'v8_symbol_level = 0',
+      # metagen harvest-driver clang exits 1 deterministically on this
+      # VM (no error: lines); Torque path generates instance types.
+      'v8_use_metagen = false'
     ) + $(if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
       "windows_sdk_version = `"$script:SdkVersion`""
     }) | Set-Content -Path $argsGn
@@ -947,11 +950,15 @@ function Invoke-Build {
   if (-not (Test-Path $argsGn)) { throw "args.gn missing before build: $argsGn (rerun -FromPhase prepare)" }
   $argsText = Get-Content $argsGn -Raw
   if ($argsText -match 'is_debug\s*=\s*true') { throw 'args.gn sets is_debug=true; refusing a debug build' }
+  if (-not $argsText.Contains('v8_use_metagen = false')) {
+    Add-Content -Path $argsGn -Value 'v8_use_metagen = false'
+    Write-Log 'appended v8_use_metagen = false to args.gn (metagen harvest-driver clang exit 1, deterministic)'
+  }
   Write-Log "build preflight: $(Get-FreeGiB) GiB free, SISO_LIMITS=$env:SISO_LIMITS, vs=$env:vs2022_install"
   $braveDir = Join-Path $Root 'browser\worktree\src\brave'
   # No '--' separator: through cmd.exe pnpm forwards it literally to
   # build.ts (CircleCI job 9). Rerun = ninja resume from out\Component.
-  $buildCmd = 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0'
+  $buildCmd = 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0 --gn v8_use_metagen:false'
   if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
     $buildCmd += " --gn windows_sdk_version:`"$script:SdkVersion`""
   }
