@@ -65,11 +65,12 @@ jobs:
         run: cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets -- -D warnings
 
       - name: Test Origin Trace backend (Windows MSVC)
+        timeout-minutes: 33
         shell: bash
         run: |
           set -o pipefail
           status=0
-          cargo test --locked --no-fail-fast --manifest-path apps/origin-trace-backend/Cargo.toml 2>&1 | tee test-output.txt || status=$?
+          /usr/bin/timeout --kill-after=15s 28m cargo test --locked --no-fail-fast --manifest-path apps/origin-trace-backend/Cargo.toml 2>&1 | tee test-output.txt || status=$?
           tr -d '\r' < test-output.txt | grep -E '^test .* FAILED' | while IFS= read -r line; do
             echo "::error::$line"
           done || true

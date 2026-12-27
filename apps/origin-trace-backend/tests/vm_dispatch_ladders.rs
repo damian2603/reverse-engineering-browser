@@ -3,6 +3,8 @@
 //! repository-owned sources. A ladder or switch that may be ordinary code over
 //! a buffer must not reach the arming export: an armed site records the value
 //! it selects on every pass.
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#![cfg(unix)]
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

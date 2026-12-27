@@ -97,6 +97,17 @@ impl Server {
             .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap();
+        // Kill the spawned backend if startup exits or times out before Server owns it.
+        struct KillOnDrop(Option<Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut guard = KillOnDrop(Some(child));
         let deadline = Instant::now() + Duration::from_secs(20);
         let url = loop {
             if let Ok(url) = std::fs::read_to_string(&endpoint) {
@@ -111,15 +122,24 @@ impl Server {
                     break url;
                 }
             }
-            if let Some(status) = child.try_wait().unwrap() {
+            if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 panic!("backend exited during startup ({status}): {stderr}");
             }
-            assert!(Instant::now() < deadline, "backend endpoint timeout");
+            if Instant::now() >= deadline {
+                let endpoint_state = std::fs::read_to_string(&endpoint);
+                let active_state = active_endpoint.map(std::fs::read_to_string);
+                drop(guard);
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "backend endpoint timeout\nendpoint ({}): {endpoint_state:?}\nactive ({active_endpoint:?}): {active_state:?}\nstderr:\n{stderr}",
+                    endpoint.display()
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         };
         Self {
-            child,
+            child: guard.0.take().unwrap(),
             url,
             _root: root,
         }

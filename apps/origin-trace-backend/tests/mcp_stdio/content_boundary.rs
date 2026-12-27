@@ -269,7 +269,13 @@ fn stored_content_is_returned_only_when_content_is_allowed() {
     let tools: Vec<&str> = HOLD_CONTENT
         .into_iter()
         // Requires Windows AppContainer/WFP network sandbox (js_worker_alloc::contain()).
-        .filter(|tool| cfg!(unix) || *tool != "get_source_format")
+        .filter(|tool| {
+            cfg!(unix)
+                || !matches!(
+                    *tool,
+                    "get_source_format" | "get_vm_analysis" | "get_vm_opcode_workspace"
+                )
+        })
         .collect();
     content_only_when_allowed(&server, &planted, &tools);
 }
