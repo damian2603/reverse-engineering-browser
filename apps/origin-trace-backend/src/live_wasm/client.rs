@@ -13,16 +13,16 @@ use crate::{
     validation,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    net::UnixStream,
+};
 use std::{
     io::{Read, Write},
     path::Path,
     sync::atomic::Ordering,
     time::Duration,
-};
-#[cfg(unix)]
-use std::os::unix::{
-    fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    net::UnixStream,
 };
 
 pub(super) fn encode_action(action: &str, value: &Value) -> Result<(u16, Vec<u8>)> {
@@ -339,9 +339,6 @@ fn write_request(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn write_request(
-    stream: &mut crate::local_pipe::PipeStream,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+fn write_request(stream: &mut crate::local_pipe::PipeStream, bytes: &[u8]) -> std::io::Result<()> {
     stream.write_all(bytes)
 }
