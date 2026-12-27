@@ -430,6 +430,13 @@ jobs:
               $init = Start-Process -FilePath $env:ComSpec `
                 -ArgumentList @('/c', 'corepack pnpm run init --target_os=win --target_arch=x64 --no-history') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-init.log" -RedirectStandardError "$root\brave-init.err.log"
+              # Cache the process handle NOW: Start-Process -NoNewWindow
+              # with redirected output never populates ExitCode otherwise
+              # (PowerShell #20400/#5421) - the 2026-12-27 init run
+              # completed gclient sync, 1291 patches and runhooks, then
+              # reported the $null sentinel -1 and failed the step.
+              # Reading .Handle before exit makes ExitCode readable.
+              $null = $init.Handle
               $shown = 0
               while (-not $init.HasExited) {
                 Start-Sleep -Seconds 60
@@ -439,10 +446,10 @@ jobs:
                 Write-Host "[heartbeat] brave init still running $(Get-Date -Format HH:mm:ss), $freeGiB GiB free on C:"
               }
               Get-Content "$root\brave-init.err.log" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
-              # WaitForExit + Refresh: after the HasExited polling loop
-              # ExitCode can still read as $null (first init failure
-              # reported an empty code), which also makes -ne 0 true for
-              # the wrong reason and hides the real status.
+              # WaitForExit + Refresh after the polling loop; the real
+              # ExitCode fix is caching $init.Handle right after
+              # Start-Process above (WaitForExit alone left it $null,
+              # reported as the -1 sentinel).
               $init.WaitForExit()
               $init.Refresh()
               $initCode = $init.ExitCode
@@ -551,6 +558,9 @@ jobs:
               $build = Start-Process -FilePath $env:ComSpec `
                 -ArgumentList @('/c', 'corepack pnpm run build -- Component --target_os=win --target_arch=x64') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
+              # Cache the handle so ExitCode is populated (same
+              # Start-Process -NoNewWindow bug as the init step).
+              $null = $build.Handle
               $shown = 0
               while (-not $build.HasExited) {
                 Start-Sleep -Seconds 60
