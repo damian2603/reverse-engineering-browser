@@ -4,8 +4,11 @@
 product. Native Windows support for the whole product still requires a port,
 not just a different build command.** The standalone C++ core and services now
 have a native Windows build (CMake + MSVC, named-pipe local IPC, Windows CI),
-including the recorder, its verifier and the native console helper; the Rust backend, the Origin Trace
-host and the instrumented Brave do not. The C++ tools, Rust backend and browser-based development UI
+including the recorder, its verifier and the native console helper. The Rust
+backend also has a native Windows build: PR #2 was merged into
+`windows-port-jaga` on 2026-12-27 after a green Windows Rust backend run
+(52038349041, head `e99e211c`, 1713 passed, 0 failed). The Origin Trace host
+and a verified instrumented Brave build on Windows do not exist yet. The C++ tools, Rust backend and browser-based development UI
 already have Linux CI coverage. Windows users can also try that smaller
 development workflow inside WSL 2; it does not produce a Windows executable
 or the complete research browser.
@@ -95,8 +98,8 @@ What the port preserves from the POSIX services:
   Ctrl+C, unless `SIGINT` was inherited ignored) stops it, and it ends
   the recording when the process that started it exits, refusing to serve
   when that parent cannot be named or opened. The browser side of the
-  grant is not ported: the overlay's recorder client still speaks POSIX
-  descriptors. [The recorder README](../../services/recorder/README.md)
+  grant is ported in the overlay (slices A-D landed), but it has not yet
+  been verified inside a real Windows Brave build. [The recorder README](../../services/recorder/README.md)
   has the full list.
 - **Native console.** `reb-console.exe` listens on the named pipe derived
   from `--socket`, authenticates the browser peer (current user, token,
@@ -107,8 +110,9 @@ What the port preserves from the POSIX services:
   pipe is peeked for a Stop between 50 ms read slices, and bridge mode
   refuses to start when stdin is not a pipe (a console or a redirected
   file could never deliver that Stop). The browser side
-  (the overlay's console session) is not ported yet, so no Windows Brave
-  connects to it today; the e2e drives it with a scripted peer.
+  (the overlay's console session) is ported in the overlay, but no verified
+  Windows Brave build connects to it yet; the e2e drives it with a scripted
+  peer.
 - **Stopping.** Console Ctrl+C and Ctrl+Break stop the broker and receiver
   with the same drain and stop record as `SIGINT`/`SIGTERM`. The broker's
   capture-stop that leaves the browser running is a named event instead of

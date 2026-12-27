@@ -1,4 +1,4 @@
-# Windows JS-worker sandbox design: AppContainer first, WFP optional (draft, not pushed)
+# Windows JS-worker sandbox design: AppContainer first, WFP optional
 
 Base: `windows-port-gemini` @ `c236d4b0` (2026-12-27), read-only inspection.
 Owner of the implementation: Gemini (`apps/origin-trace-backend/**`); this

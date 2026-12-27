@@ -1,10 +1,13 @@
-# Windows Brave overlay integration plan (draft, not pushed)
+# Windows Brave overlay integration plan
 
 Base: `windows-port-jaga` @ `824b90ac` (2026-12-26). Status of the pieces
 this plan builds on, per `docs/development/windows-linux-build.md`: the C++
 core/services, recorder, verifier and `reb-console` helper build and run
 natively on Windows (named pipes, capture-stop named event); the overlay
-transport, the Rust backend (PR #2, Gemini) and the launcher/host do not.
+transport and the Rust backend (PR #2, merged 2026-12-27, Windows Rust CI
+green run 52038349041) now exist; the launcher draft landed, the host does
+not. Overlay slices A-D have landed but await verification in a real
+Windows Brave build.
 Every path below was verified to exist in the tree at the base commit.
 
 ## 1. Recorder client in the overlay
@@ -191,7 +194,7 @@ differ:
   `NativeCloseGuard.swift`, workspace lease, save dialogs);
   `scripts/build-research-app.sh` exits on non-macOS. Shared UI is
   `apps/research-ui/*.js` + `index.html` served by the Rust backend on
-  loopback; that part is portable once PR #2 lands.
+  loopback; that part is portable now that PR #2 has landed.
 
 ### Windows equivalent
 
@@ -215,7 +218,7 @@ differ:
    no native shell); native Windows host (WebView2) only for packaged
    parity: unsaved-work guard, save dialogs, workspace lease — each maps
    to an existing macOS Swift file above and is a separate slice.
-3. Dependencies on PR #2 (Gemini): backend native Windows build/tests,
+3. Dependencies delivered by PR #2 (Gemini, merged): backend native Windows build/tests,
    Job Objects for its own children, workspace lease + safe saves,
    capture-stop event client, `evidence::clear_stores` in Rust
    (GEMINI-ANSWERS Q2), console/live-wasm/debugger-pause pipe clients
@@ -239,7 +242,7 @@ B. Probe/artifact socket clients on A (`native_probe_socket_client.cc`,
 C. Recorder relay on A (section 1) + standalone grant-wrap test.
 D. Console I/O + session on A (section 2), readiness option (b), then (a)
    only if needed.
-E. Launcher (section 3.1) once PR #2 is green; acceptance
+E. Launcher (section 3.1) — draft landed, PR #2 green and merged; acceptance
    capture-to-evidence on Windows CI + real machine.
 F. Brave Windows build tooling + overlay sync/patch preflight; packaged
    pair verification. (Can start in parallel with A-D; longest pole.)

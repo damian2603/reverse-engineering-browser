@@ -1,4 +1,4 @@
-# Windows acceptance and installer plan (draft, prep only — not pushed)
+# Windows acceptance and installer plan
 
 This plan defines what must be proved before the Windows port is called
 accepted, and the packaging decisions that follow from that proof. It does not
@@ -16,8 +16,8 @@ Current verified base (2026-12-26): Windows C++ CI green at `88811693`
 hardening, and the launcher draft
 ([`scripts/windows/`](../../scripts/windows/README.md)) landed at
 `c9a426c9`. Not yet proved: a real Brave build on Windows, capture from that
-Brave into evidence, the Rust backend green on Windows (PR #2), and any
-installer. Browser capture on Windows does not work yet.
+Brave into evidence and any installer. The Rust backend is green on
+Windows (run 52038349041, 1713 passed) and PR #2 is merged. Browser capture on Windows does not work yet.
 
 ## Acceptance gates, in order
 

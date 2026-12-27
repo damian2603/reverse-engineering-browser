@@ -1,7 +1,8 @@
-# Windows Brave build plan (draft, prep only — not pushed)
+# Windows Brave build plan
 
-Status: research draft prepared in the prep clone. Nothing here is verified by
-a Windows Brave build yet. Pins at time of writing (`browser/config/*.rev`):
+Status: research plan; the CircleCI route in
+[circleci-brave-build.md](circleci-brave-build.md) is being exercised.
+Nothing here is verified by a completed Windows Brave build yet. Pins at time of writing (`browser/config/*.rev`):
 Brave core `v1.99.57`, Chromium `157.0.8103.79`, V8 and depot_tools pinned by
 revision. The fork is Windows-focused; macOS parity does not gate this work.
 

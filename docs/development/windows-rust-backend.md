@@ -1,8 +1,11 @@
 # Windows native port: Origin Trace Rust backend
 
 This document tracks the native Windows (`x86_64-pc-windows-msvc`) port of
-`apps/origin-trace-backend` on branch `windows-port-gemini` (branched from
-`windows-port-jaga` commit `e88a92c7`). It complements
+`apps/origin-trace-backend`, developed on branch `windows-port-gemini`
+(branched from `windows-port-jaga` commit `e88a92c7`) and merged into
+`windows-port-jaga` via PR #2 on 2026-12-27. Windows Rust backend CI was
+green before the merge: run 52038349041, head `e99e211c`, 1713 passed,
+0 failed. It complements
 [windows-linux-build.md](windows-linux-build.md), which owns the C++ core,
 named-pipe IPC, evidence guard, and overall Windows port status.
 
@@ -184,7 +187,8 @@ Added as a separate workflow
 [`.github/workflows/windows-rust-backend.yml`](../../.github/workflows/windows-rust-backend.yml)
 (fail-fast order: `cargo fmt --check` → Cargo cache → `cargo clippy --locked
 --all-targets -- -D warnings` → `cargo test --locked` on `windows-latest` for
-pushes to `windows-port-gemini` touching backend paths or the workflow file,
+pushes to `main`, `windows-port-jaga` or `windows-port-gemini` touching
+backend paths or the workflow file,
 and `workflow_dispatch`; no duplicate `pull_request` trigger).
 
 ## Odpowiedzi Jagi (`GEMINI-ANSWERS.md`, 2026-12-26)
