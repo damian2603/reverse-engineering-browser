@@ -18,7 +18,13 @@
 //! shutdown — so for those the handler thread waits, within that budget,
 //! until the server has finished draining before it returns.
 
-use std::{sync::{Condvar, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::sync::Notify;
 
 // The `dwCtrlType` values of the console control events, as Win32 defines
@@ -208,10 +214,22 @@ mod tests {
 
     #[test]
     fn break_close_logoff_and_shutdown_are_handled() {
-        assert_eq!(ConsoleEvent::classify(CTRL_BREAK_EVENT), Some(ConsoleEvent::Break));
-        assert_eq!(ConsoleEvent::classify(CTRL_CLOSE_EVENT), Some(ConsoleEvent::Close));
-        assert_eq!(ConsoleEvent::classify(CTRL_LOGOFF_EVENT), Some(ConsoleEvent::Logoff));
-        assert_eq!(ConsoleEvent::classify(CTRL_SHUTDOWN_EVENT), Some(ConsoleEvent::Shutdown));
+        assert_eq!(
+            ConsoleEvent::classify(CTRL_BREAK_EVENT),
+            Some(ConsoleEvent::Break)
+        );
+        assert_eq!(
+            ConsoleEvent::classify(CTRL_CLOSE_EVENT),
+            Some(ConsoleEvent::Close)
+        );
+        assert_eq!(
+            ConsoleEvent::classify(CTRL_LOGOFF_EVENT),
+            Some(ConsoleEvent::Logoff)
+        );
+        assert_eq!(
+            ConsoleEvent::classify(CTRL_SHUTDOWN_EVENT),
+            Some(ConsoleEvent::Shutdown)
+        );
     }
 
     #[test]
