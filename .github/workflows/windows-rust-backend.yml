@@ -64,9 +64,6 @@ jobs:
       - name: Clippy Origin Trace backend (Windows MSVC)
         run: cargo clippy --locked --manifest-path apps/origin-trace-backend/Cargo.toml --all-targets -- -D warnings
 
-      - name: Diagnose live_backend_publishes_the_canonical_alias_without_idle_takeover
-        run: cargo test --locked --manifest-path apps/origin-trace-backend/Cargo.toml --test mcp_stdio live_backend_publishes_the_canonical_alias_without_idle_takeover -- --nocapture
-
       - name: Test Origin Trace backend (Windows MSVC)
         timeout-minutes: 33
         shell: bash

@@ -752,11 +752,16 @@ pub(crate) fn replace_handle_posix(from: &File, to: &Path) -> io::Result<()> {
     // FILE_RENAME_INFO layout on 64-bit Windows:
     //   0: Flags (u32), 4: padding (u32), 8: RootDirectory (HANDLE),
     //   16: FileNameLength (u32), 20: FileName ([u16; ...]).
-    let total = 20 + name_bytes;
+    // Always reserve a trailing UTF-16 NUL terminator (`+ 2`): Windows's
+    // `SetFileInformationByHandle(FileRenameInfoEx)` reads past `FileName` into
+    // adjacent heap memory when `20 + name_bytes` is an exact multiple of 8 with
+    // no trailing zero bytes (observed on `canonical.endpoint` in CI run 52037412711).
+    let total = 20 + name_bytes + 2;
     let words = total.div_ceil(8);
     let mut buffer = vec![0u64; words];
     let bytes = buffer.as_mut_ptr().cast::<u8>();
-    // SAFETY: `buffer` is 8-byte aligned and at least `20 + name_bytes` bytes.
+    // SAFETY: `buffer` is 8-byte aligned and zero-initialized with at least
+    // `20 + name_bytes + 2` bytes, so `FileName` is always NUL-terminated.
     unsafe {
         bytes
             .cast::<u32>()
@@ -1048,5 +1053,32 @@ mod tests {
     fn missing_capture_stop_event_fails_closed() {
         let socket = Path::new(r"C:\nonexistent-reb-test-session\broker.sock");
         assert!(signal_capture_stop(socket).is_err());
+    }
+
+    #[test]
+    fn replace_handle_posix_nul_terminates_exact_8_byte_multiple_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pick a filename length so `(20 + utf16_bytes) % 8 == 0`, reproducing
+        // the exact layout that previously over-read adjacent heap memory.
+        let base_len = std::path::absolute(dir.path().join("a"))
+            .unwrap()
+            .as_os_str()
+            .encode_wide()
+            .count()
+            - 1;
+        let pad = (0..4)
+            .find(|extra| (20 + (base_len + extra + 1) * 2).is_multiple_of(8))
+            .unwrap();
+        let name = "a".repeat(pad + 1);
+        let src = dir.path().join("src.tmp");
+        let dst = dir.path().join(&name);
+        let file = create_new_private_replaceable_file(&src).unwrap();
+        replace_handle_posix(&file, &dst).unwrap();
+        assert!(dst.exists());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(&name)]);
     }
 }

@@ -76,9 +76,6 @@ impl Server {
         }
         let stderr_path = root.path().join("backend-stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
-        if active_endpoint.is_some() {
-            command.env("REB_DEBUG_ENDPOINT", "1");
-        }
         let child = command
             .args(["--port", &port.to_string(), "--endpoint-file"])
             .arg(&endpoint)
