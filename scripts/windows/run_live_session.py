@@ -201,6 +201,16 @@ class SessionPaths:
     def console_socket(self) -> str:
         return self._socket("console.sock")
 
+    @property
+    def native_debugger_socket(self) -> str:
+        # One string, two readers: Brave's overlay host
+        # (--reb-native-debugger=<path>, kNativeDebuggerPauseSwitch) serves
+        # the pausing-debugger pipe PipeNameForPath derives from it, and
+        # the backend (--native-debugger-socket <path>) derives the same
+        # name from the identical absolute string. Any respelling between
+        # the two would hash to a different pipe and fail closed.
+        return self._socket("native-debugger.sock")
+
     def log(self, name: str) -> Path:
         return self.session_dir / f"{name}.log"
 
@@ -256,6 +266,7 @@ class Options:
     start_url: str | None = None
     shields_lists: bool = False
     native_console: bool = False
+    native_debugger: bool = False
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -270,6 +281,12 @@ class Options:
             ("http://", "https://", "about:")
         ):
             raise LauncherError(f"start URL scheme refused: {self.start_url!r}")
+        if self.native_debugger and self.brave_binary is None:
+            # The backend would report the pausing debugger available for
+            # a socket no Brave serves. Refuse instead of lying.
+            raise LauncherError(
+                "--native-debugger needs --brave-binary: Brave serves "
+                "the pausing-debugger socket the backend is told about")
 
 
 def broker_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
@@ -361,6 +378,10 @@ def backend_command(
     elif options.recording_mode == "light":
         command += ["--session-light-recording",
                     "--recording-directory", str(paths.recording_dir)]
+    if options.native_debugger:
+        # The identical string Brave gets as --reb-native-debugger=<path>
+        # (helpers.sh); unset, every pausing action is refused unsent.
+        command += ["--native-debugger-socket", paths.native_debugger_socket]
     return command
 
 
@@ -418,6 +439,13 @@ def brave_command(
             f"--reb-native-console-token-file={paths.token_file}",
             f"--reb-native-console-session-id={paths.session_id}",
         ]
+    if options.native_debugger:
+        # Value form only, as browser.sh: the overlay host reads the
+        # socket path from the switch value, and the renderer receives
+        # the switch without it, so only the browser process learns the
+        # path. Absent, no agent, inspector session or socket exists.
+        command.append(
+            f"--reb-native-debugger={paths.native_debugger_socket}")
     if options.start_url:
         command.append(options.start_url)
     return command
@@ -436,8 +464,8 @@ def session_summary_lines(
 ) -> list[str]:
     """Start summary, mirroring summary.sh for the switches owned here.
 
-    Only claims this launcher can back: no canvas/request-content/native
-    switch lines, because those options do not exist on Windows yet, and
+    Only claims this launcher can back: no canvas/request-content switch
+    lines, because those options do not exist on Windows yet, and
     the Shields line says lists already in the profile, never installed.
     """
     lines = [
@@ -523,6 +551,17 @@ def session_summary_lines(
         lines.append(
             "Native Console: on for this session; Brave received the "
             "live-binding switches"
+        )
+    if options.native_debugger:
+        lines.append(
+            "Pausing debugger: experiment on for this session; nothing "
+            "is armed until a document is selected and confirmed, and a "
+            "paused page can detect it"
+        )
+    else:
+        lines.append(
+            "Pausing debugger: off; pass --native-debugger to turn it "
+            "on for one session"
         )
     lines.append("Capture transport: native only")
     if options.brave_binary is not None:
@@ -1206,6 +1245,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shields-lists", action="store_true",
                         help="load Shields lists already in the profile")
     parser.add_argument("--native-console", action="store_true")
+    parser.add_argument(
+        "--native-debugger", action="store_true",
+        help="pausing debugger experiment: Brave serves "
+             "--reb-native-debugger=<socket> and the backend is told "
+             "the identical string via --native-debugger-socket; "
+             "needs --brave-binary")
     parser.add_argument("--capture-stop-socket",
                         help="signal capture-stop for this socket string and exit")
     args = parser.parse_args(argv)
@@ -1228,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
                 start_url=args.start_url,
                 shields_lists=args.shields_lists,
                 native_console=args.native_console,
+                native_debugger=args.native_debugger,
             ),
         )
     except LauncherError as error:
