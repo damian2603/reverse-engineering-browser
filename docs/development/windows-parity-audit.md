@@ -121,8 +121,12 @@ evergreen default needs no decision to keep shipping.
 
 ### 6. Launcher leftovers
 
-- Native Console binding read is not ported (the console switches are
-  passed; reading the live binding back is not).
+- Native Console binding read is ported in the launcher (bounded wait
+  for `native-console/binding`/`binding.absent`, switches only from a
+  validated binding), but the backend arm still publishes
+  `binding.absent` on Windows: `wait_for_socket` in
+  `native_console/live.rs` returns false off Unix, so no binding is
+  ever published there yet and Brave starts without the switches.
 - Recorder restart while Brave runs is not ported; a recorder that
   dies mid-session ends the recording, and the end summary says so
   through the recovery/verify path.
@@ -142,4 +146,5 @@ evergreen default needs no decision to keep shipping.
    timestamping and `signtool verify`.
 5. WebView2 bootstrapper/fixed-runtime choice (Damian); evergreen
    ships meanwhile.
-6. Console binding read, recorder restart, backend drain signal.
+6. Backend Console binding publish on Windows, recorder restart,
+   backend drain signal.

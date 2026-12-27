@@ -71,8 +71,18 @@ before the broker starts and rewritten once Brave answers about the
 lists, as on macOS; captures this launcher cannot switch on are false
 and their browser support unknown, never guessed.
 
-Not yet: console binding read, recorder restart while Brave runs.
-Those stay with the slices that own them.
+With --native-console the live Console binding is read back before
+Brave starts, as on macOS (helpers.sh + browser.sh): the backend
+publishes native-console/binding (session id, socket, token file)
+or binding.absent, the launcher waits bounded for one marker, and
+Brave receives the --reb-native-console* switches only from a
+binding that validates whole. Absent, late or malformed is not
+fatal and grants nothing: capture starts without the switches and
+the summary says so, never with socket/token/session values the
+launcher guessed itself.
+
+Not yet: recorder restart while Brave runs. That stays with the
+slice that owns it.
 """
 
 from __future__ import annotations
@@ -185,6 +195,16 @@ class SessionPaths:
     @property
     def native_console_dir(self) -> Path:
         return self.session_dir / "native-console"
+
+    @property
+    def native_console_binding(self) -> Path:
+        # The backend's published marker (helpers.sh): binding, or
+        # binding.absent when no bridge could be armed.
+        return self.native_console_dir / "binding"
+
+    @property
+    def native_console_binding_absent(self) -> Path:
+        return self.native_console_dir / "binding.absent"
 
     @property
     def token_file(self) -> Path:
@@ -374,6 +394,13 @@ class Options:
             if not self.webview_runtime_dir.is_absolute():
                 raise LauncherError(
                     "WebView2 runtime dir must be an absolute path")
+        if self.native_console and self.brave_binary is None:
+            # The binding is read back for the capture browser;
+            # without Brave nothing would connect it, and the summary
+            # would claim switches no browser received.
+            raise LauncherError(
+                "--native-console needs --brave-binary: the live "
+                "Console binding is read back for Brave to connect")
         if self.native_debugger and self.brave_binary is None:
             # The backend would report the pausing debugger available for
             # a socket no Brave serves. Refuse instead of lying.
@@ -552,8 +579,110 @@ def brave_profile_dir(paths: SessionPaths, options: Options) -> Path:
     return options.brave_profile or paths.brave_profile
 
 
+# --------------------------------------------------------------------------
+# Native Console live binding (helpers.sh + browser.sh)
+#
+# The backend arms the bridge in a short private transport directory
+# and publishes exactly one marker in native_console_dir: "binding"
+# (three lines: bridge session id, socket string, token file) or
+# "binding.absent". The socket and token are the bridge's own, never
+# this session's console.sock and broker.token: guessing those would
+# point Brave at a pipe nobody serves, with a token nobody issued
+# for it.
+# --------------------------------------------------------------------------
+
+NATIVE_CONSOLE_BINDING_WAIT_SECONDS = 20.0  # helpers.sh: 400 x 0.05s
+_BINDING_SESSION_ID = re.compile(r"^[1-9][0-9]{0,19}$")  # browser.sh
+
+
+@dataclass(frozen=True)
+class NativeConsoleBinding:
+    session_id: str
+    socket: str
+    token_file: str
+
+
+def parse_native_console_binding(
+    text: str,
+) -> NativeConsoleBinding | None:
+    """One published binding, whole or nothing.
+
+    Shape mirrors spawn_bridge (native_console/process.rs): a u64 id
+    of at least 1, and console.sock beside token in one transport
+    directory. Anything else -- extra lines, a relative path, the
+    two files in different directories, a quote that would break
+    switch quoting -- is not a binding this launcher hands to Brave.
+    """
+    lines = text.splitlines()
+    if len(lines) != 3:
+        return None
+    session_id, socket, token_file = lines
+    if not _BINDING_SESSION_ID.match(session_id):
+        return None
+    if int(session_id) > 2**64 - 1:
+        return None
+    for value, name in ((socket, "console.sock"),
+                        (token_file, "token")):
+        if not ntpath.isabs(value) or ntpath.basename(value) != name:
+            return None
+        if any(ord(char) < 0x20 or char == '"' for char in value):
+            return None
+    if ntpath.dirname(socket) != ntpath.dirname(token_file):
+        return None
+    return NativeConsoleBinding(
+        session_id=session_id, socket=socket, token_file=token_file)
+
+
+def read_native_console_binding(
+    paths: SessionPaths,
+    *,
+    timeout_seconds: float = NATIVE_CONSOLE_BINDING_WAIT_SECONDS,
+    backend_alive=None,
+) -> NativeConsoleBinding | None:
+    """Wait bounded for the backend's marker; None grants nothing.
+
+    Absence is not fatal, as on macOS: binding.absent, a marker that
+    never comes, both markers at once, or a binding whose token
+    file is missing or malformed all return None, and Brave then
+    starts without the Console switches. A backend that dies while
+    waiting is fatal instead: the session it served is already gone.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        binding_file = paths.native_console_binding.is_file()
+        absent_file = paths.native_console_binding_absent.is_file()
+        if absent_file:
+            # Also both markers at once: exactly one marker describes
+            # an arm, so an absent beside a binding is ambiguous and
+            # grants nothing.
+            return None
+        if binding_file:
+            break
+        if backend_alive is not None and not backend_alive():
+            raise LauncherError(
+                "backend stopped while waiting for the native "
+                "Console binding")
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+    try:
+        binding = parse_native_console_binding(
+            paths.native_console_binding.read_text(
+                encoding="utf-8", errors="strict"))
+        if binding is None:
+            return None
+        token_text = Path(binding.token_file).read_text(
+            encoding="utf-8", errors="replace")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not validate_token_text(token_text):
+        return None
+    return binding
+
+
 def brave_command(
-    binaries: Binaries, paths: SessionPaths, options: Options
+    binaries: Binaries, paths: SessionPaths, options: Options,
+    *, native_console_binding: NativeConsoleBinding | None = None,
 ) -> list[str]:
     """Brave argv, mirroring scripts/live-session/browser.sh.
 
@@ -593,13 +722,18 @@ def brave_command(
             f"--reb-recorder-socket={paths.recorder_socket}",
             "--v8-cache-options=none",
         ]
-    if options.native_console:
+    if options.native_console and native_console_binding is not None:
+        # Only the binding the backend published (browser.sh): its
+        # socket string verbatim, so the pipe name Brave derives is
+        # the one the bridge serves. No binding, no switches.
         command += [
             "--reb-native-console",
             "--reb-native-console-live-binding",
-            f"--reb-native-console-socket={paths.console_socket}",
-            f"--reb-native-console-token-file={paths.token_file}",
-            f"--reb-native-console-session-id={paths.session_id}",
+            f"--reb-native-console-socket={native_console_binding.socket}",
+            "--reb-native-console-token-file="
+            f"{native_console_binding.token_file}",
+            "--reb-native-console-session-id="
+            f"{native_console_binding.session_id}",
         ]
     if options.native_debugger:
         # Value form only, as browser.sh: the overlay host reads the
@@ -1445,6 +1579,7 @@ def write_capture_configuration(
 def session_summary_lines(
     paths: SessionPaths, options: Options,
     shields: ShieldsLists | str,
+    native_console_binding: NativeConsoleBinding | None = None,
 ) -> list[str]:
     """Start summary, mirroring summary.sh for the switches owned here.
 
@@ -1570,10 +1705,21 @@ def session_summary_lines(
             "may wait for the recorder. Only for a target you own or are "
             "authorized to test"
         )
-    if options.native_console:
+    if options.native_console and native_console_binding is not None:
         lines.append(
             "Native Console: on for this session; Brave received the "
             "live-binding switches"
+        )
+    elif options.native_console:
+        lines.append(
+            "Native Console: requested, but the live Console binding "
+            "is unavailable, so Brave did not receive the "
+            "live-binding switches; capture continues without it"
+        )
+    else:
+        lines.append(
+            "Native Console: off; pass --native-console to read the "
+            "live Console binding back for Brave"
         )
     if options.native_debugger:
         lines.append(
@@ -2077,6 +2223,10 @@ class Session:
     # Installed before Brave starts (apply_shields_lists); its state
     # becomes loaded or not_confirmed in wait_brave_started.
     shields: ShieldsLists = field(default_factory=ShieldsLists)
+    # Read back from the backend before Brave starts when
+    # --native-console is on; None means Brave got no Console
+    # switches, and the summary says so.
+    native_console_binding: NativeConsoleBinding | None = None
     # Set by launch(); the smoke test sets them too so its stop drains and
     # verifies the (empty) recording. Without them finish_recording can
     # only drain, and says so instead of claiming a verdict.
@@ -2626,6 +2776,17 @@ def launch(
                 f"backend endpoint did not become ready. See: {backend.log_path}"
             )
 
+        if options.native_console:
+            # helpers.sh order: backend endpoint first, then the
+            # binding marker, then Brave. Bounded and fail-closed;
+            # see read_native_console_binding.
+            session.native_console_binding = (
+                read_native_console_binding(
+                    paths,
+                    backend_alive=lambda: (
+                        backend.process.poll() is None),
+                ))
+
         if options.webview_host:
             host = session.start(
                 "windows-host",
@@ -2646,7 +2807,11 @@ def launch(
 
         if options.brave_binary is not None:
             brave = session.start(
-                "brave", brave_command(binaries, paths, options)
+                "brave",
+                brave_command(
+                    binaries, paths, options,
+                    native_console_binding=(
+                        session.native_console_binding)),
             )
             session.wait_brave_started(brave, options)
             # Brave's answer about the lists replaces "loading" in the
@@ -2753,7 +2918,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     for line in session_summary_lines(
-        session.paths, session.options, session.shields
+        session.paths, session.options, session.shields,
+        session.native_console_binding,
     ):
         print(line)
     print(f"Session folder: {session.paths.session_dir}")

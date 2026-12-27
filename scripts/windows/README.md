@@ -20,7 +20,12 @@ session directory (`--brave-profile` for a shared one), switches mirror
 `scripts/live-session/browser.sh` including the identical `--reb-*-socket`
 strings, recording mode adds `--reb-complete-recording` +
 `--reb-recorder-socket` + `--v8-cache-options=none`, `--native-console`
-adds the console switches, `--native-debugger` turns on the pausing
+reads the live Console binding back before Brave starts (the backend
+publishes `native-console/binding` or `binding.absent`, as in
+`helpers.sh`; Brave gets the console switches only from a binding that
+validates whole, and an absent, late or malformed one grants nothing
+while capture still starts, with the summary saying so; it refuses to
+start without `--brave-binary`), `--native-debugger` turns on the pausing
 debugger experiment (Brave gets `--reb-native-debugger=<socket>`, the
 backend `--native-debugger-socket` with the identical absolute string
 inside the session directory, so both derive the same named pipe; it
@@ -113,8 +118,7 @@ session like on macOS (`--follow <launcher pid>`); it stops with the
 middle group so its last look reads the final events, and the launcher
 refuses to start without it.
 
-Not yet: native Console binding read and recorder restart while
-Brave runs. The remaining Windows parity queue (Brave artifact and
+Not yet: recorder restart while Brave runs. The remaining Windows parity queue (Brave artifact and
 acceptance, live Wasm instance entry, replay sandbox, signing and
 WebView2 decisions) is
 [`docs/development/windows-parity-audit.md`](../../docs/development/windows-parity-audit.md).

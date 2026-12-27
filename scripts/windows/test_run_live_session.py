@@ -159,13 +159,30 @@ class BraveCommandTest(unittest.TestCase):
             category_mask=512, recording_mode="light", native_console=True,
             brave_binary=Path("/brave/brave.exe"),
             start_url="https://example.test/")
-        command = launcher.brave_command(self.binaries, self.paths, options)
+        binding = launcher.NativeConsoleBinding(
+            session_id="123456789",
+            socket=r"C:\Temp\reb-console-live.abc\console.sock",
+            token_file=r"C:\Temp\reb-console-live.abc\token")
+        command = launcher.brave_command(
+            self.binaries, self.paths, options,
+            native_console_binding=binding)
         self.assertIn(f"--reb-broker-socket={self.paths.broker_socket}", command)
         self.assertIn(
             f"--reb-artifact-socket={self.paths.artifact_socket}", command)
         self.assertIn(
             f"--reb-recorder-socket={self.paths.recorder_socket}", command)
+        # The Console switches carry the published binding verbatim,
+        # never this session's own console socket/token/id.
+        self.assertIn("--reb-native-console", command)
+        self.assertIn("--reb-native-console-live-binding", command)
         self.assertIn(
+            f"--reb-native-console-socket={binding.socket}", command)
+        self.assertIn(
+            f"--reb-native-console-token-file={binding.token_file}",
+            command)
+        self.assertIn(
+            "--reb-native-console-session-id=123456789", command)
+        self.assertNotIn(
             f"--reb-native-console-socket={self.paths.console_socket}", command)
         self.assertIn("--reb-complete-recording", command)
         self.assertIn("--v8-cache-options=none", command)
@@ -326,6 +343,179 @@ class LiveWasmTest(unittest.TestCase):
         self.assertIn("Live Wasm: off; pass --live-wasm", off)
 
 
+class NativeConsoleBindingTest(unittest.TestCase):
+    """--native-console: the binding is read back, never guessed.
+
+    helpers.sh waits bounded for native-console/binding or
+    binding.absent and browser.sh hands Brave the switches only
+    from a binding that validates whole; absent or malformed
+    grants nothing and capture still starts.
+    """
+
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+        self.binding = launcher.NativeConsoleBinding(
+            session_id="123456789",
+            socket=r"C:\Temp\reb-console-live.abc\console.sock",
+            token_file=r"C:\Temp\reb-console-live.abc\token")
+
+    def test_parse_accepts_the_published_shape(self):
+        text = ("123456789\n"
+                r"C:\Temp\reb-console-live.abc\console.sock" "\n"
+                r"C:\Temp\reb-console-live.abc\token" "\n")
+        self.assertEqual(
+            launcher.parse_native_console_binding(text), self.binding)
+
+    def test_parse_refuses_anything_else_whole(self):
+        good_socket = r"C:\Temp\reb-console-live.abc\console.sock"
+        good_token = r"C:\Temp\reb-console-live.abc\token"
+        refused = [
+            "",
+            f"123\n{good_socket}\n",
+            f"123\n{good_socket}\n{good_token}\nextra\n",
+            f"0\n{good_socket}\n{good_token}\n",
+            f"0123\n{good_socket}\n{good_token}\n",
+            f"123456789012345678901\n{good_socket}\n{good_token}\n",
+            # Twenty digits, but past the u64 the bridge mints.
+            f"99999999999999999999\n{good_socket}\n{good_token}\n",
+            f" 123\n{good_socket}\n{good_token}\n",
+            f"123\nconsole.sock\n{good_token}\n",
+            f"123\n{good_socket}\ntoken\n",
+            "123\n" + r"C:\Temp\other\console.sock"
+            + f"\n{good_token}\n",
+            "123\n" + r"C:\Temp\reb-console-live.abc\other.sock"
+            + f"\n{good_token}\n",
+            f"123\n{good_socket}\n{good_token}.txt\n",
+            '123\n"C:\\Temp\\console.sock"\n' + good_token + "\n",
+        ]
+        for text in refused:
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    launcher.parse_native_console_binding(text))
+
+    def _session_paths(self, directory):
+        paths = launcher.SessionPaths(Path(directory) / "42", 42)
+        paths.native_console_dir.mkdir(parents=True)
+        transport = Path(directory) / "reb-console-live.abc"
+        transport.mkdir()
+        return paths, transport
+
+    def _publish(self, paths, transport, token_text="ab" * 32 + "\n"):
+        (transport / "token").write_text(token_text)
+        paths.native_console_binding.write_text(
+            f"123456789\n{transport / 'console.sock'}\n"
+            f"{transport / 'token'}\n")
+
+    def test_read_published_binding_with_its_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, transport = self._session_paths(directory)
+            self._publish(paths, transport)
+            binding = launcher.read_native_console_binding(
+                paths, timeout_seconds=0)
+            self.assertEqual(binding.session_id, "123456789")
+            self.assertEqual(
+                binding.socket, str(transport / "console.sock"))
+            self.assertEqual(
+                binding.token_file, str(transport / "token"))
+
+    def test_read_absent_late_and_ambiguous_grant_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, transport = self._session_paths(directory)
+            # No marker yet and no time left: unavailable, not fatal.
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+            paths.native_console_binding_absent.write_text("")
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+            # Both markers at once is not an arm anyone published.
+            self._publish(paths, transport)
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+
+    def test_read_malformed_binding_or_token_grants_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, transport = self._session_paths(directory)
+            paths.native_console_binding.write_text("not a binding\n")
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+            # A well-shaped binding whose token file is gone.
+            paths.native_console_binding.write_text(
+                f"123\n{transport / 'console.sock'}\n"
+                f"{transport / 'token'}\n")
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+            # And one whose token is not the bridge's secret shape.
+            self._publish(paths, transport, token_text="xyz\n")
+            self.assertIsNone(launcher.read_native_console_binding(
+                paths, timeout_seconds=0))
+
+    def test_read_waits_for_a_late_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, transport = self._session_paths(directory)
+            published = []
+
+            def alive():
+                if not published:
+                    published.append(True)
+                    self._publish(paths, transport)
+                return True
+
+            binding = launcher.read_native_console_binding(
+                paths, timeout_seconds=5, backend_alive=alive)
+            self.assertEqual(binding.session_id, "123456789")
+
+    def test_read_backend_death_is_fatal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, _transport = self._session_paths(directory)
+            with self.assertRaises(launcher.LauncherError):
+                launcher.read_native_console_binding(
+                    paths, timeout_seconds=5,
+                    backend_alive=lambda: False)
+
+    def test_no_binding_no_switches_and_opt_in_gates_them(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), native_console=True)
+        command = launcher.brave_command(
+            self.binaries, self.paths, options)
+        self.assertFalse(any(
+            arg.startswith("--reb-native-console") for arg in command))
+        # A binding alone does not turn the Console on either.
+        command = launcher.brave_command(
+            self.binaries, self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe")),
+            native_console_binding=self.binding)
+        self.assertFalse(any(
+            arg.startswith("--reb-native-console") for arg in command))
+
+    def test_refused_without_brave_binary(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(native_console=True).validate()
+        launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            native_console=True).validate()
+
+    def test_summary_states_bound_unavailable_and_off(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), native_console=True)
+        bound = "\n".join(launcher.session_summary_lines(
+            self.paths, options, "off", self.binding))
+        self.assertIn("Native Console: on", bound)
+        unavailable = "\n".join(launcher.session_summary_lines(
+            self.paths, options, "off"))
+        self.assertIn(
+            "Native Console: requested, but the live Console "
+            "binding is unavailable", unavailable)
+        self.assertIn(
+            "Brave did not receive the live-binding switches",
+            unavailable)
+        off = "\n".join(launcher.session_summary_lines(
+            self.paths, launcher.Options(), "off"))
+        self.assertIn(
+            "Native Console: off; pass --native-console", off)
+
+
 class SessionSummaryTest(unittest.TestCase):
     def setUp(self):
         self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
@@ -365,8 +555,12 @@ class SessionSummaryTest(unittest.TestCase):
             recording_mode="light", brave_binary=Path("/brave/brave.exe"),
             brave_profile=Path("/profiles/research"), native_console=True,
             allow_sensitive_artifacts=True)
+        binding = launcher.NativeConsoleBinding(
+            session_id="123456789",
+            socket=r"C:\Temp\reb-console-live.abc\console.sock",
+            token_file=r"C:\Temp\reb-console-live.abc\token")
         text = "\n".join(launcher.session_summary_lines(
-            self.paths, options, "not_confirmed"))
+            self.paths, options, "not_confirmed", binding))
         self.assertIn("Shields filter lists: not confirmed", text)
         self.assertIn(f"{Path('/profiles/research')} (--brave-profile)", text)
         self.assertIn("Light recording: on", text)
