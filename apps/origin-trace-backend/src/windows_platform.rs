@@ -137,10 +137,13 @@ pub(crate) fn js_worker_job_limits(
     let memory = (ceiling != u64::MAX).then(|| ceiling.saturating_add(4 << 30));
     let cpu = deadline.map(|deadline| {
         i64::try_from(
-            deadline
-                .as_secs()
+            // Milliseconds, not seconds: a sub-second test deadline must
+            // not round the CPU backstop down to zero and kill the worker
+            // at spawn.
+            u64::try_from(deadline.as_millis())
+                .unwrap_or(u64::MAX)
                 .saturating_mul(8)
-                .saturating_mul(10_000_000),
+                .saturating_mul(10_000),
         )
         .unwrap_or(i64::MAX)
     });
