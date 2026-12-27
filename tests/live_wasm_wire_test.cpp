@@ -302,8 +302,8 @@ void Answers() {
          "the refusal echoes the requested identity");
 
   for (const auto& [operation, action] :
-       {std::pair<std::uint16_t, const char*>{3, "write_memory"},
-        {4, "call_export"}, {5, "call_function"}}) {
+       {std::pair<std::uint16_t, const char*>{std::uint16_t{3}, "write_memory"},
+        {std::uint16_t{4}, "call_export"}, {std::uint16_t{5}, "call_function"}}) {
     std::vector<std::byte> payload;
     if (operation == 3) {
       payload = NamePayload("memory");
