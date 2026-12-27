@@ -1301,7 +1301,7 @@ fn build_command_line(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<Vec
 }
 
 /// A JS worker spawned inside the `reb.js-worker.v1` AppContainer with zero
-/// capabilities, a three-pipe handle whitelist, an empty environment, and a
+/// capabilities, a three-pipe handle whitelist, a `SystemRoot`-only environment, and a
 /// fail-closed Job Object assigned before the worker was resumed. Dropping
 /// it terminates the job, so a dropped future cannot leave a worker behind.
 /// Wired into `worker::run` by the next sandbox slice; until then only the
@@ -1410,7 +1410,7 @@ fn close_handle(handle: HANDLE) {
 
 /// Spawns `exe` as a contained JS worker: AppContainer profile
 /// `reb.js-worker.v1` with zero capabilities, exactly its three pipes
-/// inherited, empty environment, child-process creation restricted, and a
+/// inherited, `SystemRoot`-only environment, child-process creation restricted, and a
 /// Job Object (kill-on-close, one active process, UI restrictions, plus the
 /// optional memory / CPU-time backstops) assigned while the worker is still
 /// suspended. Every step is fail-closed: any error terminates the suspended
@@ -1565,8 +1565,29 @@ pub(crate) fn spawn_contained_worker(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .and_then(|parent| wide_null(parent.as_os_str()).ok());
-    // Empty environment block: one empty string, double-NUL terminated.
-    let environment = [0u16, 0];
+    // Environment: exactly `SystemRoot`, which AppContainer process
+    // creation requires (an empty block fails with ERROR_ENVVAR_NOT_FOUND,
+    // observed in CI); nothing else is inherited. Double-NUL terminated.
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let mut environment: Vec<u16> = OsStr::new("SystemRoot=")
+        .encode_wide()
+        .chain(system_root.encode_wide())
+        .collect();
+    if environment.contains(&0) {
+        // SAFETY: the list was successfully initialized above.
+        unsafe {
+            DeleteProcThreadAttributeList(attribute_list);
+        }
+        cleanup_pipes(&child_handles);
+        cleanup_pipes(&parent_handles);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SystemRoot contains an interior NUL unit",
+        ));
+    }
+    environment.extend_from_slice(&[0, 0]);
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1904,7 +1925,7 @@ mod tests {
     /// Runs only inside the contained worker spawned by
     /// `contained_worker_passes_verification_and_capabilities_proof`.
     /// Asserts the Windows equivalents of the POSIX `capabilities` fault:
-    /// containment verification passes, the environment is empty, loopback
+    /// containment verification passes, the environment is exactly `SystemRoot`, loopback
     /// TCP is denied, a user-profile file cannot be opened, and no child
     /// process can be created.
     #[test]
@@ -1912,11 +1933,13 @@ mod tests {
     fn contained_child_probe() {
         use std::io::Read as _;
         verify_js_worker_containment().unwrap();
+        let environment: Vec<_> = std::env::vars_os().collect();
         assert_eq!(
-            std::env::vars_os().count(),
-            0,
-            "contained worker environment must be empty"
+            environment.len(),
+            1,
+            "contained worker environment must hold only SystemRoot: {environment:?}"
         );
+        assert_eq!(environment[0].0, "SystemRoot");
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
         let private_file = input.trim();
