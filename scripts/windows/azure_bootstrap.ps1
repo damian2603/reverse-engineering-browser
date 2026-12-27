@@ -557,6 +557,13 @@ function Invoke-BraveInit {
 # ----------------------------------------------------------------- sync
 function Invoke-Sync {
   Set-BuildEnv
+  # Clone phase is skipped on rerun, so refresh repo scripts here or a
+  # pushed brave_sync/contract fix never reaches this VM. Untracked
+  # browser\worktree (the Brave checkout) is kept by reset --hard.
+  git -C $Root fetch --quiet --depth 1 origin $Branch
+  if ($LASTEXITCODE -ne 0) { throw 'repo fetch failed before sync' }
+  git -C $Root reset --hard --quiet FETCH_HEAD
+  Write-Log "repo head before sync: $(git -C $Root rev-parse --short HEAD)"
   # Never pipe a native command's stderr through PowerShell here:
   # PS 5.1 wraps each stderr line in an ErrorRecord and, with
   # $ErrorActionPreference='Stop', the FIRST traceback line becomes a
