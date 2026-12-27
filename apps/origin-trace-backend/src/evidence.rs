@@ -546,6 +546,8 @@ fn skip_line(reader: &mut impl BufRead) -> std::io::Result<(u64, bool)> {
 
 #[cfg(unix)]
 pub(crate) mod frozen;
+#[cfg(windows)]
+mod windows_clear;
 
 /// Event clear participates in the same lifetime lease as both export and the
 /// broker. Sidecars remain under that ownership until all truncations finish.
@@ -588,7 +590,11 @@ pub fn clear_stores(paths: &[std::path::PathBuf]) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_clear::clear_stores(paths)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = paths;
         Err(
