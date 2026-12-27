@@ -886,8 +886,8 @@ mod tests {
                 stream.read_exact(&mut byte).expect("byte arrives");
                 byte
             });
-            let mut client = connect_verified(&socket, Duration::from_secs(5))
-                .expect("real client connects");
+            let mut client =
+                connect_verified(&socket, Duration::from_secs(5)).expect("real client connects");
             client.write_all(b"x").expect("write");
             assert_eq!(server.join().expect("server finishes"), *b"x");
         }
