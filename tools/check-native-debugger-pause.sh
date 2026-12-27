@@ -36,6 +36,7 @@ headers=(
   base/memory/raw_ptr.h base/memory/raw_ref.h base/memory/ref_counted.h
   base/memory/scoped_refptr.h base/memory/weak_ptr.h base/no_destructor.h
   base/posix/eintr_wrapper.h base/strings/string_number_conversions.h base/strings/string_util.h
+  base/strings/utf_string_conversions.h
   base/synchronization/waitable_event.h base/task/bind_post_task.h
   base/task/sequenced_task_runner.h base/task/task_traits.h
   base/task/single_thread_task_runner.h base/task/single_thread_task_runner_thread_mode.h
