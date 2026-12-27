@@ -75,10 +75,11 @@ struct WindowsOwner {
 #[cfg(windows)]
 impl WindowsOwner {
     fn open(owner: i32) -> Self {
+        use windows_sys::Win32::Foundation::FALSE;
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
         let handle = if let Ok(owner) = u32::try_from(owner) {
             // SAFETY: a plain pid lookup; the handle is closed in Drop.
-            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, owner) };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, FALSE, owner) };
             if handle.is_null() { None } else { Some(handle) }
         } else {
             None
