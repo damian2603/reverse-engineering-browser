@@ -48,7 +48,11 @@ same stop order; stopping the launcher closes the window first
 (WM_CLOSE), before the middle group, so the UI never outlives its
 backend. Without the flag the loopback UI is opened by hand, as before.
 
-Not yet: Shields list installation, VM analyzer, console binding read,
+The VM analyzer (origin-trace-vm --follow) runs for the whole session
+like on macOS: started after the recorder, stopped with the middle
+group so its last look reads what the broker and receiver stored last.
+
+Not yet: Shields list installation, console binding read,
 recorder restart while Brave runs, graceful Brave close (WM_CLOSE).
 Those stay with the slices that own them.
 """
@@ -234,9 +238,16 @@ class Binaries:
     # Optional so existing constructions keep working; from_build_dir
     # always sets it, and missing() requires it only with --webview-host.
     windows_host: Path | None = None
+    # Sibling of the backend by default (both are Rust workspace
+    # binaries); --vm-analyzer overrides. Required: a session without
+    # analysis is not the session the UI promises, as in preflight.sh.
+    vm_analyzer: Path | None = None
 
     @classmethod
-    def from_build_dir(cls, build_dir: Path, backend: Path) -> "Binaries":
+    def from_build_dir(
+        cls, build_dir: Path, backend: Path,
+        vm_analyzer: Path | None = None,
+    ) -> "Binaries":
         return cls(
             broker=build_dir / "reb-event-broker.exe",
             artifact_receiver=build_dir / "reb-artifact-receiver.exe",
@@ -246,6 +257,7 @@ class Binaries:
             decoder=build_dir / "reb-decoder.exe",
             recording_verify=build_dir / "reb-recording-verify.exe",
             windows_host=build_dir / "reb-windows-host.exe",
+            vm_analyzer=vm_analyzer or backend.parent / "origin-trace-vm.exe",
         )
 
     def missing(
@@ -261,6 +273,8 @@ class Binaries:
             self.console,
             self.backend,
             self.decoder,
+            self.vm_analyzer
+            or Path("origin-trace-vm.exe (not configured)"),
         ]
         if recording_mode != "off":
             required.append(self.recording_verify)
@@ -379,6 +393,27 @@ def windows_host_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
     return [
         str(binaries.windows_host),
         "--endpoint-file", str(paths.endpoint_file),
+    ]
+
+
+def vm_analyzer_command(
+    binaries: Binaries, paths: SessionPaths, *, launcher_pid: int
+) -> list[str]:
+    """One analyzer for the whole session, as helpers.sh starts it.
+
+    --follow takes the launcher pid: the analyzer re-analyzes when the
+    artifacts change, looks a last time when stopped with the middle
+    group (CTRL_BREAK), and ends on its own if the launcher dies first.
+    """
+    if binaries.vm_analyzer is None:
+        raise LauncherError(
+            "VM analyzer not configured: pass --vm-analyzer or place "
+            "origin-trace-vm.exe beside the backend")
+    return [
+        str(binaries.vm_analyzer),
+        "--artifacts", str(paths.artifact_store),
+        "--events", str(paths.store),
+        "--follow", str(launcher_pid),
     ]
 
 
@@ -722,7 +757,8 @@ def transport_note(brave_log_text: str) -> str:
 # the recorder last of all, drained by finish_recording. Names not listed
 # stop with the middle group, never before Brave or after the recorder.
 _STOP_GROUPS = (("brave", "windows-host"),
-                ("broker", "artifact-receiver", "console", "backend"),
+                ("broker", "artifact-receiver", "console", "backend",
+                 "vm-analyzer"),
                 ("recorder",))
 
 
@@ -1264,6 +1300,21 @@ def launch(
             )
             session.wait_listening(recorder)
 
+        analyzer = session.start(
+            "vm-analyzer",
+            vm_analyzer_command(binaries, paths, launcher_pid=os.getpid()),
+        )
+        # No listening line to wait for; an analyzer that dies at once
+        # (bad store path, missing runtime) fails the session closed
+        # instead of leaving the UI without analysis all session.
+        time.sleep(0.5)
+        if analyzer.process.poll() is not None:
+            raise LauncherError(
+                f"VM analyzer stopped during startup "
+                f"(exit {analyzer.process.returncode}). "
+                f"See: {analyzer.log_path}"
+            )
+
         backend = session.start(
             "backend",
             backend_command(
@@ -1333,6 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session-root", required=True, type=Path)
     parser.add_argument("--build-dir", required=True, type=Path)
     parser.add_argument("--backend", required=True, type=Path)
+    parser.add_argument(
+        "--vm-analyzer", type=Path,
+        help="origin-trace-vm.exe (default: beside --backend)")
     parser.add_argument("--category-mask", type=int, default=0)
     parser.add_argument("--duration-seconds", type=int,
                         default=OPEN_ENDED_DURATION_SECONDS)
@@ -1367,7 +1421,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         session = launch(
             session_root=args.session_root,
-            binaries=Binaries.from_build_dir(args.build_dir, args.backend),
+            binaries=Binaries.from_build_dir(
+                args.build_dir, args.backend, args.vm_analyzer),
             options=Options(
                 category_mask=args.category_mask,
                 duration_seconds=args.duration_seconds,

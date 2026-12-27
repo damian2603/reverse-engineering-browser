@@ -8,7 +8,7 @@ Layout inside the archive (single top-level directory):
       bin/                    reb-event-broker.exe, reb-artifact-receiver.exe,
                               reb-recorder.exe, reb-console.exe,
                               reb-decoder.exe, reb-windows-host.exe,
-                              origin-trace-backend.exe
+                              origin-trace-backend.exe, origin-trace-vm.exe
       launcher/               run_live_session.py
       licenses/               zlib-LICENSE.txt (decoder links zlib statically),
                               webview2-LICENSE.txt + webview2-NOTICE.txt
@@ -63,6 +63,7 @@ WEBVIEW2_LICENSE_NAMES = ("webview2-LICENSE.txt", "webview2-NOTICE.txt")
 # a shared-loader build this package does not carry.
 WEBVIEW2_DLL_NAME = "WebView2Loader.dll"
 BACKEND_NAME = "origin-trace-backend.exe"
+VM_ANALYZER_NAME = "origin-trace-vm.exe"
 EXCLUDED_SUFFIXES = {".pdb", ".lib", ".exp", ".obj", ".ilk", ".iobj", ".ipdb"}
 FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 MANIFEST_NAME = "MANIFEST.json"
@@ -110,6 +111,7 @@ def plan_entries(
     backend: Path,
     launcher: Path,
     version: str,
+    vm_analyzer: Path | None = None,
 ) -> list[Entry]:
     root = f"reb-windows-{version}"
     entries = brave_entries(brave_dir, root)
@@ -151,6 +153,12 @@ def plan_entries(
     if not backend.is_file():
         raise PackageError(f"backend missing: {backend}")
     entries.append(Entry(f"{root}/bin/{BACKEND_NAME}", backend))
+    # The launcher requires the analyzer beside the backend; a package
+    # without it would refuse to start, so refuse to build it instead.
+    analyzer = vm_analyzer or backend.parent / VM_ANALYZER_NAME
+    if not analyzer.is_file():
+        raise PackageError(f"VM analyzer missing: {analyzer}")
+    entries.append(Entry(f"{root}/bin/{VM_ANALYZER_NAME}", analyzer))
     if not launcher.is_file():
         raise PackageError(f"launcher missing: {launcher}")
     entries.append(Entry(f"{root}/launcher/run_live_session.py", launcher))
@@ -185,7 +193,8 @@ launcher refuses to reuse an existing one.
 
 - `brave/` — instrumented Brave component build (overlay probes included)
 - `bin/` — event broker, artifact receiver, recorder, native console,
-  decoder, WebView2 host shell, Origin Trace backend
+  decoder, WebView2 host shell, Origin Trace backend and
+  VM analyzer
 - `licenses/` — the zlib license (decoder links zlib statically) and the
   WebView2 license/notice (host links the loader statically)
 - `launcher/` — live-session launcher
@@ -224,8 +233,10 @@ def build_package(
     version: str,
     commit: str,
     output: Path,
+    vm_analyzer: Path | None = None,
 ) -> dict:
-    entries = plan_entries(brave_dir, services_dir, backend, launcher, version)
+    entries = plan_entries(
+        brave_dir, services_dir, backend, launcher, version, vm_analyzer)
     manifest = manifest_for(entries, version, commit)
     root = f"reb-windows-{version}"
     manifest_entry = Entry(
@@ -276,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--brave-dir", type=Path)
     parser.add_argument("--services-dir", type=Path)
     parser.add_argument("--backend", type=Path)
+    parser.add_argument(
+        "--vm-analyzer", type=Path,
+        help="origin-trace-vm.exe (default: beside --backend)")
     default_launcher = Path(__file__).with_name("run_live_session.py")
     parser.add_argument("--launcher", type=Path, default=default_launcher)
     parser.add_argument("--version", default="0.1.0")
@@ -310,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
             args.version,
             args.commit,
             output,
+            args.vm_analyzer,
         )
     except PackageError as error:
         print(f"package refused: {error}", file=sys.stderr)

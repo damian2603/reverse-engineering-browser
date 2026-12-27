@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "../local_resources.hpp"
+#include "../utf8_argv.hpp"
 #include "../stop_record.hpp"
 #include "../stop_signal.hpp"
 #include "reb/artifact.hpp"
@@ -529,7 +530,16 @@ std::string RunningRecord(const Options& options, const Recovery& recovery) {
 
 }  // namespace
 
-int main(const int argc, char* argv[]) {
+int main(const int plain_argc, char* plain_argv[]) {
+  // Paths arrive as UTF-8 even when the session folder is outside the
+  // ANSI codepage; a command line that cannot convert refuses to start.
+  reb::services::Utf8Argv utf8_argv;
+  if (!utf8_argv.Load(plain_argc, plain_argv)) {
+    std::cerr << "Unable to read the command line as UTF-8\n";
+    return 2;
+  }
+  const int argc = utf8_argv.argc;
+  char** const argv = utf8_argv.argv;
 #if defined(_WIN32)
   // Artifact frames are binary; the CRT would otherwise translate newlines
   // in the standard-input mode and corrupt them.

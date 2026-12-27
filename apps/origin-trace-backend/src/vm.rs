@@ -34,7 +34,6 @@ pub(crate) use input::Runtime;
 mod artifact;
 mod build;
 mod contents;
-#[cfg(unix)]
 mod follow;
 mod js_rules;
 mod progress;
@@ -49,7 +48,6 @@ pub(crate) use artifact::{analyze_with_meter, classification_under, javascript_c
 pub(crate) use artifact::{analyze_with_roles, dispatch_roles};
 use build::Kept;
 use build::build_documents;
-#[cfg(unix)]
 pub use follow::follow;
 pub(crate) use js_rules::{closings, mask};
 use progress::Progress;

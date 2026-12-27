@@ -40,7 +40,7 @@ exist on Windows yet (canvas, request content).
 
 Stopping mirrors `scripts/live-session/cleanup.sh`, in order: Brave first
 (so its last records reach the broker while the broker still reads), then
-broker/receiver/console/backend together, and the recorder last. Every
+broker/receiver/console/backend/VM analyzer together, and the recorder last. Every
 helper runs in its own process group and is asked to end with
 `CTRL_BREAK_EVENT` — the `SIGBREAK` the services install a stop handler
 for — never `TerminateProcess` first, which drains nothing; kill is only
@@ -73,7 +73,13 @@ startup (missing WebView2 runtime, second instance) fails the session
 visibly instead of leaving it windowless. Without the flag the loopback
 UI is opened by hand, as before.
 
-Not yet: Shields list installation, VM analyzer, native Console binding
+The VM analyzer (`origin-trace-vm.exe`, beside `--backend` by default,
+`--vm-analyzer` to override) starts after the recorder and follows the
+session like on macOS (`--follow <launcher pid>`); it stops with the
+middle group so its last look reads the final events, and the launcher
+refuses to start without it.
+
+Not yet: Shields list installation, native Console binding
 read, recorder restart while Brave runs, graceful Brave close.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned

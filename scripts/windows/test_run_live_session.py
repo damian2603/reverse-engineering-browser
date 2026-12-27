@@ -394,6 +394,30 @@ class RecorderDrainVerifyTest(unittest.TestCase):
         self.assertEqual(plan[0], ["windows-host"])
         self.assertEqual(plan[-1], ["recorder"])
 
+    def test_vm_analyzer_command_follows_launcher(self):
+        command = launcher.vm_analyzer_command(
+            self.binaries, self.paths, launcher_pid=4242)
+        self.assertTrue(command[0].endswith("origin-trace-vm.exe"))
+        self.assertEqual(
+            command[command.index("--artifacts") + 1],
+            str(self.paths.artifact_store))
+        self.assertEqual(
+            command[command.index("--events") + 1], str(self.paths.store))
+        self.assertEqual(command[command.index("--follow") + 1], "4242")
+
+    def test_vm_analyzer_required_and_beside_backend_by_default(self):
+        self.assertEqual(
+            self.binaries.vm_analyzer,
+            Path("/build/origin-trace-vm.exe"))
+        self.assertIn(self.binaries.vm_analyzer, self.binaries.missing())
+
+    def test_shutdown_plan_analyzer_stops_with_middle_group(self):
+        plan = launcher.shutdown_plan(
+            ["broker", "vm-analyzer", "backend", "recorder", "brave"])
+        self.assertEqual(plan[0], ["brave"])
+        self.assertIn("vm-analyzer", plan[1])
+        self.assertEqual(plan[-1], ["recorder"])
+
     def test_verifier_required_only_when_recording(self):
         off = self.binaries.missing("off")
         light = self.binaries.missing("light")

@@ -28,6 +28,7 @@ def make_tree(base: Path) -> dict[str, Path]:
         (services / name).write_text("webview2 license\n")
     backend = base / "origin-trace-backend.exe"
     backend.write_bytes(b"backend")
+    (base / "origin-trace-vm.exe").write_bytes(b"vm analyzer")
     launcher = base / "run_live_session.py"
     launcher.write_text("# launcher\n")
     return {
@@ -74,6 +75,7 @@ class PackageZipTest(unittest.TestCase):
                 "reb-windows-0.1.0/licenses/webview2-NOTICE.txt", names
             )
             self.assertIn("reb-windows-0.1.0/bin/origin-trace-backend.exe", names)
+            self.assertIn("reb-windows-0.1.0/bin/origin-trace-vm.exe", names)
             self.assertIn(
                 "reb-windows-0.1.0/launcher/run_live_session.py", names
             )

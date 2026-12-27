@@ -12,27 +12,46 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+#[cfg(windows)]
+use tokio::signal::windows::ctrl_break;
 
 /// How often the manifest is looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Analyzes the stores now and after each change of the artifacts, until it is
-/// told to stop (SIGTERM) or `owner`, the process that started this one, has
+/// told to stop (SIGTERM, CTRL_BREAK on Windows) or `owner`, the process that started this one, has
 /// ended. Then it looks a last time, also at events stored since. What fails is
 /// said on standard error and tried again with the next change.
 pub fn follow(root: &Path, event_store: &Path, owner: i32) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    #[cfg(unix)]
     let mut stop = runtime.block_on(async { signal(SignalKind::terminate()) })?;
+    // The Windows launcher stops its children with CTRL_BREAK_EVENT, the
+    // SIGBREAK the services install a handler for; that is the stop here.
+    #[cfg(windows)]
+    let mut stop = runtime.block_on(async { ctrl_break() })?;
+    #[cfg(windows)]
+    let owner_alive = WindowsOwner::open(owner);
     let report = |outcome| {
         if let Some(Err(error)) = outcome {
             eprintln!("VM analysis failed: {error}");
         }
     };
     let mut follower = Follower::new(root, event_store);
+    #[cfg(unix)]
     while unsafe { libc::getppid() } == owner {
+        report(follower.look());
+        let told = async { tokio::time::timeout(LOOK_EVERY, stop.recv()).await };
+        if runtime.block_on(told).is_ok() {
+            break;
+        }
+    }
+    #[cfg(windows)]
+    while owner_alive.alive() {
         report(follower.look());
         let told = async { tokio::time::timeout(LOOK_EVERY, stop.recv()).await };
         if runtime.block_on(told).is_ok() {
@@ -41,6 +60,50 @@ pub fn follow(root: &Path, event_store: &Path, owner: i32) -> std::io::Result<()
     }
     report(follower.last_look());
     Ok(())
+}
+
+/// The launcher process, held by handle so a reused pid cannot keep the
+/// analyzer following a session whose owner is gone. A pid that cannot be
+/// opened is already gone (or was never ours): follow ends after the last
+/// look instead of running forever.
+#[cfg(windows)]
+struct WindowsOwner {
+    handle: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(windows)]
+impl WindowsOwner {
+    fn open(owner: i32) -> Self {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let handle = if owner > 0 {
+            // SAFETY: a plain pid lookup; the handle is closed in Drop.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, owner as u32) };
+            if handle.is_null() { None } else { Some(handle) }
+        } else {
+            None
+        };
+        Self { handle }
+    }
+
+    fn alive(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        match self.handle {
+            // SAFETY: the handle is ours and stays open for the wait.
+            Some(handle) => unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT,
+            None => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsOwner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: opened by OpenProcess above, closed exactly once.
+            let _ = unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        }
+    }
 }
 
 struct Follower {

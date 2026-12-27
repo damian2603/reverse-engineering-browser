@@ -138,10 +138,15 @@ make brave-probe-check
 
 See [fast browser builds](docs/development/fast-browser-builds.md) and the
 [integrated build path](docs/development/integrated-brave-build.md). The
-packaged app is macOS-only. The
-[Windows and Linux guide](docs/development/windows-linux-build.md) covers the
-native Windows build of the standalone C++ core and services, the Linux
-development UI and an unverified WSL 2 route.
+packaged app is macOS-only. A Windows preview is in progress on the
+`windows-port-jaga` branch: native services, the Rust backend, the
+live-session launcher, a WebView2 host shell and the VM analyzer are
+CI-verified on Windows, packaged as an unsigned ZIP with a SHA-256
+manifest; the instrumented Brave build and capture acceptance are the
+remaining gate. See the
+[Windows release notes](docs/development/windows-release-notes.md) and
+the [Windows and Linux guide](docs/development/windows-linux-build.md),
+which also covers the Linux development UI and an unverified WSL 2 route.
 
 Before a pull request, run `make lint`, `make check`, `make e2e`, and
 `make sanitize`. `make agent-preflight` checks the diff against `origin/main`.
