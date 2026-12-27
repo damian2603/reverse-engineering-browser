@@ -121,16 +121,30 @@ impl Finish {
 /// elsewhere the worker contains itself before reading input, in its own
 /// process group.
 fn start_worker() -> Option<StartedWorker> {
-    let launch =
+    let mut launch =
         crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_NAME)
             .ok()?;
+    #[cfg(test)]
+    if let Some(fault) = super::tests::FAULT.get() {
+        // The fault travels in argv: a contained Windows worker inherits
+        // no environment to carry it.
+        launch.contained.args.push(std::ffi::OsString::from(format!(
+            "--reb-graph-test-fault={fault}"
+        )));
+        launch
+            .command
+            .arg(format!("--reb-graph-test-fault={fault}"));
+    }
     #[cfg(windows)]
     {
         let _ = &launch.command;
+        // Job memory backstop above the 2 GiB resident watchdog, which
+        // stays the refusal that names the graph (exit 75).
+        let (memory_limit, _) = crate::windows_platform::js_worker_job_limits(None);
         let mut child = crate::windows_platform::spawn_contained_worker(
             &launch.contained.exe,
             &launch.contained.args,
-            None,
+            memory_limit,
             None,
         )
         .ok()?;
@@ -145,6 +159,8 @@ fn start_worker() -> Option<StartedWorker> {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             });
         }
+        #[cfg(test)]
+        super::tests::WORKER.set(Some(child.pid()));
         let child = std::sync::Arc::new(child);
         let guard = crate::worker::ContainedGuard(child.clone());
         Some(StartedWorker {

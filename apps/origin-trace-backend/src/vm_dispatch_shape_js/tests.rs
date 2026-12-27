@@ -1,6 +1,5 @@
 //! Worker containment, allocation refusal and stack-estimate tests for the
 //! JavaScript classifier.
-#[cfg(unix)]
 use super::worker::WORKER_FAULT;
 use super::worker::{WORKER_FAILED, classify, classify_with_heap, test_harness};
 use super::*;
@@ -73,9 +72,8 @@ fn a_source_past_the_former_8_mib_ceiling_is_classified_whole() {
     );
 }
 
-// Fault injection travels in the environment, which a contained Windows
-// worker does not inherit; Windows equivalents are slice-3 work.
-#[cfg(unix)]
+// Fault injection travels in argv, which a contained Windows worker
+// receives; the same counted-failure contract holds on both.
 #[test]
 fn worker_failures_are_counted_not_saved_and_retry_without_input_changes() {
     use std::fs;

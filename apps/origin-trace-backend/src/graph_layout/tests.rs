@@ -5,13 +5,11 @@ use super::{
     drawing::{SLACK, parts},
     triskel::rooted,
 };
-#[cfg(unix)]
 use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(unix)]
 pub(super) const FAULT_VARIABLE: &str = "REB_GRAPH_LAYOUT_TEST_FAULT";
 
-#[cfg(unix)]
 thread_local! {
     /// The fault the workers a test starts on this thread inject.
     pub(super) static FAULT: std::cell::Cell<Option<&'static str>> =
@@ -23,15 +21,21 @@ thread_local! {
 
 /// Test-only faults in the re-executed worker, after the first graph's
 /// reply so a test sees both a kept result and the missing ones. The fault
-/// travels in the environment, which a contained Windows worker does not
-/// inherit, so this stays Unix-only.
-#[cfg(unix)]
+/// travels in argv (`--reb-graph-test-fault=...`), which a contained
+/// Windows worker receives; the Unix environment spelling is kept for the
+/// uncontained path.
 pub(super) fn fault() {
     static GRAPHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if GRAPHS.fetch_add(1, Relaxed) == 0 {
         return;
     }
-    match std::env::var(FAULT_VARIABLE).as_deref() {
+    let argv_fault = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--reb-graph-test-fault=")
+            .map(str::to_owned)
+    });
+    #[cfg(unix)]
+    let argv_fault = argv_fault.or_else(|| std::env::var(FAULT_VARIABLE).ok());
+    match argv_fault.as_deref() {
         Ok("hang") => std::thread::sleep(Duration::from_secs(600)),
         Ok("crash") => std::process::abort(),
         Ok("memory") => {
@@ -283,12 +287,19 @@ async fn graphs_of_any_size_are_laid_out() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_stopped_graph_costs_only_itself() {
     let small = || graph(&sized(3), &[[0, 1], [1, 2]]);
+    // Abort is SIGABRT on Unix and a Windows exception status there; the
+    // memory watchdog exit names the limit on both.
+    #[cfg(unix)]
+    let crash_words = "signal 6 while laying out this graph";
+    #[cfg(windows)]
+    let crash_words = "Windows exception status";
+    #[cfg(not(any(unix, windows)))]
+    let crash_words = "while laying out this graph";
     for (fault, words) in [
-        ("crash", "signal 6 while laying out this graph"),
+        ("crash", crash_words),
         ("memory", "2 GiB memory limit on this graph"),
     ] {
         FAULT.set(Some(fault));
@@ -350,7 +361,6 @@ async fn a_wide_layer_lays_out_without_overlap() {
 
 /// A request has no deadline: the client that goes away drops its
 /// future, and that stops the worker laying out its graphs.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_dropped_request_stops_its_worker() {
     FAULT.set(Some("hang"));
@@ -381,15 +391,10 @@ async fn a_dropped_request_stops_its_worker() {
     drop(layout);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let state = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
-        let state = String::from_utf8_lossy(&state.stdout);
-        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+        if !worker_alive(pid) {
             break;
         }
-        assert!(Instant::now() < deadline, "worker {pid} survived: {state}");
+        assert!(Instant::now() < deadline, "worker {pid} survived the drop");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -554,4 +559,28 @@ fn coordinates_round_to_two_decimals_without_negative_zero() {
         serde_json::to_string(&Coord::rounded(0.1 + 0.2)).unwrap(),
         "0.3"
     );
+}
+
+#[cfg(unix)]
+fn worker_alive(pid: u32) -> bool {
+    let state = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&state.stdout);
+    !(state.trim().is_empty() || state.trim_start().starts_with('Z'))
+}
+
+#[cfg(windows)]
+fn worker_alive(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn worker_alive(_pid: u32) -> bool {
+    false
 }

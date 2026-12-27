@@ -108,6 +108,46 @@ const CONTENT_ACCESS_MASK: u32 = WRITE_ACCESS_MASK
 
 const STILL_ACTIVE: u32 = 0x103;
 
+/// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (attribute 7 with the input
+/// flag); windows-sys 0.61 does not export it under the enabled features.
+const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: u32 = 0x0002_0007;
+/// `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY` (attribute 15
+/// with the input flag): opting out makes the worker a less-privileged
+/// AppContainer (LPAC), so `ALL APPLICATION PACKAGES` grants no longer
+/// apply to it.
+const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: u32 = 0x0002_000f;
+const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
+/// Slice-3 mitigation policies, always on: no legacy extension points
+/// (AppInit DLLs, Winsock LSPs, hooks), no images from remote devices,
+/// no images carrying a low mandatory label. `BLOCK_NON_MICROSOFT_BINARIES`
+/// and dynamic-code prohibition stay off until proven against the real
+/// DLL set (Triskel bridge, test harness).
+const JS_WORKER_MITIGATION_POLICY: u64 = (1u64 << 32) | (1u64 << 52) | (1u64 << 56);
+
+/// Job backstops for a contained worker: process memory at the allocator
+/// ceiling plus a measured-overhead allowance (exe, stacks, pipe buffers)
+/// so the allocator refusal (`REBJSOOM`, exit 75) always fires first, and
+/// CPU time at eight times the wall-clock deadline (the worker may use
+/// several threads; the parent deadline stays the real bound). `None`
+/// deadline (format, graph layout) leaves CPU time to the caller's
+/// cancellation, exactly as today.
+pub(crate) fn js_worker_job_limits(
+    deadline: Option<std::time::Duration>,
+) -> (Option<u64>, Option<i64>) {
+    let ceiling = crate::js_worker_alloc::machine_ceiling();
+    let memory = (ceiling != u64::MAX).then(|| ceiling.saturating_add(1 << 30));
+    let cpu = deadline.map(|deadline| {
+        i64::try_from(
+            deadline
+                .as_secs()
+                .saturating_mul(8)
+                .saturating_mul(10_000_000),
+        )
+        .unwrap_or(i64::MAX)
+    });
+    (memory, cpu)
+}
+
 /// Encodes an OS string as NUL-terminated UTF-16, rejecting embedded NULs.
 pub(crate) fn wide_null(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut wide: Vec<u16> = value.encode_wide().collect();
@@ -1603,7 +1643,9 @@ fn spawn_contained_worker_once(
     }
 
     // Attribute list: security capabilities (zero), handle list (the three
-    // child pipe ends), child-process policy (restricted).
+    // child pipe ends), child-process policy (restricted), mitigation
+    // policy (extension points off, no remote/low-label images), and the
+    // LPAC opt-out from ALL APPLICATION PACKAGES.
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.0,
         Capabilities: std::ptr::null_mut(),
@@ -1611,10 +1653,12 @@ fn spawn_contained_worker_once(
         Reserved: 0,
     };
     let mut child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    let mut mitigation_policy = JS_WORKER_MITIGATION_POLICY;
+    let mut lpac_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let mut attribute_bytes = 0usize;
     // SAFETY: a null list is the documented size query.
     unsafe {
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 3, 0, &mut attribute_bytes);
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 5, 0, &mut attribute_bytes);
     }
     if attribute_bytes == 0 {
         cleanup_pipes(&child_handles);
@@ -1641,7 +1685,7 @@ fn spawn_contained_worker_once(
     };
     // SAFETY: `attribute_storage` is aligned storage of `attribute_bytes`.
     let initialized = unsafe {
-        InitializeProcThreadAttributeList(attribute_list, 3, 0, &mut attribute_bytes) != FALSE
+        InitializeProcThreadAttributeList(attribute_list, 5, 0, &mut attribute_bytes) != FALSE
     };
     let attributes_ok = initialized
         && update(
@@ -1657,6 +1701,16 @@ fn spawn_contained_worker_once(
         && update(
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
             (&mut child_policy as *mut u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+        && update(
+            PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+            (&mut mitigation_policy as *mut u64).cast(),
+            std::mem::size_of::<u64>(),
+        )
+        && update(
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            (&mut lpac_policy as *mut u32).cast(),
             std::mem::size_of::<u32>(),
         );
     if !attributes_ok {
@@ -2091,6 +2145,20 @@ mod tests {
             "contained worker created a child process"
         );
         println!("REB-CONTAINED-OK");
+    }
+
+    #[test]
+    fn contained_job_limits_are_backstops_not_the_primary_bound() {
+        let (memory, cpu) = js_worker_job_limits(Some(std::time::Duration::from_secs(300)));
+        // Memory sits above the allocator ceiling so REBJSOOM refuses first.
+        let ceiling = crate::js_worker_alloc::machine_ceiling();
+        assert_eq!(memory, (ceiling != u64::MAX).then(|| ceiling + (1 << 30)));
+        // CPU time is eight wall-clock deadlines in 100 ns units.
+        assert_eq!(cpu, Some(300 * 8 * 10_000_000));
+        let (_, cpu) = js_worker_job_limits(None);
+        assert_eq!(cpu, None);
+        // A job with both backstops configured initializes cleanly.
+        let _job = JobObject::new_contained(memory, Some(10_000_000)).unwrap();
     }
 
     #[test]

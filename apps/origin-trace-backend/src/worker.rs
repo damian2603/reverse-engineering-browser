@@ -182,12 +182,17 @@ async fn run_contained_windows(
     deadline: Option<Duration>,
 ) -> Result<Output> {
     let started = Instant::now();
-    let mut child =
-        crate::windows_platform::spawn_contained_worker(&spec.exe, &spec.args, None, None)
-            .map_err(|e| {
-                Error::new(503, format!("Worker could not start: {e}"))
-                    .with_code(Code::DependencyUnavailable)
-            })?;
+    let (memory_limit, cpu_limit) = crate::windows_platform::js_worker_job_limits(deadline);
+    let mut child = crate::windows_platform::spawn_contained_worker(
+        &spec.exe,
+        &spec.args,
+        memory_limit,
+        cpu_limit,
+    )
+    .map_err(|e| {
+        Error::new(503, format!("Worker could not start: {e}"))
+            .with_code(Code::DependencyUnavailable)
+    })?;
     let stdin = child
         .take_stdin()
         .ok_or_else(|| Error::new(503, "Worker input is unavailable"))?;

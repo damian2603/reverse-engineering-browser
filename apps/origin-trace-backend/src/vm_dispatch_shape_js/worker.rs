@@ -154,6 +154,19 @@ pub fn worker_entry_test(test_name: &str, mode: &str) {
     });
 }
 
+/// The fault a test asked this worker to inject, from argv
+/// (`--reb-js-test-fault=...`): a contained Windows worker inherits no
+/// environment to carry it. The Unix environment spelling is kept for
+/// the uncontained path.
+#[cfg(test)]
+fn test_fault() -> Option<String> {
+    let argv = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--reb-js-test-fault=").map(str::to_owned));
+    #[cfg(unix)]
+    let argv = argv.or_else(|| std::env::var("REB_JS_TEST_FAULT").ok());
+    argv
+}
+
 fn run_worker(mode: WorkerMode) -> ! {
     // The graph layout worker shares this hidden entry and its test harness.
     if mode == WorkerMode::Graph {
@@ -163,15 +176,17 @@ fn run_worker(mode: WorkerMode) -> ! {
         if mode == WorkerMode::Format {
             return crate::source_format::worker_main();
         }
-        #[cfg(all(test, unix))]
-        match std::env::var("REB_JS_TEST_FAULT").as_deref() {
-            Ok("timeout") => {
-                unsafe { libc::raise(libc::SIGSTOP) };
+        #[cfg(test)]
+        match test_fault().as_deref() {
+            Some("timeout") => {
+                // Hang past the parent's 100 ms test deadline; the parent
+                // kills the worker (process group / job) either way.
+                std::thread::sleep(std::time::Duration::from_secs(600));
             }
-            Ok("crash") => {
-                unsafe { libc::raise(libc::SIGKILL) };
+            Some("crash") => {
+                std::process::abort();
             }
-            Ok("protocol") => {
+            Some("protocol") => {
                 // Read the whole request first, as a real worker does. Exiting
                 // with input unread races the parent's write into a broken
                 // pipe, which is reported as a crash instead.
@@ -179,7 +194,8 @@ fn run_worker(mode: WorkerMode) -> ! {
                 print!("invalid worker reply");
                 std::process::exit(0);
             }
-            Ok("capabilities") => {
+            #[cfg(unix)]
+            Some("capabilities") => {
                 assert!(
                     std::env::vars_os()
                         .all(|(key, _)| key == "REB_JS_TEST_WORKER" || key == "REB_JS_TEST_FAULT")
@@ -219,11 +235,12 @@ pub(crate) fn worker_command_for(
     let harness = test_harness(&current);
     let mut command = tokio::process::Command::new(&current);
     command.env_clear();
+    #[cfg(test)]
+    if WORKER_FAULT.get() == Some("spawn") {
+        return Err(std::io::Error::other("fixture spawn failure"));
+    }
     #[cfg(all(test, unix))]
     if let Some(fault) = WORKER_FAULT.get() {
-        if fault == "spawn" {
-            return Err(std::io::Error::other("fixture spawn failure"));
-        }
         command.env("REB_JS_TEST_FAULT", fault);
         if fault == "capabilities" {
             // SAFETY: this fixture hook uses only async-signal-safe syscalls.
@@ -243,7 +260,7 @@ pub(crate) fn worker_command_for(
             }
         }
     }
-    let args: Vec<std::ffi::OsString> = if harness {
+    let mut args: Vec<std::ffi::OsString> = if harness {
         ["--ignored", "--exact", test_name, "--nocapture"]
             .into_iter()
             .map(std::ffi::OsString::from)
@@ -251,6 +268,14 @@ pub(crate) fn worker_command_for(
     } else {
         vec![std::ffi::OsString::from(flag)]
     };
+    #[cfg(test)]
+    if let Some(fault) = WORKER_FAULT.get() {
+        if fault != "capabilities" {
+            args.push(std::ffi::OsString::from(format!(
+                "--reb-js-test-fault={fault}"
+            )));
+        }
+    }
     command.args(&args);
     Ok(crate::worker::WorkerLaunch {
         command,

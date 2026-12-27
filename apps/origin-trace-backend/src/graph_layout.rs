@@ -12,8 +12,8 @@
 //! its worker.
 mod drawing;
 mod exchange;
-// The fault-injection layout tests use Unix signals/descriptors and stay
-// gated inside; the layout tests run contained on Windows too.
+// Fault injection travels in argv, so the layout fault tests run
+// contained on Windows as well as Unix.
 #[cfg(test)]
 mod tests;
 mod triskel;
@@ -315,7 +315,7 @@ pub(crate) fn worker_main() -> i32 {
         };
         drop(input);
         for graph in &graphs {
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             tests::fault();
             let Ok(json) = serde_json::to_vec(&lay_out(graph)) else {
                 return 73;
