@@ -13,6 +13,7 @@ mod capture_end;
 mod chromium_names;
 mod compiled_script;
 mod config;
+mod console_shutdown;
 mod control_dependence;
 mod count_text;
 mod debugger_observation;
@@ -113,6 +114,9 @@ mod xrefs;
 pub use app::App;
 pub use artifact_lookup::close as close_artifact_indexes;
 pub use config::Options;
+pub use console_shutdown::{
+    console_shutdown_drained, console_shutdown_requested, install_console_shutdown_handler,
+};
 pub use endpoint::{PublishedEndpoint, has_live_publisher};
 pub use index_db::remove_abandoned as remove_abandoned_indexes;
 
