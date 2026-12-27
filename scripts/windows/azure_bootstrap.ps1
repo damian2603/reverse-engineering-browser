@@ -353,18 +353,19 @@ function Get-ToolchainMissing {
                      'DIA SDK\lib\amd64\diaguids.lib')) {
     if (-not (Test-Path (Join-Path $vs $rel))) { $missing += $rel }
   }
-  $redist = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory `
-    -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
-    Select-Object -First 1
-  $crt = $null
-  if ($redist) {
-    $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory `
-      -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
-      Select-Object -First 1
+  # Search EVERY redist version, not just the newest directory: VS
+  # 18 installs VC\Redist\MSVC\<ver> trees where the newest may hold
+  # only onecore/x86 payloads while x64 CRT lives under an older
+  # version (2026-12-27 false missing after VS modify). System32
+  # copy from a standalone vc_redist install also counts.
+  $crtDll = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll') `
+    -File -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | Select-Object -First 1
+  if (-not $crtDll -and (Test-Path "$env:SystemRoot\System32\msvcp140.dll")) {
+    $crtDll = Get-Item "$env:SystemRoot\System32\msvcp140.dll"
   }
-  if (-not $crt -or -not (Test-Path (Join-Path $crt.FullName 'msvcp140.dll'))) {
-    $missing += 'VC redist x64 CRT (msvcp140.dll)'
-  }
+  if ($crtDll) { Write-Log "VC redist x64 CRT: $($crtDll.FullName)" }
+  else { $missing += 'VC redist x64 CRT (msvcp140.dll)' }
   $sdk = $script:SdkVersion
   if (-not $sdk) { $sdk = '10.0.28000.0' }
   $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
@@ -400,12 +401,25 @@ function Ensure-ToolchainPrereqs {
     # NativeDesktop is the documented Chromium workload; VCTools
     # alone is what left pieces out. Modify is idempotent.
     Invoke-LoggedCommand -Name 'VS modify NativeDesktop+ATLMFC+SDK' `
-      -CommandLine "`"$bootstrapper`" modify --installPath `"$vs`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
+      -CommandLine "`"$bootstrapper`" modify --installPath `"$vs`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --add Microsoft.VisualStudio.Component.VC.Redist.14.Latest --includeRecommended" `
       -WorkingDirectory $WorkDir -LogBase 'vs-nativedesktop' `
       -AllowedExitCodes @(0, 3010, 1641)
     Ensure-DebuggingTools
   }
   $missing = @(Get-ToolchainMissing)
+  if ($missing -contains 'VC redist x64 CRT (msvcp140.dll)') {
+    # VS modify did not lay down the redist payload; standalone
+    # vc_redist installs msvcp140.dll into System32.
+    $redistExe = Join-Path $WorkDir 'vc_redist.x64.exe'
+    if (-not (Test-Path $redistExe)) {
+      Invoke-Download 'https://aka.ms/vs/18/release/vc_redist.x64.exe' $redistExe
+    }
+    Invoke-LoggedCommand -Name 'VC redist x64 install' `
+      -CommandLine "`"$redistExe`" /install /quiet /norestart" `
+      -WorkingDirectory $WorkDir -LogBase 'vc-redist' `
+      -AllowedExitCodes @(0, 3010, 1641, 1638)
+    $missing = @(Get-ToolchainMissing)
+  }
   if ($missing.Count -gt 0) {
     throw "toolchain prerequisites still missing after VS modify: $($missing -join '; ')"
   }
@@ -672,7 +686,7 @@ function Install-Tools {
     $bootstrapper = Join-Path $WorkDir 'vs_BuildTools.exe'
     Invoke-Download 'https://aka.ms/vs/18/release.ltsc.18.11/vs_BuildTools.exe' $bootstrapper
     Invoke-LoggedCommand -Name 'VS2026 BuildTools install' `
-      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
+      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --add Microsoft.VisualStudio.Component.VC.Redist.14.Latest --includeRecommended" `
       -WorkingDirectory $WorkDir -LogBase 'vs-install' `
       -AllowedExitCodes @(0, 3010, 1641)  # 3010/1641: reboot advised, install complete
   }
