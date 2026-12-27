@@ -128,9 +128,15 @@ What the port preserves from the POSIX services:
   beyond absolutizing, so aliases of one folder name different events and
   fail closed.
 - **Decoder.** `reb-decoder` needs zlib, which a stock Windows toolchain
-  does not ship, so it is off by default there. Point CMake at a zlib with
-  `CMAKE_PREFIX_PATH` and configure with `-DREB_BUILD_DECODER=ON` to build
-  it.
+  does not ship, so the CMake build fetches a pinned zlib (version and
+  SHA-256 in `CMakeLists.txt`) at configure time and links it statically:
+  no zlib DLL to install or package beside the executable, and a changed
+  download fails the configure. The build writes `zlib-LICENSE.txt`
+  beside `reb-decoder.exe` for the release ZIP. For an offline or
+  bring-your-own-zlib build, configure with `-DREB_FETCH_ZLIB=OFF` and
+  point CMake at a zlib install with `CMAKE_PREFIX_PATH`; with neither,
+  the configure fails instead of silently dropping the decoder the
+  launcher requires. POSIX builds keep using the system zlib.
 
 What does not run natively yet: the Rust Origin Trace backend, the
 Origin Trace host and launcher, and the Brave overlay transport
