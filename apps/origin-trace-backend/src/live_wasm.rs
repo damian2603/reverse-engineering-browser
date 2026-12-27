@@ -6,7 +6,7 @@
 //! not invent memory bytes, return values, or dispatch samples. See
 //! protocol/live-wasm-instance-v1.md.
 mod body;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod client;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod engine;
@@ -15,13 +15,13 @@ mod peer;
 #[cfg(all(test, unix))]
 mod tests;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::error::{Cause, Reason};
 use crate::{
     error::{Code, Error, Result},
     validation,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use client::{encode_action, exchange};
 pub use engine::{Attachment, Engine};
 #[cfg(unix)]
@@ -29,7 +29,7 @@ pub use peer::Peer;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::{io::AsRawFd, net::UnixStream};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicU64;
 use std::{path::PathBuf, time::Duration};
 use wasmparser::ValType;
@@ -54,29 +54,29 @@ const MAX_OPERATORS: usize = 256;
 const MAX_MEMORY_PAGES: u64 = 16;
 const MAX_NAME_BYTES: usize = 64;
 const MAX_ARGS: usize = 16;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_PAYLOAD: usize = 8_192;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MEMORY_SLICE: u32 = 4_096;
 /// Newest dispatch rows kept on the attachment. Counters stay exact past this.
 const OBSERVATION_WINDOW: usize = 32;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const REQUEST_HEADER: usize = 56;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const RESPONSE_HEADER: usize = 32;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAGIC: u32 = 0x3157_4C52;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const VERSION: u16 = 1;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_LIST: u16 = 1;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_READ: u16 = 2;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_WRITE: u16 = 3;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_CALL_EXPORT: u16 = 4;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_CALL_FUNCTION: u16 = 5;
 
 pub const FIXTURE_INSTANCE: u64 = 7;
@@ -364,7 +364,7 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -394,7 +394,7 @@ impl LiveWasm {
                 }),
             );
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         match exchange(socket, OP_LIST, 0, 0, 0, 0, &[]) {
             Ok(value) => checked("LiveWasmState", value),
             Err(error) if error.status == 503 => checked(
@@ -413,7 +413,7 @@ impl LiveWasm {
             ),
             Err(error) => Err(error),
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = socket;
             checked(
@@ -448,7 +448,7 @@ impl LiveWasm {
             validation::canonical(&value["document_token_high"], 64, false, "Document token")?;
         let low = validation::canonical(&value["document_token_low"], 64, false, "Document token")?;
         let epoch = validation::canonical(&value["document_epoch"], 64, true, "Document epoch")?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (socket, action, instance, high, low, epoch);
             Err(Error::new(
@@ -457,7 +457,7 @@ impl LiveWasm {
             )
             .with_code(Code::DependencyUnavailable))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (op, payload) = encode_action(action, value)?;
             let result = exchange(socket, op, instance, high, low, epoch, &payload)?;
@@ -477,12 +477,12 @@ fn checked(name: &str, value: Value) -> Result<Value> {
     Ok(value)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504
