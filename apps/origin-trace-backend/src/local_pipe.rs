@@ -264,6 +264,15 @@ mod windows {
     // through `&mut self`; moving the stream between threads is sound.
     unsafe impl Send for PipeStream {}
 
+    impl std::fmt::Debug for PipeStream {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("PipeStream")
+                .field("timeout", &self.timeout)
+                .finish_non_exhaustive()
+        }
+    }
+
     impl PipeStream {
         fn new(handle: HANDLE, timeout: Duration) -> io::Result<Self> {
             // SAFETY: anonymous manual-reset event, initially unsignaled.
@@ -612,7 +621,9 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::{PipeListener, PipeStream, connect_verified, process_is_current_user};
+pub(crate) use windows::{PipeStream, connect_verified};
+#[cfg(test)]
+pub(crate) use windows::{PipeListener, process_is_current_user};
 
 #[cfg(test)]
 mod tests {
