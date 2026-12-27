@@ -1,5 +1,7 @@
 //! Evidence package fixtures shared by validation, export and comparison:
 //! the golden package, the validate and compare routes and the export source.
+//! The fixture bytes are digest-named and pinned by `.gitattributes`, so a
+//! Windows checkout cannot rewrite their line endings.
 use super::{Server, assert_contract_response};
 use serde_json::{Value, json};
 use std::time::Duration;

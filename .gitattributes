@@ -17,3 +17,6 @@ tools/fixtures/native-websocket/** -text -whitespace
 *.py text eol=lf
 *.yml text eol=lf
 CMakeLists.txt text eol=lf
+# Evidence package fixtures are named by digest and compared byte for
+# byte, so their bytes must not depend on the checkout platform either.
+apps/origin-trace-backend/assets/evidence-packages/** -text
