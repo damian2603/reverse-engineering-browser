@@ -613,7 +613,9 @@ int ListenOnLocalSocket(const std::string& path, std::string& error) {
   DWORD failure = ERROR_SUCCESS;
   listener->pending = CreatePipeInstance(listener->name, true, failure);
   if (listener->connect_event == nullptr || listener->pending == INVALID_HANDLE_VALUE) {
-    error = failure == ERROR_ACCESS_DENIED
+    // A squatter holding every instance of the name answers PIPE_BUSY
+    // rather than ACCESS_DENIED; both mean the name is already held.
+    error = failure == ERROR_ACCESS_DENIED || failure == ERROR_PIPE_BUSY
                 ? "Local socket path already exists or is inaccessible: " + path
                 : "Unable to create local socket: " + FormatWin32Error(failure);
     if (listener->pending != INVALID_HANDLE_VALUE) {
