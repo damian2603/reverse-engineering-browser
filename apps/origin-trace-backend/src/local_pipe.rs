@@ -620,10 +620,10 @@ mod windows {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use windows::{PipeListener, process_is_current_user};
 #[cfg(windows)]
 pub(crate) use windows::{PipeStream, connect_verified};
-#[cfg(test)]
-pub(crate) use windows::{PipeListener, process_is_current_user};
 
 #[cfg(test)]
 mod tests {
