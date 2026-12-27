@@ -25,6 +25,12 @@
 // --smoke-test opens a hidden window, loads the URL, and exits 0 only
 // after a successful navigation (CI's proof the shell really runs).
 
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -364,7 +370,7 @@ class Host final
         url_(std::move(url)),
         origin_(std::move(origin)) {}
 
-  bool CreateWindow(HINSTANCE instance) {
+  bool CreateHostWindow(HINSTANCE instance) {
     WNDCLASSW window_class = {};
     window_class.lpfnWndProc = &Host::WindowProc;
     window_class.hInstance = instance;
@@ -480,8 +486,8 @@ class Host final
 
   // ICoreWebView2FrameNavigationStartingEventHandler
   HRESULT STDMETHODCALLTYPE Invoke(
-      ICoreWebView2* /*sender*/,
-      ICoreWebView2FrameNavigationStartingEventArgs* args) override {
+      ICoreWebView2Frame* /*sender*/,
+      ICoreWebView2NavigationStartingEventArgs* args) override {
     return GuardNavigation(args);
   }
 
@@ -876,7 +882,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
   int exit_code = kExitStartupFailed;
   {
     auto host = Microsoft::WRL::Make<Host>(options, url, origin);
-    if (!host || !host->CreateWindow(instance)) {
+    if (!host || !host->CreateHostWindow(instance)) {
       ShowError("cannot create the Origin Trace window");
     } else {
       host->Show();
