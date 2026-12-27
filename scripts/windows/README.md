@@ -20,7 +20,12 @@ session directory (`--brave-profile` for a shared one), switches mirror
 `scripts/live-session/browser.sh` including the identical `--reb-*-socket`
 strings, recording mode adds `--reb-complete-recording` +
 `--reb-recorder-socket` + `--v8-cache-options=none`, `--native-console`
-adds the console switches, and `--start-url` opens one page.
+adds the console switches, `--native-debugger` turns on the pausing
+debugger experiment (Brave gets `--reb-native-debugger=<socket>`, the
+backend `--native-debugger-socket` with the identical absolute string
+inside the session directory, so both derive the same named pipe; it
+refuses to start without `--brave-binary`, and off by default neither
+side is told anything), and `--start-url` opens one page.
 `--shields-lists` loads lists already in the profile: the component
 updater is pointed at an unused loopback port and startup waits up to 30s
 for both compiled adblock engines, reporting `loaded` or explicitly
@@ -29,9 +34,9 @@ for both compiled adblock engines, reporting `loaded` or explicitly
 The start summary mirrors `scripts/live-session/summary.sh` for the
 switches this launcher owns: session id, the four stores, Brave and its
 log, category mask, duration, profile kind, Shields state, recording mode
-and its warning, native Console, and how to turn the off switches on. It
-claims nothing about switches that do not exist on Windows yet (canvas,
-request content, native switches).
+and its warning, native Console, the pausing debugger state, and how to
+turn the off switches on. It claims nothing about switches that do not
+exist on Windows yet (canvas, request content).
 
 Stopping mirrors `scripts/live-session/cleanup.sh`, in order: Brave first
 (so its last records reach the broker while the broker still reads), then
