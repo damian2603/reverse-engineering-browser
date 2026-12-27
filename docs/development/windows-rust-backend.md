@@ -165,8 +165,12 @@ implemented and aligned with the C++ services:
   platform yet (the named `live_wasm_browser_adapter` omission), so
   `live_wasm` still meets no peer and answers the fail-closed 503; when
   that host lands it serves on the same overlay server. The Windows
-  launcher does not pass `--reb-native-debugger` /
-  `--native-debugger-socket` yet, the contract `Peer` fixtures remain
+  launcher passes the pausing-debugger switches behind
+  `--native-debugger` (off by default, refused without
+  `--brave-binary`): Brave receives `--reb-native-debugger=<socket>`
+  and the backend `--native-debugger-socket` with the identical
+  absolute string (`<session dir>\native-debugger.sock`), so both
+  derive the same pipe name; the contract `Peer` fixtures remain
   Unix-only, and `native_console` still needs its own readiness
   handshake on this transport.
 
