@@ -15,14 +15,19 @@
 # windows.medium is 4 vCPU / 16 GB RAM / 200 GB disk, the largest Windows
 # class on the Free plan. First probe (2026-12-27): only 51.4 GiB free,
 # the preinstalled image eats 148.5 GiB, so the build job first deletes
-# safe preinstalled bloat (see cleanup-image) and gates on >=110 GiB free
+# safe preinstalled bloat (see cleanup-image) and gates on >=100 GiB free
 # after cleanup. The repo's 150 GiB figure (scripts/bootstrap-brave.sh
 # minimum_init_free_gib) is a conservative first-init reserve for a
 # developer machine; with --no-history shallow checkout, lean_sync and a
 # symbol_level=0 component build the real need is roughly 70-100 GiB
 # (Chromium docs ask >=100 GB total free; a no-history src tree is
-# ~35-50 GiB and a component out/ ~30-50 GiB). 110 GiB keeps headroom
-# without demanding the impossible from this image. At 40 credits/minute the 30,000 free monthly
+# ~35-50 GiB and a component out/ ~30-50 GiB). 100 GiB is the gate: first cleanup run (2026-12-27) freed only
+# 53 -> 74.7 GiB (dotnet +16 was the big one; DISM component cleanup
+# took ~12 minutes for almost nothing and was removed), while probe
+# consumers showed a duplicate Visual Studio install (25.5 GiB in
+# Program Files next to the 40.5 GiB x86 BuildTools vswhere reports),
+# Android 3.9, Microsoft SDKs 5.6 and VS 14.0 2.2 GiB - deleting those
+# projects ~112 GiB free. Windows Kits (the SDK Chromium needs) stays. At 40 credits/minute the 30,000 free monthly
 # credits buy ~750 minutes; a full build is estimated at 3-6 hours, so
 # expect roughly 2-4 full builds per month. See
 # docs/development/circleci-brave-build.md for click-by-click instructions.
@@ -59,7 +64,7 @@ commands:
             git config --global --list | Select-String 'core\.(autocrlf|longpaths)'
 
   environment-report:
-    description: Disk, toolchain and pin report; fails only on disk < 110 GiB in build mode (after cleanup).
+    description: Disk, toolchain and pin report; fails only on disk < 100 GiB in build mode (after cleanup).
     parameters:
       require-disk:
         type: boolean
@@ -72,7 +77,7 @@ commands:
             Write-Host "== Disk =="
             Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGiB';e={[math]::Round($_.Used/1GB,1)}}
             $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
-            Write-Host "Free on C: $freeGiB GiB (build gate: >= 110 GiB after cleanup; repo reserve is 150 GiB)"
+            Write-Host "Free on C: $freeGiB GiB (build gate: >= 100 GiB after cleanup; repo reserve is 150 GiB)"
             Write-Host "== Top disk consumers (GiB) =="
             $paths = @('C:\Program Files','C:\Program Files (x86)','C:\ProgramData','C:\Windows','C:\Users','C:\Android','C:\hostedtoolcache','C:\tools','C:\Program Files\Docker','C:\ProgramData\Docker','C:\Program Files\Microsoft SQL Server','C:\Program Files (x86)\Microsoft Visual Studio','C:\Program Files\Microsoft Visual Studio','C:\pagefile.sys','C:\hiberfil.sys','C:\swapfile.sys')
             foreach ($path in $paths) {
@@ -99,8 +104,8 @@ commands:
             }
             Write-Host "== Pins and patch stacks =="
             python scripts/brave_sync.py --pins
-            if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 110) {
-              Write-Error "Only $freeGiB GiB free after cleanup; Brave build gate is 110 GiB (no-history checkout + component out). See disk consumers above."
+            if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 100) {
+              Write-Error "Only $freeGiB GiB free after cleanup; Brave build gate is 100 GiB (no-history checkout + component out). See disk consumers above."
               exit 1
             }
 
@@ -109,13 +114,18 @@ commands:
     description: >-
       Delete safe preinstalled bloat from the CircleCI Windows image to
       free disk for the Brave checkout. First probe: 51.4 GiB free of
-      200 GiB. Removed (none needed to build Brave/Chromium): Android
-      SDK, Docker data, SQL Server, Service Fabric, Miniconda, Go, Ruby,
-      OpenJDK, AWS/Azure/gcloud CLIs, .NET SDKs, hosted tool cache,
-      hibernation file, Windows temp/update caches. Visual Studio is
-      NOT removed: Chromium needs its MSVC/SDK. Every removal is
-      best-effort and reported; the disk gate runs after this step.
-      Estimated reclaim 50-90 GiB depending on image vintage.
+      200 GiB. First cleanup run freed only 53 -> 74.7 GiB, so this is
+      aggressive. Removed (none needed to build Brave/Chromium):
+      duplicate Visual Studio in Program Files (25.5 GiB; the x86
+      BuildTools install vswhere reports, with MSVC, is kept - deletion
+      is skipped if vswhere points at the x64 tree), Android SDK
+      (3.9 GiB), Microsoft SDKs x86 (5.6 GiB), VS 14.0 (2.2 GiB),
+      Docker data, SQL Server, Service Fabric, Miniconda, Go, Ruby,
+      OpenJDK, AWS/Azure/gcloud CLIs, .NET SDKs (16 GiB), hosted tool
+      cache, hibernation file, Windows temp/update caches. Windows
+      Kits (the Windows SDK Chromium links against) is kept. No DISM
+      component cleanup: it burned ~12 minutes for ~nothing. Every
+      removal is best-effort and reported; gate is >=100 GiB after.
     steps:
       - run:
           name: Cleanup preinstalled image bloat
@@ -125,28 +135,53 @@ commands:
             function FreeGiB { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
             Write-Host "Free before cleanup: $(FreeGiB) GiB"
             powercfg /hibernate off 2>$null
+            # Fast recursive delete: mirror an empty dir over the target
+            # with robocopy (much faster than Remove-Item on trees with
+            # hundreds of thousands of files, e.g. Visual Studio).
+            $emptyDir = 'C:\reb-empty'
+            New-Item -ItemType Directory -Force $emptyDir | Out-Null
+            function Remove-Fast($path) {
+              robocopy $emptyDir $path /MIR /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            # Duplicate VS guard: keep the install vswhere reports (x86
+            # BuildTools with MSVC on the probed image); only delete the
+            # Program Files copy when vswhere points elsewhere.
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsKeep = if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath } else { $null }
+            Write-Host "vswhere latest VS (kept): $vsKeep"
             $targets = @(
-              'C:\Android','C:\hostedtoolcache','C:\ProgramData\Docker',
+              'C:\Android','C:\Program Files (x86)\Android',
+              'C:\hostedtoolcache','C:\Users\circleci\hostedtoolcache',
+              'C:\ProgramData\Docker',
               'C:\Program Files\Docker','C:\Program Files\Microsoft SQL Server',
-              'C:\Program Files\Microsoft Service Fabric','C:\Miniconda3',
+              'C:\Program Files\Microsoft Service Fabric',
+              'C:\Miniconda3','C:\Miniconda','C:\ProgramData\Miniconda3',
+              'C:\Users\circleci\miniconda3',
               'C:\Program Files\Go','C:\Ruby*','C:\Program Files\Java',
-              'C:\Program Files\Amazon','C:\Program Files (x86)\Microsoft SDKs\Azure',
+              'C:\Program Files\Eclipse Adoptium','C:\Program Files\Microsoft\jdk*',
+              'C:\Program Files\Amazon','C:\Program Files (x86)\Microsoft SDKs',
+              'C:\Program Files (x86)\Microsoft Visual Studio 14.0',
               'C:\Program Files\Google\Cloud SDK','C:\Program Files\dotnet',
+              'C:\Program Files (x86)\dotnet',
               'C:\Windows\Temp','C:\Windows\SoftwareDistribution\Download',
               'C:\ProgramData\chocolatey\lib-bkp','C:\Users\circleci\AppData\Local\Temp'
             )
-            foreach ($target in $targets) {
-              foreach ($item in @(Get-Item $target -ErrorAction SilentlyContinue)) {
-                $before = FreeGiB
-                Remove-Item $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                Write-Host ("removed {0}: +{1} GiB" -f $item.FullName, [math]::Round((FreeGiB) - $before, 1))
-              }
+            if ($vsKeep -and $vsKeep -notlike 'C:\Program Files\Microsoft Visual Studio*') {
+              $targets += 'C:\Program Files\Microsoft Visual Studio'
+            } else {
+              Write-Host "SKIP duplicate VS removal: vswhere latest is under Program Files (or unknown)"
             }
             # Docker service/data may need the service stopped first.
             Stop-Service docker -Force -ErrorAction SilentlyContinue
+            foreach ($target in $targets) {
+              foreach ($item in @(Get-Item $target -ErrorAction SilentlyContinue)) {
+                $before = FreeGiB
+                Remove-Fast $item.FullName
+                Write-Host ("removed {0}: +{1} GiB" -f $item.FullName, [math]::Round((FreeGiB) - $before, 1))
+              }
+            }
             Remove-Item 'C:\ProgramData\Docker' -Recurse -Force -ErrorAction SilentlyContinue
-            # Component store cleanup (superseded updates); best effort.
-            Dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase 2>$null | Select-Object -Last 3
             Write-Host "Free after cleanup: $(FreeGiB) GiB"
 
   install-node24:

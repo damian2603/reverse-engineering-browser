@@ -6,8 +6,10 @@ Node na obrazie to v26 bez corepacka, VS to BuildTools 18.11.
 Dlatego job builda najpierw usuwa bezpieczny balast obrazu
 (Android SDK, Docker, SQL Server, Miniconda, Go/Ruby/Java, CLI
 chmur, .NET SDK, cache; VS zostaje), instaluje Node 24 LTS +
-corepack i dopiero potem sprawdza bramkę dysku **≥110 GiB po
-cleanupie** (szacowany odzysk 50–90 GiB). Repozerwowe 150 GiB
+corepack i dopiero potem sprawdza bramkę dysku **≥100 GiB po
+cleanupie** (pierwszy cleanup dał tylko 53→74,7 GiB, więc cleanup jest
+agresywny: duplikat VS z Program Files 25,5 GiB, Android, Microsoft
+SDKs, VS 14.0; bez DISM, który palił ~12 minut za nic). Repozerwowe 150 GiB
 z `bootstrap-brave.sh` to konserwatywna rezerwa na maszynę
 deweloperską; checkout `--no-history` + component build
 `symbol_level=0` potrzebuje realnie ~70–100 GiB. Probe raportuje
@@ -90,7 +92,7 @@ git/node/python, Visual Studio, piny i rozmiary stosów patchy.
    Kliknij ten job i **Approve**, żeby ruszył właściwy build.
    Jeśli nie klikniesz, nic się nie buduje i kredyty nie lecą.
 4. Job **brave-build** robi kolejno: raport środowiska z wymogiem
-   cleanup obrazu + Node 24, bramkę ≥110 GiB, bootstrap
+   cleanup obrazu + Node 24, bramkę ≥100 GiB, bootstrap
    przypiętego brave-core i `pnpm run init`
    (pobiera Chromium+V8, to może trwać długo), sync patchy i overlayu
    przez `scripts/brave_sync.py --apply`, `gn gen out\Component_x64`,
