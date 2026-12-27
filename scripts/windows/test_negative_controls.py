@@ -204,7 +204,7 @@ class MissingBinariesTest(unittest.TestCase):
             [path.name for path in binaries.missing()],
             ["reb-event-broker.exe", "reb-artifact-receiver.exe",
              "reb-recorder.exe", "reb-console.exe", "backend.exe",
-             "reb-decoder.exe"],
+             "reb-decoder.exe", "origin-trace-vm.exe"],
         )
 
     def test_present_binaries_drop_out(self):
@@ -518,7 +518,7 @@ def dummy_binaries(root: Path) -> launcher.Binaries:
     root.mkdir(parents=True)
     for name in ("reb-event-broker.exe", "reb-artifact-receiver.exe",
                  "reb-recorder.exe", "reb-console.exe", "reb-decoder.exe",
-                 "origin-trace-backend.exe"):
+                 "origin-trace-backend.exe", "origin-trace-vm.exe"):
         (root / name).touch()
     return launcher.Binaries.from_build_dir(
         root, root / "origin-trace-backend.exe")

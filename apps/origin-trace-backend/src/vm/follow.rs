@@ -79,11 +79,7 @@ impl WindowsOwner {
         let handle = if owner > 0 {
             // SAFETY: a plain pid lookup; the handle is closed in Drop.
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, owner as u32) };
-            if handle.is_null() {
-                None
-            } else {
-                Some(handle)
-            }
+            if handle.is_null() { None } else { Some(handle) }
         } else {
             None
         };
@@ -95,7 +91,7 @@ impl WindowsOwner {
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         match self.handle {
             // SAFETY: the handle is ours and stays open for the wait.
-            Some(handle) => unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT,
+            Some(handle) => (unsafe { WaitForSingleObject(handle, 0) }) == WAIT_TIMEOUT,
             None => false,
         }
     }
