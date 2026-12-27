@@ -112,8 +112,7 @@ begin
         'refuse to open; everything else still works. Install the ' +
         'runtime from ' +
         'https://developer.microsoft.com/microsoft-edge/webview2/consumer/ ' +
-        '(the Evergreen Standalone Installer there works offline).' +
-        #13#10 + #13#10 + 'Continue installing anyway?',
+        '(the Evergreen Standalone Installer there works offline).' + #13#10 + #13#10 + 'Continue installing anyway?',
         mbConfirmation, MB_YESNO) = IDNO then
       Result := False;
   end;
