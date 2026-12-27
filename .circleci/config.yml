@@ -78,18 +78,6 @@ commands:
             Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGiB';e={[math]::Round($_.Used/1GB,1)}}
             $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
             Write-Host "Free on C: $freeGiB GiB (build gate: >= 100 GiB after cleanup; repo reserve is 150 GiB)"
-            Write-Host "== Top disk consumers (GiB) =="
-            $paths = @('C:\Program Files','C:\Program Files (x86)','C:\ProgramData','C:\Windows','C:\Users','C:\Android','C:\hostedtoolcache','C:\tools','C:\Program Files\Docker','C:\ProgramData\Docker','C:\Program Files\Microsoft SQL Server','C:\Program Files (x86)\Microsoft Visual Studio','C:\Program Files\Microsoft Visual Studio','C:\pagefile.sys','C:\hiberfil.sys','C:\swapfile.sys')
-            foreach ($path in $paths) {
-              if (Test-Path $path) {
-                $bytes = (Get-ChildItem $path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-                if ($bytes) { Write-Host ("{0,8:N1}  {1}" -f ($bytes/1GB), $path) }
-              }
-            }
-            Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-              $bytes = (Get-ChildItem $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-              if ($bytes -gt 1GB) { Write-Host ("{0,8:N1}  {1}" -f ($bytes/1GB), $_.FullName) }
-            } | Sort-Object -Descending
             Write-Host "== Tools =="
             git --version
             node --version
@@ -105,7 +93,7 @@ commands:
             Write-Host "== Pins and patch stacks =="
             python scripts/brave_sync.py --pins
             if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 100) {
-              Write-Error "Only $freeGiB GiB free after cleanup; Brave build gate is 100 GiB (no-history checkout + component out). See disk consumers above."
+              Write-Error "Only $freeGiB GiB free after cleanup; Brave build gate is 100 GiB (no-history checkout + component out). See cleanup log above."
               exit 1
             }
 
