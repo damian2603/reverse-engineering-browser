@@ -15,8 +15,8 @@ global it would leave its recording for a reason that is not the page's.
 
 It runs the page's recorded code again, so it asks for that confirmation each
 time, and SAFETY.md says when it may be used. The program runs without a network
-and, on macOS, reads and writes only what it needs; on Linux only the network is
-taken away. Where the network cannot be taken away nothing runs.
+and, on macOS and Windows, reads and writes only what it needs; on Linux only
+the network is taken away. Where the network cannot be taken away nothing runs.
 
 The recipe of --values is checked before anything runs. What the replay found at its
 places is in values.jsonl (docs/product/replay-tool-v1.md, "Values"), and a line for
@@ -41,7 +41,6 @@ when the program failed or was stopped. Of several streams it is the worst one's
 """
 import argparse
 import contextlib
-import fcntl
 import gzip
 import hashlib
 import json
@@ -53,6 +52,10 @@ import struct
 import subprocess
 import sys
 import time
+
+WINDOWS = sys.platform == "win32"
+if not WINDOWS:
+    import fcntl
 
 FOLDER = "recording-replays"
 LOCK = "recorder.lock"
@@ -102,6 +105,9 @@ class Refused(Exception):
 
 
 def private_folder(path, what):
+    if WINDOWS:
+        _windows_private_folder(path, what)
+        return
     try:
         found = os.lstat(path)
     except FileNotFoundError:
@@ -115,6 +121,10 @@ def held(recording):
     """Keeps a clear from removing the recording while it is read.
 
     A recorder that still runs holds the same lock for itself."""
+    if WINDOWS:
+        with _windows_held(recording):
+            yield
+        return
     try:
         descriptor = os.open(recording / LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -166,7 +176,14 @@ def darwin_profile(program, recording, out):
 
 
 def isolated(command, recording, out):
-    """The command, cut off from what it does not need, and what that covers."""
+    """The command, cut off from what it does not need, and what that covers.
+
+    On Windows the command comes back with the sandbox that starts it,
+    because an AppContainer is made by the process that starts the program,
+    not by a program in front of it."""
+    if WINDOWS:
+        _windows_check_appcontainer()
+        return _WindowsSandbox(command, recording, out), WINDOWS_DESCRIPTION
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
         profile = darwin_profile(Path(command[0]), recording, out)
         return (["/usr/bin/sandbox-exec", "-p", profile, *command],
@@ -177,7 +194,838 @@ def isolated(command, recording, out):
         if subprocess.run([*prefix, "true"], capture_output=True, check=False).returncode == 0:
             return ([*prefix, *command],
                     "unshare: no network ONLY. The program can read, write and signal whatever this user can")
-    raise Refused("this machine has no way to run the program without a network (sandbox-exec or unshare)")
+    raise Refused("this machine has no way to run the program without a network "
+                  "(sandbox-exec, unshare or an AppContainer)")
+
+
+# --- Windows: an AppContainer with zero capabilities in a Job Object. ---
+#
+# The same contract as the macOS sandbox, in the terms Windows has. Each run
+# gets its own AppContainer profile, created for the run and deleted after it,
+# with no capabilities at all: without internetClient or
+# privateNetworkClientServer Windows denies the program every network,
+# loopback included. The profile's SID is the run's alone (the name carries
+# random bytes), so the file access granted to it below can be revoked after
+# the run, and a grant a killed launcher could not revoke names a SID no
+# later process holds. The grants are read on the program, V8's data beside
+# it, the recording and the run's folder, write in the run's folder, and
+# traverse-only on the folders above them, so the program can reach what it
+# may read without listing or reading anything else of the user's. System
+# libraries come through ALL APPLICATION PACKAGES, as they do for the
+# contained JavaScript worker. A Job Object holds the program to one process
+# with no child processes and no user interface, and kills it when the job
+# closes, so a launcher that dies leaves no replay behind. What Windows
+# itself keeps writable for an AppContainer is its profile folder; the
+# profile is the run's own and is deleted with it.
+#
+# Nothing here runs on another platform: the Win32 API is loaded lazily, and
+# every failure to set the sandbox up refuses the run. There is no fallback
+# to running the program uncontained.
+
+WINDOWS_DESCRIPTION = ("AppContainer with zero capabilities in a Job Object: no network; reads the program, "
+                       "V8's data beside it, the recording and its own folder; writes its own folder; "
+                       "one process and no child processes; the throwaway profile folder Windows keeps "
+                       "for it is deleted after the run")
+
+# Access masks and constants, as winnt.h and winbase.h name them.
+_FILE_READ_DATA = 0x00000001
+_FILE_WRITE_DATA = 0x00000002
+_FILE_APPEND_DATA = 0x00000004
+_FILE_READ_EA = 0x00000008
+_FILE_WRITE_EA = 0x00000010
+_FILE_TRAVERSE = 0x00000020
+_FILE_DELETE_CHILD = 0x00000040
+_FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_WRITE_ATTRIBUTES = 0x00000100
+_DELETE = 0x00010000
+_READ_CONTROL = 0x00020000
+_WRITE_DAC = 0x00040000
+_WRITE_OWNER = 0x00080000
+_SYNCHRONIZE = 0x00100000
+_GENERIC_ALL = 0x10000000
+_GENERIC_EXECUTE = 0x20000000
+_GENERIC_WRITE = 0x40000000
+_GENERIC_READ = 0x80000000
+_FILE_ALL_ACCESS = 0x001F01FF
+# The masks evidence_guard.hpp holds a private folder to: nobody but the
+# current user and the trusted principals may write, and for the recording
+# nobody else may read or execute either.
+_WRITE_MASK = (_FILE_WRITE_DATA | _FILE_APPEND_DATA | _FILE_WRITE_EA | _FILE_WRITE_ATTRIBUTES |
+               _FILE_DELETE_CHILD | _DELETE | _WRITE_DAC | _WRITE_OWNER | _GENERIC_WRITE | _GENERIC_ALL)
+_CONTENT_MASK = (_WRITE_MASK | _FILE_READ_DATA | _FILE_TRAVERSE | _FILE_READ_EA | _FILE_READ_ATTRIBUTES |
+                 _GENERIC_READ | _GENERIC_EXECUTE)
+# What an ancestor folder is granted: pass through to a named child, and
+# nothing else. A leftover grant of this shape does not make a folder
+# readable, so the private-folder check lets it stand.
+_TRAVERSE_ONLY = _FILE_TRAVERSE | _SYNCHRONIZE | _FILE_READ_ATTRIBUTES | _READ_CONTROL
+_REPARSE_POINT = 0x00000400
+_INHERIT = 0x00000003  # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+_TRUSTED_SIDS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-4")  # SYSTEM, Administrators, OWNER RIGHTS
+_BROAD_SIDS = ("S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-15-2-1", "S-1-15-2-2")
+# Everyone, Authenticated Users, Users, ALL APPLICATION PACKAGES and ALL
+# RESTRICTED APPLICATION PACKAGES: who already reaches the system folders
+# and a program installed for everyone, so no grant is needed or attempted.
+_MITIGATION_POLICY = (1 << 32) | (1 << 52) | (1 << 56)
+# No legacy extension points, no images from remote devices, no images with a
+# low mandatory label: the contained JavaScript worker's set. Dynamic code
+# stays allowed, because V8's JIT is the program, and non-Microsoft binaries
+# stay allowed, because the program and its libraries are not Microsoft's.
+
+_win32_api = None
+_appcontainer_checked = False
+
+
+def _win32():
+    """The Win32 calls the sandbox needs, with their signatures.
+
+    Handles and pointers are declared, so nothing is truncated on a 64-bit
+    Python. Loaded once, and only on Windows."""
+    global _win32_api
+    if _win32_api is not None:
+        return _win32_api
+    import ctypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", ctypes.c_uint32), ("offset_high", ctypes.c_uint32), ("event", ctypes.c_void_p)]
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_uint32), ("reserved", ctypes.c_wchar_p), ("desktop", ctypes.c_wchar_p),
+                    ("title", ctypes.c_wchar_p), ("x", ctypes.c_uint32), ("y", ctypes.c_uint32),
+                    ("x_size", ctypes.c_uint32), ("y_size", ctypes.c_uint32), ("x_chars", ctypes.c_uint32),
+                    ("y_chars", ctypes.c_uint32), ("fill", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                    ("show_window", ctypes.c_uint16), ("reserved2_size", ctypes.c_uint16),
+                    ("reserved2", ctypes.c_void_p), ("stdin", ctypes.c_void_p), ("stdout", ctypes.c_void_p),
+                    ("stderr", ctypes.c_void_p)]
+
+    class StartupInfoEx(ctypes.Structure):
+        _fields_ = [("startup", StartupInfo), ("attributes", ctypes.c_void_p)]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [("process", ctypes.c_void_p), ("thread", ctypes.c_void_p),
+                    ("process_id", ctypes.c_uint32), ("thread_id", ctypes.c_uint32)]
+
+    class SecurityCapabilities(ctypes.Structure):
+        _fields_ = [("sid", ctypes.c_void_p), ("capabilities", ctypes.c_void_p),
+                    ("count", ctypes.c_uint32), ("reserved", ctypes.c_uint32)]
+
+    class BasicJobLimits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                    ("flags", ctypes.c_uint32), ("minimum_working_set", ctypes.c_size_t),
+                    ("maximum_working_set", ctypes.c_size_t), ("active_processes", ctypes.c_uint32),
+                    ("affinity", ctypes.c_size_t), ("priority", ctypes.c_uint32),
+                    ("scheduling", ctypes.c_uint32)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in
+                    ("read_ops", "write_ops", "other_ops", "read_bytes", "write_bytes", "other_bytes")]
+
+    class ExtendedJobLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicJobLimits), ("io", IoCounters), ("process_memory", ctypes.c_size_t),
+                    ("job_memory", ctypes.c_size_t), ("peak_process_memory", ctypes.c_size_t),
+                    ("peak_job_memory", ctypes.c_size_t)]
+
+    class UiRestrictions(ctypes.Structure):
+        _fields_ = [("restrictions", ctypes.c_uint32)]
+
+    class AclSize(ctypes.Structure):
+        _fields_ = [("ace_count", ctypes.c_uint32), ("bytes_in_use", ctypes.c_uint32),
+                    ("bytes_free", ctypes.c_uint32)]
+
+    class AceHeader(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint8), ("flags", ctypes.c_uint8), ("size", ctypes.c_uint16)]
+
+    class AllowedAce(ctypes.Structure):
+        _fields_ = [("header", AceHeader), ("mask", ctypes.c_uint32), ("sid_start", ctypes.c_uint32)]
+
+    class Trustee(ctypes.Structure):
+        _fields_ = [("multiple", ctypes.c_void_p), ("multiple_operation", ctypes.c_int32),
+                    ("form", ctypes.c_int32), ("type", ctypes.c_int32), ("name", ctypes.c_void_p)]
+
+    class ExplicitAccess(ctypes.Structure):
+        _fields_ = [("permissions", ctypes.c_uint32), ("mode", ctypes.c_int32),
+                    ("inheritance", ctypes.c_uint32), ("trustee", Trustee)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    handle, pointer, dword, boolean = ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+    signatures = [
+        (kernel32, "CreateFileW", handle, [ctypes.c_wchar_p, dword, dword, ctypes.POINTER(SecurityAttributes),
+                                           dword, dword, handle]),
+        (kernel32, "CloseHandle", boolean, [handle]),
+        (kernel32, "LockFileEx", boolean, [handle, dword, dword, dword, dword, ctypes.POINTER(Overlapped)]),
+        (kernel32, "UnlockFileEx", boolean, [handle, dword, dword, dword, ctypes.POINTER(Overlapped)]),
+        (kernel32, "CreateJobObjectW", handle, [pointer, ctypes.c_wchar_p]),
+        (kernel32, "SetInformationJobObject", boolean, [handle, ctypes.c_int, pointer, dword]),
+        (kernel32, "AssignProcessToJobObject", boolean, [handle, handle]),
+        (kernel32, "TerminateJobObject", boolean, [handle, dword]),
+        (kernel32, "InitializeProcThreadAttributeList", boolean,
+         [pointer, dword, dword, ctypes.POINTER(ctypes.c_size_t)]),
+        (kernel32, "UpdateProcThreadAttribute", boolean,
+         [pointer, dword, ctypes.c_size_t, pointer, ctypes.c_size_t, pointer, pointer]),
+        (kernel32, "DeleteProcThreadAttributeList", None, [pointer]),
+        (kernel32, "CreateProcessW", boolean,
+         [ctypes.c_wchar_p, ctypes.c_wchar_p, pointer, pointer, boolean, dword, pointer, ctypes.c_wchar_p,
+          pointer, ctypes.POINTER(ProcessInformation)]),
+        (kernel32, "ResumeThread", dword, [handle]),
+        (kernel32, "TerminateProcess", boolean, [handle, dword]),
+        (kernel32, "WaitForSingleObject", dword, [handle, dword]),
+        (kernel32, "GetExitCodeProcess", boolean, [handle, ctypes.POINTER(dword)]),
+        (kernel32, "OpenProcess", handle, [dword, boolean, dword]),
+        (kernel32, "GetCurrentProcess", handle, []),
+        (kernel32, "SetHandleInformation", boolean, [handle, dword, dword]),
+        (kernel32, "LocalFree", pointer, [pointer]),
+        (advapi32, "OpenProcessToken", boolean, [handle, dword, ctypes.POINTER(handle)]),
+        (advapi32, "GetTokenInformation", boolean, [handle, ctypes.c_int, pointer, dword, ctypes.POINTER(dword)]),
+        (advapi32, "GetLengthSid", dword, [pointer]),
+        (advapi32, "EqualSid", boolean, [pointer, pointer]),
+        (advapi32, "ConvertStringSidToSidW", boolean, [ctypes.c_wchar_p, ctypes.POINTER(pointer)]),
+        (advapi32, "ConvertSidToStringSidW", boolean, [pointer, ctypes.POINTER(ctypes.c_wchar_p)]),
+        (advapi32, "FreeSid", pointer, [pointer]),
+        (advapi32, "GetNamedSecurityInfoW", dword,
+         [ctypes.c_wchar_p, ctypes.c_int, dword] + [ctypes.POINTER(pointer)] * 5),
+        (advapi32, "SetNamedSecurityInfoW", dword, [ctypes.c_wchar_p, ctypes.c_int, dword] + [pointer] * 4),
+        (advapi32, "SetEntriesInAclW", dword,
+         [dword, ctypes.POINTER(ExplicitAccess), pointer, ctypes.POINTER(pointer)]),
+        (advapi32, "GetAclInformation", boolean, [pointer, pointer, dword, ctypes.c_int]),
+        (advapi32, "GetAce", boolean, [pointer, dword, ctypes.POINTER(pointer)]),
+        (advapi32, "InitializeAcl", boolean, [pointer, dword, dword]),
+        (advapi32, "AddAccessAllowedAceEx", boolean, [pointer, dword, dword, dword, pointer]),
+        (advapi32, "GetSecurityDescriptorControl", boolean,
+         [pointer, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(dword)]),
+        (userenv, "CreateAppContainerProfile", ctypes.c_int32,
+         [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, pointer, dword, ctypes.POINTER(pointer)]),
+        (userenv, "DeleteAppContainerProfile", ctypes.c_int32, [ctypes.c_wchar_p]),
+        (userenv, "DeriveAppContainerSidFromAppContainerName", ctypes.c_int32,
+         [ctypes.c_wchar_p, ctypes.POINTER(pointer)]),
+        (userenv, "GetAppContainerFolderPath", ctypes.c_int32,
+         [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_wchar_p)]),
+        (ole32, "CoTaskMemFree", None, [pointer]),
+    ]
+    for library, name, restype, argtypes in signatures:
+        function = getattr(library, name)
+        function.restype, function.argtypes = restype, argtypes
+
+    class Api:
+        pass
+
+    api = Api()
+    api.ctypes, api.kernel32, api.advapi32, api.userenv, api.ole32 = ctypes, kernel32, advapi32, userenv, ole32
+    api.structs = {name: value for name, value in locals().items() if isinstance(value, type)}
+    api.trusted = [_sid_from_string(api, text) for text in _TRUSTED_SIDS]
+    api.broad = [_sid_from_string(api, text) for text in _BROAD_SIDS]
+    api.user_sid, api.user_sid_buffer = _current_user_sid(api)
+    _win32_api = api
+    return api
+
+
+def _sid_from_string(api, text):
+    sid = api.ctypes.c_void_p()
+    if not api.advapi32.ConvertStringSidToSidW(text, api.ctypes.byref(sid)):
+        raise Refused(f"Windows cannot name the security identifier {text}")
+    return sid.value
+
+
+def _current_user_sid(api):
+    """The current user's SID, copied into storage this process keeps."""
+    ctypes = api.ctypes
+    token = ctypes.c_void_p()
+    if not api.advapi32.OpenProcessToken(api.kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise Refused("Windows cannot say who the current user is")
+    try:
+        size = ctypes.c_uint32()
+        api.advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        buffer = (ctypes.c_uint64 * ((size.value + 7) // 8))()
+        if not api.advapi32.GetTokenInformation(token, 1, buffer, size.value, ctypes.byref(size)):
+            raise Refused("Windows cannot say who the current user is")
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        length = api.advapi32.GetLengthSid(sid)
+        kept = (ctypes.c_uint64 * ((length + 7) // 8))()
+        ctypes.memmove(kept, sid, length)
+        return ctypes.cast(kept, ctypes.c_void_p).value, kept
+    finally:
+        api.kernel32.CloseHandle(token)
+
+
+def _is_sid(api, sid, known):
+    return sid is not None and any(api.advapi32.EqualSid(sid, other) for other in known)
+
+
+def _dacl(api, path):
+    """A path's owner, DACL and the descriptor holding them, to LocalFree.
+
+    A missing DACL grants everyone everything; callers refuse it rather than
+    widen or quietly repair it."""
+    ctypes = api.ctypes
+    owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    status = api.advapi32.GetNamedSecurityInfoW(
+        str(path), 1, 0x00000001 | 0x00000004, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+        ctypes.byref(descriptor))  # SE_FILE_OBJECT, OWNER | DACL
+    if status != 0:
+        raise Refused(f"{path}: Windows cannot read who may use it (error {status})")
+    return owner.value, dacl.value, descriptor.value
+
+
+def _aces(api, dacl):
+    """Each (type, mask, SID) a DACL grants. Only a plain allowed ACE is
+    read; another kind is given as its type alone, for the caller to refuse."""
+    ctypes = api.ctypes
+    size = api.structs["AclSize"]()
+    if not api.advapi32.GetAclInformation(dacl, ctypes.byref(size), ctypes.sizeof(size), 2):
+        raise Refused("Windows cannot read a folder's access list")
+    for index in range(size.ace_count):
+        raw = ctypes.c_void_p()
+        if not api.advapi32.GetAce(dacl, index, ctypes.byref(raw)):
+            raise Refused("Windows cannot read a folder's access list")
+        ace = ctypes.cast(raw, ctypes.POINTER(api.structs["AllowedAce"])).contents
+        if ace.header.type != 0:  # ACCESS_ALLOWED_ACE_TYPE
+            yield ace.header.type, 0, None
+        else:
+            yield 0, ace.mask, raw.value + ctypes.sizeof(api.structs["AceHeader"]) + 4
+
+
+def _windows_private_folder(path, what):
+    """The Windows reading of a private folder of this user: a folder, not a
+    link to one, owned by the user or a trusted principal, whose access list
+    grants its contents to nobody else. The recording is made user-only, so
+    anything wider was not made by the recorder."""
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused(f"{path} does not exist, so there is no {what}") from None
+    if not stat.S_ISDIR(found.st_mode) or getattr(found, "st_file_attributes", 0) & _REPARSE_POINT:
+        raise Refused(f"{path} is not a private folder of this user")
+    api = _win32()
+    owner, dacl, descriptor = _dacl(api, path)
+    try:
+        trusted = [api.user_sid, *api.trusted]
+        private = dacl is not None and _is_sid(api, owner, trusted)
+        if private:
+            for kind, mask, sid in _aces(api, dacl):
+                if kind == 1:  # a denied entry only narrows who may use it
+                    continue
+                if kind != 0:
+                    private = False
+                elif mask & _CONTENT_MASK and mask & ~_TRAVERSE_ONLY and not _is_sid(api, sid, trusted):
+                    private = False
+        if not private:
+            raise Refused(f"{path} is not a private folder of this user")
+    finally:
+        api.kernel32.LocalFree(descriptor)
+
+
+def _windows_user_only(path):
+    """A protected access list granting the current user everything and
+    nobody else anything: the creation mode 0700 of Windows. The parent is
+    already private, so the moment between making the folder and this is
+    reachable by nobody else."""
+    api = _win32()
+    ctypes = api.ctypes
+    size = 8 + 8 - 4 + api.advapi32.GetLengthSid(api.user_sid)
+    acl = (ctypes.c_uint64 * ((size + 7) // 8))()
+    if (not api.advapi32.InitializeAcl(acl, size, 2) or
+            not api.advapi32.AddAccessAllowedAceEx(acl, 2, _INHERIT, _FILE_ALL_ACCESS, api.user_sid)):
+        raise Refused(f"{path}: Windows cannot make it a folder of this user alone")
+    status = api.advapi32.SetNamedSecurityInfoW(
+        str(path), 1, 0x00000004 | 0x80000000, None, None, acl, None)  # DACL, protected
+    if status != 0:
+        raise Refused(f"{path}: Windows cannot make it a folder of this user alone (error {status})")
+
+
+@contextlib.contextmanager
+def _windows_held(recording):
+    """The recording's lock, shared: a recorder or a clear holds it
+    exclusively, as LockFileExclusive in the recorder does, and either one
+    keeps this from taking it."""
+    api = _win32()
+    ctypes = api.ctypes
+    path = recording / LOCK
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused(f"{recording} has no {LOCK}, so no recorder made it") from None
+    if not stat.S_ISREG(found.st_mode) or getattr(found, "st_file_attributes", 0) & _REPARSE_POINT:
+        raise Refused(f"{path} is not the lock a recorder made")
+    handle = api.kernel32.CreateFileW(str(path), _GENERIC_READ, 0x00000007, None, 3, 0x00200000, None)
+    # Shared for reading, writing and deletion, OPEN_EXISTING, and the link
+    # itself rather than what it points at.
+    if handle in (None, ctypes.c_void_p(-1).value):
+        error = ctypes.get_last_error()
+        if error in (2, 3):
+            raise Refused(f"{recording} has no {LOCK}, so no recorder made it")
+        raise Refused(f"{path}: Windows error {error}")
+    overlapped = api.structs["Overlapped"]()
+    try:
+        if not api.kernel32.LockFileEx(handle, 0x00000001, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped)):
+            if ctypes.get_last_error() == 33:  # ERROR_LOCK_VIOLATION
+                raise Refused("the recording is still being written or is being cleared; end the session first")
+            raise Refused(f"{path}: Windows cannot lock it (error {ctypes.get_last_error()})")
+        try:
+            yield
+        finally:
+            api.kernel32.UnlockFileEx(handle, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped))
+    finally:
+        api.kernel32.CloseHandle(handle)
+
+
+def _edit_dacl(api, path, sid, mask, inheritance, mode):
+    """Grants or revokes one SID's access to one path, leaving every other
+    entry of its access list as it was, protected or not."""
+    ctypes = api.ctypes
+    _, dacl, descriptor = _dacl(api, path)
+    try:
+        if dacl is None:
+            raise Refused(f"{path} may be used by everyone, so nothing is granted on it")
+        control, revision = ctypes.c_uint16(), ctypes.c_uint32()
+        protected = (api.advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control),
+                                                               ctypes.byref(revision))
+                     and control.value & 0x1000)  # SE_DACL_PROTECTED
+        entry = api.structs["ExplicitAccess"]()
+        entry.permissions, entry.mode, entry.inheritance = mask, mode, inheritance
+        entry.trustee.form, entry.trustee.type, entry.trustee.name = 0, 0, sid  # a SID, of no named kind
+        changed = ctypes.c_void_p()
+        status = api.advapi32.SetEntriesInAclW(1, ctypes.byref(entry), dacl, ctypes.byref(changed))
+        if status != 0:
+            raise Refused(f"{path}: Windows cannot change who may use it (error {status})")
+        try:
+            flags = 0x00000004 | (0x80000000 if protected else 0)
+            status = api.advapi32.SetNamedSecurityInfoW(str(path), 1, flags, None, None, changed.value, None)
+            if status != 0:
+                raise Refused(f"{path}: Windows cannot change who may use it (error {status})")
+        finally:
+            api.kernel32.LocalFree(changed.value)
+    finally:
+        api.kernel32.LocalFree(descriptor)
+
+
+def _already_granted(api, path, sids, wanted):
+    """Whether one of |sids| already holds every bit of |wanted| on |path|,
+    so the sandbox needs no grant of its own there."""
+    try:
+        _, dacl, descriptor = _dacl(api, path)
+    except Refused:
+        return False
+    try:
+        return dacl is not None and any(
+            kind == 0 and mask & wanted == wanted and _is_sid(api, sid, sids)
+            for kind, mask, sid in _aces(api, dacl))
+    except Refused:
+        return False
+    finally:
+        api.kernel32.LocalFree(descriptor)
+
+
+def _quoted_argument(argument):
+    """One argument for a Windows command line, by the CommandLineToArgvW
+    rules: quote only when needed, and double the backslashes that stand
+    before a quote or the closing quote."""
+    if argument and not any(letter in argument for letter in ' \t"'):
+        return argument
+    quoted, backslashes = ['"'], 0
+    for letter in argument:
+        if letter == "\\":
+            backslashes += 1
+            continue
+        quoted.append("\\" * (backslashes * 2 + 1) if letter == '"' else "\\" * backslashes)
+        backslashes = 0
+        quoted.append(letter)
+    quoted.append("\\" * (backslashes * 2) + '"')
+    return "".join(quoted)
+
+
+def _windows_check_appcontainer():
+    """That this machine can make an AppContainer at all, asked before any
+    folder is made, so that a refusal leaves none. A profile is created and
+    deleted; the answer is kept for the rest of the call."""
+    global _appcontainer_checked
+    if _appcontainer_checked:
+        return
+    api = _win32()
+    name = f"reb.replay.check.{os.urandom(8).hex()}"
+    sid = api.ctypes.c_void_p()
+    result = api.userenv.CreateAppContainerProfile(
+        name, "REB recording replay", "Offline replay of a recording, with no capabilities", None, 0,
+        api.ctypes.byref(sid))
+    if result != 0 or not sid.value:
+        raise Refused("this machine has no way to run the program without a network "
+                      f"(AppContainer profile creation failed, HRESULT 0x{result & 0xFFFFFFFF:08x})")
+    try:
+        folder = _appcontainer_folder(api, sid.value)
+    except Refused:
+        folder = None
+    api.userenv.DeleteAppContainerProfile(name)
+    if folder and Path(folder).parent.name == name:
+        _remove_tree(Path(folder).parent)
+    api.advapi32.FreeSid(sid.value)
+    _appcontainer_checked = True
+
+
+def _appcontainer_folder(api, sid):
+    ctypes = api.ctypes
+    text = ctypes.c_wchar_p()
+    if not api.advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise Refused("Windows cannot name the sandbox profile")
+    try:
+        folder = ctypes.c_wchar_p()
+        result = api.userenv.GetAppContainerFolderPath(text.value, ctypes.byref(folder))
+        if result != 0 or not folder.value:
+            raise Refused(f"Windows cannot find the sandbox profile folder (HRESULT 0x{result & 0xFFFFFFFF:08x})")
+        try:
+            return folder.value
+        finally:
+            api.ole32.CoTaskMemFree(ctypes.cast(folder, ctypes.c_void_p).value)
+    finally:
+        api.kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p).value)
+
+
+def _remove_tree(path):
+    """A folder and what is in it, without following a link out of it. A
+    junction is removed as a junction: what it points at is not this run's
+    to delete, however the program left it."""
+    stack = [(Path(path), False)]
+    while stack:
+        entry, emptied = stack.pop()
+        try:
+            found = os.lstat(entry)
+        except OSError:
+            continue
+        if getattr(found, "st_file_attributes", 0) & _REPARSE_POINT or not stat.S_ISDIR(found.st_mode):
+            try:
+                os.rmdir(entry) if stat.S_ISDIR(found.st_mode) else os.unlink(entry)
+            except OSError:
+                pass
+        elif emptied:
+            try:
+                os.rmdir(entry)
+            except OSError:
+                pass
+        else:
+            stack.append((entry, True))
+            try:
+                stack.extend((child, False) for child in entry.iterdir())
+            except OSError:
+                pass
+
+
+class _WindowsProcess:
+    """The program in its sandbox, with the face watched() asks of a process."""
+
+    def __init__(self, sandbox):
+        self.sandbox = sandbox
+
+    def wait(self, timeout=None):
+        api = _win32()
+        milliseconds = 0xFFFFFFFF if timeout is None else max(int(timeout * 1000), 0)
+        waited = api.kernel32.WaitForSingleObject(self.sandbox.process, milliseconds)
+        if waited == 0x00000102:  # WAIT_TIMEOUT
+            raise subprocess.TimeoutExpired(self.sandbox.command, timeout)
+        code = api.ctypes.c_uint32()
+        if waited != 0 or not api.kernel32.GetExitCodeProcess(self.sandbox.process, api.ctypes.byref(code)):
+            raise OSError(api.ctypes.get_last_error(), "Windows cannot say how the program ended")
+        return code.value
+
+    def poll(self):
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def kill(self):
+        self.sandbox.terminate()
+
+    def close(self):
+        self.sandbox.cleanup()
+
+
+class _WindowsSandbox:
+    """One run's AppContainer, its grants and its Job Object.
+
+    start() makes all three and starts the program suspended, puts it in the
+    job, and only then lets it run: a failure at any step runs nothing, and
+    cleanup() revokes the grants, deletes the profile and closes the job,
+    whose closing kills whatever is left in it."""
+
+    def __init__(self, command, recording, out):
+        self.command, self.recording, self.out = command, recording, out
+        self.program = Path(command[0])
+        self.name = None
+        self.sid = None
+        self.job = None
+        self.process = None
+        self.granted = []
+        self.cleaned = False
+
+    def start(self, log, folder):
+        try:
+            self._profile()
+            self._grants()
+            self._job()
+            self._launch(log, folder)
+        except BaseException:
+            self.cleanup()
+            raise
+        return _WindowsProcess(self)
+
+    def _profile(self):
+        api = _win32()
+        for _ in range(3):
+            self.name = f"reb.replay.v1.{os.urandom(8).hex()}"
+            sid = api.ctypes.c_void_p()
+            result = api.userenv.CreateAppContainerProfile(
+                self.name, "REB recording replay", "Offline replay of a recording, with no capabilities",
+                None, 0, api.ctypes.byref(sid))
+            if result == 0 and sid.value:
+                self.sid = sid.value
+                return
+            if result & 0xFFFFFFFF != 0x800700B7:  # not ERROR_ALREADY_EXISTS
+                break
+        raise Refused("this machine has no way to run the program without a network "
+                      f"(AppContainer profile creation failed, HRESULT 0x{result & 0xFFFFFFFF:08x})")
+
+    def _grant(self, path, mask, inheritance=0):
+        _edit_dacl(_win32(), path, self.sid, mask, inheritance, 1)  # GRANT_ACCESS
+        if path not in self.granted:
+            self.granted.append(path)
+
+    def _tree(self, root):
+        """Every folder and file under |root|, itself included. A link among
+        them is refused: granting it would grant what it points at."""
+        found = [(root, True)]
+        for parent, folders, files in os.walk(root, onerror=raise_it):
+            for name in folders + files:
+                path = Path(parent) / name
+                entry = os.lstat(path)
+                if getattr(entry, "st_file_attributes", 0) & _REPARSE_POINT:
+                    raise Refused(f"{path} is a link, so the recording is not replayed through it")
+                found.append((path, stat.S_ISDIR(entry.st_mode)))
+        return found
+
+    def _grants(self):
+        api = _win32()
+        # The folders above what the program may reach: traverse only, and
+        # only where everyone cannot already pass, so the drive root and the
+        # system folders are left alone.
+        ancestors = {parent for target in (self.program, self.recording, self.out) for parent in target.parents}
+        for ancestor in sorted(ancestors - {self.recording, self.out},
+                               key=lambda path: (len(path.parts), str(path))):
+            if _already_granted(api, ancestor, api.broad, _FILE_TRAVERSE):
+                continue
+            self._grant(ancestor, _FILE_TRAVERSE)
+        # The program itself, and V8's data beside it. A program installed
+        # for everyone already grants this and may not be the user's to
+        # change; one among the user's files is granted for the run alone.
+        # What else stands beside it is not granted, as on macOS.
+        for path, mask in [(self.program, _GENERIC_READ | _GENERIC_EXECUTE),
+                           *((self.program.with_name(name), _GENERIC_READ) for name in PROGRAM_DATA)]:
+            try:
+                entry = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if getattr(entry, "st_file_attributes", 0) & _REPARSE_POINT:
+                continue
+            try:
+                self._grant(path, mask)
+            except Refused:
+                if not _already_granted(api, path, api.broad, mask):
+                    raise
+        # The recording, read only, every file of it: an inheritable grant
+        # on the folder alone does not reach the files already in it.
+        for path, folder in self._tree(self.recording):
+            self._grant(path, _GENERIC_READ | (_FILE_TRAVERSE if folder else 0), _INHERIT if folder else 0)
+        # Its own folder, to read and write and clear out, but not to remove
+        # itself: that needs the folder above it, which is traverse only.
+        for path, folder in self._tree(self.out):
+            mask = _GENERIC_READ | _GENERIC_WRITE | (_FILE_TRAVERSE | _FILE_DELETE_CHILD if folder else 0)
+            self._grant(path, mask, _INHERIT if folder else 0)
+
+    def _job(self):
+        api = _win32()
+        ctypes = api.ctypes
+        self.job = api.kernel32.CreateJobObjectW(None, None)
+        if not self.job:
+            raise Refused(f"Windows cannot make a job for the program (error {ctypes.get_last_error()})")
+        limits = api.structs["ExtendedJobLimits"]()
+        # Killed when the job closes, one process at most, and no error
+        # dialog holding a failed program open. No memory limit but V8's
+        # own, as SAFETY.md says; the time and disk bounds are watched.
+        limits.basic.flags = 0x00002000 | 0x00000008 | 0x00000400
+        limits.basic.active_processes = 1
+        ui = api.structs["UiRestrictions"](0xFF)
+        if (not api.kernel32.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or
+                not api.kernel32.SetInformationJobObject(self.job, 4, ctypes.byref(ui), ctypes.sizeof(ui))):
+            raise Refused(f"Windows cannot bound the program's job (error {ctypes.get_last_error()})")
+
+    def _environment(self, local_app_data):
+        """Nothing of this process: the four variables Windows itself sets
+        for an AppContainer, with the temporary folders and, where Windows
+        allows it, LOCALAPPDATA in the run's own folder."""
+        values = [("LOCALAPPDATA", str(local_app_data)),
+                  ("SystemRoot", os.environ.get("SystemRoot") or r"C:\Windows"),
+                  ("TEMP", str(self.out)), ("TMP", str(self.out))]
+        return "".join(f"{name}={value}\0" for name, value in values) + "\0"
+
+    def _profile_folder(self):
+        return _appcontainer_folder(_win32(), self.sid)
+
+    def _launch(self, log, folder):
+        api = _win32()
+        ctypes = api.ctypes
+        import msvcrt
+
+        # No input, and the log for both outputs. These two handles, and no
+        # other, are inherited: the handle list is the Windows reading of
+        # handing the program no open file of this process.
+        attributes = api.structs["SecurityAttributes"](ctypes.sizeof(api.structs["SecurityAttributes"]), None, 1)
+        nothing = api.kernel32.CreateFileW("NUL", _GENERIC_READ, 0x00000003, ctypes.byref(attributes), 3, 0, None)
+        if nothing in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_last_error(), "Windows cannot give the program no input")
+        log_handle = msvcrt.get_osfhandle(log.fileno())
+        try:
+            if not api.kernel32.SetHandleInformation(log_handle, 0x00000001, 0x00000001):
+                raise OSError(ctypes.get_last_error(), "Windows cannot hand the program its log")
+            try:
+                self._create(nothing, log_handle, folder)
+            finally:
+                api.kernel32.SetHandleInformation(log_handle, 0x00000001, 0)
+        finally:
+            api.kernel32.CloseHandle(nothing)
+
+    def _create(self, nothing, log_handle, folder):
+        api = _win32()
+        ctypes = api.ctypes
+        # Zero capabilities, exactly the two handles, no child processes, and
+        # the mitigation policy above.
+        capabilities = api.structs["SecurityCapabilities"](self.sid, None, 0, 0)
+        handles = (ctypes.c_void_p * 2)(nothing, log_handle)
+        child_policy = ctypes.c_uint32(1)  # PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
+        mitigation = ctypes.c_uint64(_MITIGATION_POLICY)
+        given = [(0x00020009, ctypes.byref(capabilities), ctypes.sizeof(capabilities)),
+                 (0x00020002, handles, ctypes.sizeof(handles)),
+                 (0x0002000E, ctypes.byref(child_policy), ctypes.sizeof(child_policy)),
+                 (0x00020007, ctypes.byref(mitigation), ctypes.sizeof(mitigation))]
+        size = ctypes.c_size_t()
+        api.kernel32.InitializeProcThreadAttributeList(None, len(given), 0, ctypes.byref(size))
+        if not size.value:
+            raise OSError(ctypes.get_last_error(), "Windows cannot describe the sandbox")
+        storage = (ctypes.c_uint64 * ((size.value + 7) // 8))()
+        listing = ctypes.cast(storage, ctypes.c_void_p).value
+        if not api.kernel32.InitializeProcThreadAttributeList(listing, len(given), 0, ctypes.byref(size)):
+            raise OSError(ctypes.get_last_error(), "Windows cannot describe the sandbox")
+        try:
+            for attribute, value, length in given:
+                if not api.kernel32.UpdateProcThreadAttribute(listing, 0, attribute, value, length, None, None):
+                    raise OSError(ctypes.get_last_error(), "Windows cannot describe the sandbox")
+            startup = api.structs["StartupInfoEx"]()
+            startup.startup.cb = ctypes.sizeof(startup)
+            startup.startup.flags = 0x00000100  # STARTF_USESTDHANDLES
+            startup.startup.stdin = nothing
+            startup.startup.stdout = log_handle
+            startup.startup.stderr = log_handle
+            startup.attributes = listing
+            # An explicit environment without LOCALAPPDATA is refused for an
+            # AppContainer (ERROR_ENVVAR_NOT_FOUND). It is pointed at the
+            # run's folder first; only that refusal moves it to the profile
+            # folder Windows keeps, which is deleted with the profile.
+            for local_app_data in (folder, None):
+                line = ctypes.create_unicode_buffer(" ".join(_quoted_argument(part) for part in self.command))
+                environment = ctypes.create_unicode_buffer(
+                    self._environment(local_app_data or self._profile_folder()))
+                made = api.structs["ProcessInformation"]()
+                created = api.kernel32.CreateProcessW(
+                    str(self.program), line, None, None, 1,
+                    # Suspended, so the job holds it before any of it runs;
+                    # detached, because a new console would need a child
+                    # process the policy above forbids.
+                    0x00000004 | 0x00080000 | 0x00000008 | 0x00000400,
+                    environment, str(folder), ctypes.byref(startup), ctypes.byref(made))
+                if created:
+                    break
+                error = ctypes.get_last_error()
+                if error != 203 or local_app_data is None:  # ERROR_ENVVAR_NOT_FOUND
+                    raise OSError(error, f"Windows cannot start the program in its sandbox (error {error})")
+            self.process = made.process
+            try:
+                if not api.kernel32.AssignProcessToJobObject(self.job, self.process):
+                    error = ctypes.get_last_error()
+                    api.kernel32.TerminateProcess(self.process, 1)
+                    raise OSError(error, f"Windows cannot put the program in its job (error {error})")
+                if api.kernel32.ResumeThread(made.thread) == 0xFFFFFFFF:
+                    error = ctypes.get_last_error()
+                    self.terminate()
+                    raise OSError(error, f"Windows cannot start the program (error {error})")
+            finally:
+                api.kernel32.CloseHandle(made.thread)
+        finally:
+            api.kernel32.DeleteProcThreadAttributeList(listing)
+
+    def terminate(self):
+        api = _win32()
+        if self.job:
+            api.kernel32.TerminateJobObject(self.job, 1)
+        if self.process:
+            api.kernel32.TerminateProcess(self.process, 1)
+
+    def cleanup(self):
+        if self.cleaned:
+            return
+        self.cleaned = True
+        api = _win32()
+        if self.process:
+            self.terminate()
+            api.kernel32.WaitForSingleObject(self.process, 0xFFFFFFFF)
+            api.kernel32.CloseHandle(self.process)
+            self.process = None
+        if self.job:
+            api.kernel32.CloseHandle(self.job)  # kill-on-close: nothing is left in it
+            self.job = None
+        # The grants go back, in the reverse order they were made. One that
+        # cannot be revoked names this run's SID alone, which no later
+        # process holds once the profile is deleted, and is said out loud.
+        for path in reversed(self.granted):
+            try:
+                _edit_dacl(api, path, self.sid, 0, 0, 4)  # REVOKE_ACCESS
+            except Refused as why:
+                print(f"the sandbox grant on {path} could not be revoked: {why}", file=sys.stderr)
+        self.granted = []
+        if self.name:
+            try:
+                folder = _appcontainer_folder(api, self.sid) if self.sid else None
+            except Refused:
+                folder = None
+            api.userenv.DeleteAppContainerProfile(self.name)
+            if folder and Path(folder).parent.name == self.name:
+                _remove_tree(Path(folder).parent)
+            self.name = None
+        if self.sid:
+            api.advapi32.FreeSid(self.sid)
+            self.sid = None
+
+
+def _windows_hold_folder(folder):
+    """The run's folder, held so that neither it nor its name can be removed
+    or renamed while what the program left is read from it. Its contents may
+    still change: the program writes there."""
+    api = _win32()
+    handle = api.kernel32.CreateFileW(
+        str(folder), _FILE_READ_ATTRIBUTES, 0x00000003, None, 3, 0x02000000 | 0x00200000, None)
+    # Shared for reading and writing, not deletion; a folder needs
+    # FILE_FLAG_BACKUP_SEMANTICS to be opened at all.
+    if handle in (None, api.ctypes.c_void_p(-1).value):
+        raise OSError(api.ctypes.get_last_error(), f"Windows cannot hold {folder}")
+    return handle
+
+
+def _windows_owner_handle(owner):
+    """Whether the process that asked for the replay is gone. A parent's
+    death does not change a Windows process's parent, so the owner itself
+    is watched, by a handle that is signalled when it ends."""
+    api = _win32()
+    return api.kernel32.OpenProcess(_SYNCHRONIZE, 0, owner) or None
 
 
 def digest(path):
@@ -245,13 +1093,10 @@ class Values:
         if all(place.follows for place in self.places):
             return None
         written, size, looked, cut = -1, 0, 0, None  # the first line is no state
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         try:
-            source = os.open("states.bin", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            source = _open_left(folder, "states.bin")
             with open(source, "rb") as file:
-                if not stat.S_ISREG(os.fstat(source).st_mode):
-                    raise OSError("states.bin is no regular file")
-                with open(os.open("values.jsonl", flags, 0o600, dir_fd=folder), "wb") as out:
+                with open(_create_left(folder, "values.jsonl"), "wb") as out:
                     try:
                         states = self.vm_states.States(self.replay_values.opened(file))
                         for line in self.replay_values.Lines(self.places, states, report):
@@ -259,8 +1104,7 @@ class Values:
                             size += len(data)
                             if size - looked >= LOOK_AT_DISK:
                                 looked = size
-                                disk = os.fstatvfs(out.fileno())
-                                if disk.f_bavail * disk.f_frsize < RESERVE:
+                                if _free_disk(folder, out) < RESERVE:
                                     cut = f"less than {RESERVE // MIB} MiB of disk was free"
                             if size > MOST_VALUES:
                                 cut = f"it would be larger than {MOST_VALUES // MIB} MiB"
@@ -320,21 +1164,64 @@ class Values:
         return [str(at) for at in range(len(self.places)) if at not in self.found]
 
 
+# The folder a run left its files in is held by descriptor where the system
+# has those, and by path and a held handle on Windows, where a descriptor
+# cannot name a folder for the calls below. Either way nothing the program
+# left is followed: a link where a file is expected is refused, not opened.
+def _open_left(folder, name):
+    if WINDOWS:
+        found = os.lstat(folder / name)
+        if not stat.S_ISREG(found.st_mode) or getattr(found, "st_file_attributes", 0) & _REPARSE_POINT:
+            raise OSError(f"{name} is no regular file")
+        return os.open(folder / name, os.O_RDONLY | os.O_BINARY)
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise OSError(f"{name} is no regular file")
+    return descriptor
+
+
+def _create_left(folder, name):
+    if WINDOWS:
+        return os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600)
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+
+
+def _free_disk(folder, out):
+    if WINDOWS:
+        return shutil.disk_usage(folder).free
+    disk = os.fstatvfs(out.fileno())
+    return disk.f_bavail * disk.f_frsize
+
+
 def new_folder(replays):
-    replays.mkdir(mode=0o700, exist_ok=True)
+    try:
+        replays.mkdir(mode=0o700)
+        made = True
+    except FileExistsError:
+        made = False
+    if WINDOWS and made:
+        _windows_user_only(replays)
     private_folder(replays, "place for a replay")
     number = max((int(entry.name) for entry in replays.iterdir() if entry.name.isdecimal()), default=0) + 1
     while True:
         try:
             (replays / str(number)).mkdir(mode=0o700)
+            if WINDOWS:
+                _windows_user_only(replays / str(number))
             return replays / str(number)
         except FileExistsError:
             number += 1
 
 
 def write_new(path, data, folder=None):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with open(os.open(path, flags, 0o600, dir_fd=folder), "wb") as file:
+    if folder is not None:
+        descriptor = _create_left(folder, path)
+    elif WINDOWS:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600)
+    else:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(descriptor, "wb") as file:
         file.write(data)
 
 
@@ -342,11 +1229,8 @@ def write_new(path, data, folder=None):
 # got out of V8 could put a link to a file the sandbox keeps from it, or a FIFO,
 # where a file is expected. Nothing is followed or waited for.
 def left_behind(folder, name):
-    """A regular file of the run's folder, given as its descriptor."""
-    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-    with open(descriptor, "rb") as file:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(f"{name} is no regular file")
+    """A regular file of the run's folder."""
+    with open(_open_left(folder, name), "rb") as file:
         data = file.read(MOST_REPORT + 1)
     if len(data) > MOST_REPORT:
         raise OSError(f"{name} is larger than {MOST_REPORT // MIB} MiB")
@@ -405,18 +1289,23 @@ def only_files(folder):
     if not os.path.lexists(recording):
         return True  # A replay that was refused at once wrote none.
     try:
-        if not stat.S_ISDIR(os.lstat(recording).st_mode):
+        if not stat.S_ISDIR(os.lstat(recording).st_mode) or _is_link(os.lstat(recording)):
             return False
         for parent, folders, files in os.walk(recording, onerror=raise_it):
-            if any(not stat.S_ISDIR(os.lstat(os.path.join(parent, name)).st_mode) for name in folders):
+            if any(not stat.S_ISDIR(os.lstat(os.path.join(parent, name)).st_mode) or
+                   _is_link(os.lstat(os.path.join(parent, name))) for name in folders):
                 return False
             for name in files:
                 found = os.lstat(os.path.join(parent, name))
-                if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+                if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or _is_link(found):
                     return False
     except OSError:
         return False
     return True
+
+
+def _is_link(found):
+    return bool(getattr(found, "st_file_attributes", 0) & _REPARSE_POINT) if WINDOWS else False
 
 
 def raise_it(error):
@@ -426,25 +1315,47 @@ def raise_it(error):
 def watched(run, log, folder, seconds, owner=None):
     """Runs the program to its end: (its exit code, why it was stopped)."""
     # The page's own code is what runs, so it gets nothing of this process: no
-    # variable, no input, no open file.
-    program = subprocess.Popen(run, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                               env={"PATH": "/usr/bin:/bin"}, cwd=folder)
+    # variable, no input, no open file. On Windows the sandbox that isolated()
+    # made starts it, with the same bounds watched here.
+    if isinstance(run, list):
+        program = subprocess.Popen(run, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   env={"PATH": "/usr/bin:/bin"}, cwd=folder)
+    else:
+        program = run.start(log, folder)
+    # On Windows a parent's death changes no parent, so the owner is watched
+    # itself; an owner that cannot be opened is already gone.
+    owner_handle = _windows_owner_handle(owner) if WINDOWS and owner is not None else None
     until = time.monotonic() + seconds
     try:
         while True:
             try:
                 return program.wait(LOOK_EVERY), None
             except subprocess.TimeoutExpired:
-                if owner is not None and os.getppid() != owner:
+                if owner is not None and _owner_gone(owner, owner_handle):
                     return None, "stopped when the program that asked for it was gone"
                 if time.monotonic() > until:
                     return None, f"stopped after {seconds} seconds"
                 if shutil.disk_usage(folder).free < RESERVE:
                     return None, f"stopped when less than {RESERVE // MIB} MiB of disk was free"
     finally:
-        if program.poll() is None:
-            program.kill()
-            program.wait()
+        try:
+            if program.poll() is None:
+                program.kill()
+                program.wait()
+        finally:
+            if owner_handle:
+                _win32().kernel32.CloseHandle(owner_handle)
+            close = getattr(program, "close", None)
+            if close is not None:
+                close()
+
+
+def _owner_gone(owner, owner_handle):
+    if not WINDOWS:
+        return os.getppid() != owner
+    if owner_handle is None:
+        return True
+    return _win32().kernel32.WaitForSingleObject(owner_handle, 0) == 0
 
 
 def stored_words(recording):
@@ -557,7 +1468,10 @@ class Run:
         finally:
             # After an interrupt too: what was asked to stop has no verdict.
             if not kept:
-                shutil.rmtree(folder, ignore_errors=True)
+                if WINDOWS:
+                    _remove_tree(folder)
+                else:
+                    shutil.rmtree(folder, ignore_errors=True)
         return code, said, isolation, folder if kept else None
 
     def run(self, stream, kind, inputs, folder):
@@ -565,7 +1479,8 @@ class Run:
         began = time.time()
         # The folder is held from before the program runs, so that what is read
         # and written afterwards stays in it whatever the program does to its name.
-        held_folder = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        held_handle = _windows_hold_folder(folder) if WINDOWS else None
+        held_folder = folder if WINDOWS else os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             with open(folder / "program.log", "x+b") as log:
                 code, problem = watched(run, log, folder, self.options.seconds, self.options.owner_pid)
@@ -617,7 +1532,10 @@ class Run:
                 "values": made,
             }, indent=1) + "\n").encode(), held_folder)
         finally:
-            os.close(held_folder)
+            if WINDOWS:
+                _win32().kernel32.CloseHandle(held_handle)
+            else:
+                os.close(held_folder)
         if verdict is None:
             code, said = CANNOT_START if code == CANNOT_START else FAILED, f"The replay failed: {problem}"
         if self.values is not None:

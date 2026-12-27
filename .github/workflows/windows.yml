@@ -47,6 +47,8 @@ on:
       - "tests/*_support.hpp"
       - "tests/*_test.cpp"
       - "tests/windows_e2e.py"
+      - "tools/check-replay-recording-windows.py"
+      - "tools/replay-recording.py"
   workflow_dispatch:
 
 permissions:
@@ -93,6 +95,9 @@ jobs:
 
       - name: Run the Windows negative controls
         run: python scripts/windows/test_negative_controls.py build-windows/Release
+
+      - name: Run the Windows recording replay sandbox tests
+        run: python tools/check-replay-recording-windows.py
 
       - name: Run the Windows packaging tests
         run: python scripts/windows/test_package_zip.py

@@ -622,13 +622,29 @@ it.
   - It takes the network away, and runs nothing where it cannot. On macOS the
     sandbox also lets the program read only itself, the two files of V8's data
     beside it, the recording, its own output folder and the system's libraries,
-    write only that folder, and signal only itself. On Linux only the network is taken away: the
+    write only that folder, and signal only itself. On Windows the program runs
+    in an AppContainer with zero capabilities, so Windows denies it every
+    network, loopback included, inside a Job Object that holds it to one
+    process with no child processes and no user interface and kills it when the
+    job closes. For the run alone, that AppContainer is granted read access to
+    the program, the two files of V8's data beside it, the recording and its
+    output folder, write access in that folder, and traverse-only access to
+    the folders above them; the system's libraries come through ALL
+    APPLICATION PACKAGES. The profile is made for the run, with a name no
+    other run shares, and the grants are revoked and the profile deleted when
+    the run ends, so a grant a killed launcher could not revoke names a SID no
+    later process holds. What Windows itself keeps writable for an
+    AppContainer is its profile folder; that folder is the run's own and goes
+    with the profile. The program is handed no environment but the variables
+    Windows sets for an AppContainer, with its temporary folders in its output
+    folder. On Linux only the network is taken away: the
     program can read, write and signal whatever the user can, and the launcher
     says so.
   - It puts each run in a new folder of the session's `recording-replays/`,
     user-only, beside the recording and never in it.
   - It ends a run after an hour (`--seconds`), and when less than 4 GiB of disk is
-    free. The memory of the program has no limit but V8's own.
+    free, on Windows as on the other platforms. The memory of the program has
+    no limit but V8's own.
 
   What the values come from. An outside input the code asks for is answered from
   the recording, and the run ends where it leaves the recording or asks for
