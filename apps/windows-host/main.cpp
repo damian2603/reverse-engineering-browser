@@ -134,10 +134,16 @@ std::string HResultText(HRESULT result) {
   return buffer;
 }
 
+// Windowed mode only: --check and --smoke-test are scripted, and a
+// message box there would hang the caller instead of refusing.
+bool g_interactive = true;
+
 void ShowError(const std::string& message) {
   PrintLine("REB_WINDOWS_HOST_FAILURE: " + message, true);
-  MessageBoxW(nullptr, Widen(message).c_str(), L"Origin Trace",
-              MB_OK | MB_ICONERROR);
+  if (g_interactive) {
+    MessageBoxW(nullptr, Widen(message).c_str(), L"Origin Trace",
+                MB_OK | MB_ICONERROR);
+  }
 }
 
 const char* kUsage =
@@ -813,6 +819,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
     }
     return kExitOk;  // --help already printed
   }
+  g_interactive = !options.check && !options.smoke_test;
 
   std::string url = Narrow(options.url);
   if (!options.endpoint_file.empty() &&
