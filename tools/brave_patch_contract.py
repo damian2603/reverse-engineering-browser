@@ -151,7 +151,11 @@ def atomic_source(path, content, mode):
         temporary = Path(file.name)
         file.write(content)
         file.flush()
-        os.fchmod(file.fileno(), mode)
+        # os.fchmod is POSIX-only; on Windows the mode is not carried
+        # (NTFS ACLs govern), and calling it raised AttributeError,
+        # killing the first overlay write (Azure sync, 2026-12-27).
+        if hasattr(os, "fchmod"):
+            os.fchmod(file.fileno(), mode)
         os.fsync(file.fileno())
     try:
         temporary.replace(path)
@@ -184,7 +188,7 @@ def sync_overlay(overlay, checkout):
         target = checkout / source.relative_to(overlay)
         content, mode = source.read_bytes(), stat.S_IMODE(source.stat().st_mode)
         if target.exists() and target.read_bytes() == content:
-            if stat.S_IMODE(target.stat().st_mode) != mode:
+            if os.name != "nt" and stat.S_IMODE(target.stat().st_mode) != mode:
                 target.chmod(mode)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
