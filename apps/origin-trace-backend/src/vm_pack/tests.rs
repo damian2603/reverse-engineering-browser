@@ -16,7 +16,6 @@ fn seal(document: &mut Value) {
 fn compare_fixture(left: &Value, right: &Value) -> Value {
     compare(&fixture("pack.json"), left, "1", right, "1").unwrap()
 }
-#[cfg(unix)]
 fn analysis(source: &str) -> Value {
     let root = tempfile::tempdir().unwrap();
     let hash = hex::encode(Sha256::digest(source.as_bytes()));
@@ -29,8 +28,6 @@ fn analysis(source: &str) -> Value {
     vm::store(root.path(), &events).unwrap()
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn vm_pack_http_adapter_matches_cli_and_refuses_malformed_identity() {
     // The route's path: the body parses as it is read, then runs.
@@ -83,8 +80,6 @@ fn vm_pack_http_adapter_matches_cli_and_refuses_malformed_identity() {
     );
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn vm_pack_default_weights_reproduce_generic_scores_without_erasing_evidence() {
     let pack: Value =
@@ -258,8 +253,6 @@ fn vm_pack_repeated_shapes_and_incomplete_effects_remain_unmatched() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn vm_pack_refuses_tampered_identity_missing_families_and_wrong_versions() {
     let pack = fixture("pack.json");
@@ -448,8 +441,6 @@ fn vm_pack_conflicting_meanings_and_relationally_invalid_effects_never_match() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn vm_pack_fixture_sources_and_summary_counts_are_checked() {
     let left = fixture("build-a.workspace.json");

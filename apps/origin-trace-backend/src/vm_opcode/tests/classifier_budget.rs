@@ -2,8 +2,6 @@
 //! exhaustion is counted, and work and retained memory scale linearly.
 use super::*;
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 /// Every site is classified: the former 4096-site cap and artifact
 /// budget are gone, and a work bound is only reached when a caller sets
 /// one (`meter_exhaustion_stops_and_counts_every_site`).
@@ -24,8 +22,6 @@ fn javascript_classification_classifies_every_site() {
     assert_eq!(classification["site_count"], 8000);
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 /// Fourth review: exhausting the artifact meter stops classification
 /// within its limit and records a counted omission. Sites found but not
 /// classified are omitted records; regions or functions never examined
@@ -74,8 +70,6 @@ fn meter_exhaustion_stops_and_counts_every_site() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn proven_table_bindings_keep_their_handlers() {
     for (name, source) in vm::review_inputs::proven_bindings() {
@@ -90,8 +84,6 @@ fn proven_table_bindings_keep_their_handlers() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn shallow_sibling_syntax_never_accumulates_depth() {
     let interpreter = vm::review_inputs::CONTROL_VM;
@@ -120,8 +112,6 @@ fn shallow_sibling_syntax_never_accumulates_depth() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn static_table_writes_use_exact_symbols_and_receivers() {
     let source = vm::review_inputs::CONTROL_VM;
@@ -165,8 +155,6 @@ fn static_table_writes_use_exact_symbols_and_receivers() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn parsed_failures_and_hoist_expansion_withhold_with_a_reason() {
     let valid = vm::review_inputs::BLOCK_LET_VM;
@@ -201,8 +189,6 @@ fn parsed_failures_and_hoist_expansion_withhold_with_a_reason() {
     assert!(meter.peak() < 128 << 20);
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn bounded_cursor_dispatch_precedes_near_candidate_decoys() {
     for (name, _, generate) in vm::review_inputs::scaling_generators()
@@ -256,8 +242,6 @@ fn unicode_window_boundaries_do_not_panic() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn downstream_budget_exhaustion_withholds_claims_and_is_counted() {
     let source: &[u8] = &vm::review_inputs::proven_binding("direct").into_bytes();
@@ -300,8 +284,6 @@ fn downstream_budget_exhaustion_withholds_claims_and_is_counted() {
     }
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn parser_heap_is_separate_and_interval_growth_reserves_before_allocating() {
     let meter = vm::dispatch_shape::Meter::with_limits(1_000_000_000, 1024);
@@ -321,8 +303,6 @@ fn parser_heap_is_separate_and_interval_growth_reserves_before_allocating() {
     assert!(meter.peak() <= 1024);
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn parser_floor_preserves_dense_small_bundle() {
     let mut source = (0..2)
@@ -340,8 +320,6 @@ fn parser_floor_preserves_dense_small_bundle() {
     assert!(meter.parser_peak() <= 64 * 1024 * 1024 + source.len() as u64 * 80);
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn large_owned_bundle_retains_interpreter_handlers() {
     let source = vm::review_inputs::owned_bundle(2 << 20);
@@ -360,8 +338,6 @@ fn large_owned_bundle_retains_interpreter_handlers() {
     );
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 /// Upstream semantic ancestor walks are admitted before running them.
 /// Pathological depth is a counted refusal; all other generated shapes
 /// retain the linear work/retained-memory scaling assertion.

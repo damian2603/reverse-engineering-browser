@@ -35,8 +35,6 @@ fn native_wasm_observations_bind_only_exact_sites_and_default() {
     );
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn native_wasm_observation_requires_digest_verified_artifact() {
     let bytes = wasm_fixture("br_table");
@@ -249,8 +247,6 @@ fn wasm_selectors_are_scoped_to_each_dispatch_site() {
     assert_schema(&document);
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 /// A complete recording takes no samples, so a workspace with none says the
 /// recording has the branches, and never that the browser lacks a sampler.
 #[test]

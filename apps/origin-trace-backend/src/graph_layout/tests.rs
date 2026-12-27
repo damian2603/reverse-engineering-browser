@@ -5,10 +5,13 @@ use super::{
     drawing::{SLACK, parts},
     triskel::rooted,
 };
+#[cfg(unix)]
 use std::sync::atomic::Ordering::Relaxed;
 
+#[cfg(unix)]
 pub(super) const FAULT_VARIABLE: &str = "REB_GRAPH_LAYOUT_TEST_FAULT";
 
+#[cfg(unix)]
 thread_local! {
     /// The fault the workers a test starts on this thread inject.
     pub(super) static FAULT: std::cell::Cell<Option<&'static str>> =
@@ -19,7 +22,10 @@ thread_local! {
 }
 
 /// Test-only faults in the re-executed worker, after the first graph's
-/// reply so a test sees both a kept result and the missing ones.
+/// reply so a test sees both a kept result and the missing ones. The fault
+/// travels in the environment, which a contained Windows worker does not
+/// inherit, so this stays Unix-only.
+#[cfg(unix)]
 pub(super) fn fault() {
     static GRAPHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if GRAPHS.fetch_add(1, Relaxed) == 0 {
@@ -277,6 +283,7 @@ async fn graphs_of_any_size_are_laid_out() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_stopped_graph_costs_only_itself() {
     let small = || graph(&sized(3), &[[0, 1], [1, 2]]);
@@ -343,6 +350,7 @@ async fn a_wide_layer_lays_out_without_overlap() {
 
 /// A request has no deadline: the client that goes away drops its
 /// future, and that stops the worker laying out its graphs.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_dropped_request_stops_its_worker() {
     FAULT.set(Some("hang"));

@@ -245,7 +245,6 @@ pub(crate) fn snapshot(source: &str, id: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::{fs, path::PathBuf};
 
     fn assert_preview(source: &str, expected: &[u8]) -> Value {
@@ -382,8 +381,6 @@ mod tests {
         }
     }
 
-    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-    #[cfg(unix)]
     #[test]
     fn regex_and_division_ambiguity_never_become_static_initializers() {
         for source in [
@@ -465,7 +462,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn documents(initializer: &str) -> (Value, Value) {
         let root = tempfile::tempdir().expect("artifact store");
         fs::create_dir(root.path().join("blobs")).unwrap();
@@ -496,8 +492,6 @@ mod tests {
         (analysis, workspace)
     }
 
-    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-    #[cfg(unix)]
     #[test]
     fn persisted_workspace_distinguishes_static_preview_from_missing_runtime() {
         for initializer in [

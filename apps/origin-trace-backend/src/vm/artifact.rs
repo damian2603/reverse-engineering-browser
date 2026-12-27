@@ -34,7 +34,7 @@ fn classify_artifact(
 }
 
 /// The classification document of one artifact under a given meter.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn classification_under(
     runtime: &str,
     bytes: &[u8],
@@ -45,7 +45,7 @@ pub(crate) fn classification_under(
 }
 
 /// Classification of one JavaScript source and the meter that bounded it.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn javascript_classification_work(source: &str) -> (Value, dispatch_shape::Meter) {
     let meter = dispatch_shape::Meter::new();
     let document = classification_under("javascript", source.as_bytes(), &meter);
@@ -65,7 +65,7 @@ pub(crate) fn dispatch_roles(runtime: &str, bytes: &[u8]) -> Option<dispatch_sha
 
 /// The structural dispatch classification of one JavaScript source, as
 /// `analyze` records it.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn javascript_classification(source: &str) -> Value {
     javascript_classification_work(source).0
 }
@@ -128,7 +128,7 @@ pub(super) fn cut_short(document: &mut Value, detail: &str) {
         .push(json!({"reason": "artifact-cut-short", "detail": detail}));
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) fn analyze(artifact: &Value, bytes: &[u8], events: &[Value]) -> Value {
     analyze_with_roles(artifact, bytes, events).0
 }

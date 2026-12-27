@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 const STACK_SOURCE: &str = include_str!("../../../tools/fixtures/vm-workspace-effects/stack.js");
-#[cfg(all(test, unix))]
+#[cfg(test)]
 const REGISTER_SOURCE: &str =
     include_str!("../../../tools/fixtures/vm-workspace-effects/register.js");
 const STACK_EFFECTS: &str = include_str!("../../../tools/fixtures/vm-workspace-effects/stack.json");
@@ -94,8 +94,7 @@ pub(crate) fn unique_effect(handler: &Value) -> Option<&Value> {
         .then_some(first)
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;

@@ -12,8 +12,9 @@
 //! its worker.
 mod drawing;
 mod exchange;
-// The contained Triskel layout worker tests use Unix signals/descriptors.
-#[cfg(all(test, unix))]
+// The fault-injection layout tests use Unix signals/descriptors and stay
+// gated inside; the layout tests run contained on Windows too.
+#[cfg(test)]
 mod tests;
 mod triskel;
 mod worker;
