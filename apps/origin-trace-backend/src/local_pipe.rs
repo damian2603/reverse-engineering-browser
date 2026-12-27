@@ -257,7 +257,6 @@ mod windows {
         }
     }
 
-
     fn sid_is_trusted(sid: PSID) -> bool {
         if sid.is_null() {
             return false;
