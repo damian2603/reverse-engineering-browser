@@ -1025,8 +1025,8 @@ class ShieldsListsInstallTest(unittest.TestCase):
             (3, 1))
         self.assertEqual(calls, [[
             str(self.binaries.vm_analyzer),
-            "--check-filter-lists", "/lists",
-            "--filter-profile", "/profile"]])
+            "--check-filter-lists", str(components),
+            "--filter-profile", str(profile)]])
         with self.assertRaises(launcher.LauncherError) as raised:
             launcher.check_filter_lists(
                 self.binaries, components, profile,
@@ -1115,7 +1115,8 @@ class ShieldsListsInstallTest(unittest.TestCase):
             self.assertEqual(shields.default_list_version, "1.0.24557")
             self.assertEqual(
                 shields.default_list_sha256,
-                hashlib.sha256(b"||ads.example^\n").hexdigest())
+                hashlib.sha256((profile / launcher.SHIELDS_DEFAULT_LIST /
+                                "1.0.24557" / "list.txt").read_bytes()).hexdigest())
             self.assertEqual(shields.components, 3)
             self.assertEqual(
                 (shields.custom_filters, shields.subscribed_lists), (3, 1))
