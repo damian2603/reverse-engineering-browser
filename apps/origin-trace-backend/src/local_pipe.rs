@@ -136,7 +136,7 @@ fn _unused(_: &Path) {}
 #[cfg(windows)]
 mod windows {
     use super::pipe_name_units;
-    use crate::windows_platform::{UserOnlySecurity, current_user_sid, validate_handle_security};
+    use crate::windows_platform::{UserOnlySecurity, current_user_sid};
     use std::{
         fs::File,
         io::{self, Read, Write},
@@ -146,10 +146,15 @@ mod windows {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE,
+            CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+            LocalFree, TRUE,
         },
         Security::{
-            EqualSid, GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+            GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
+            TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
@@ -250,6 +255,111 @@ mod windows {
             GetLengthSid(peer.User.Sid) != 0
                 && EqualSid(peer.User.Sid, user.as_ptr().cast_mut().cast()) != FALSE
         }
+    }
+
+
+    fn sid_is_trusted(sid: PSID) -> bool {
+        if sid.is_null() {
+            return false;
+        }
+        if let Some(user) = current_user_sid() {
+            // SAFETY: both pointers refer to valid SIDs.
+            if unsafe { EqualSid(sid, user.as_ptr().cast_mut().cast()) } != FALSE {
+                return true;
+            }
+        }
+        // SAFETY: `sid` is a valid SID from a kernel security descriptor.
+        unsafe {
+            IsWellKnownSid(sid, WinLocalSystemSid) != FALSE
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE
+        }
+    }
+
+    /// Owner + DACL proof for a connected pipe, with the refusal named.
+    /// Stricter than the file guard: an allow ACE granting anything at
+    /// all to an untrusted SID refuses, because a pipe has no legitimate
+    /// wider grant. Owner may be a trusted system principal (an elevated
+    /// token's default owner is Administrators).
+    fn pipe_security_refusal(handle: HANDLE) -> Option<String> {
+        for object_type in [SE_FILE_OBJECT, SE_KERNEL_OBJECT] {
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: queries owner + DACL into `sd`, freed below.
+            let status = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    object_type,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if status != 0 {
+                if !sd.is_null() {
+                    // SAFETY: `sd` was allocated by `GetSecurityInfo`.
+                    unsafe { LocalFree(sd) };
+                }
+                continue;
+            }
+            let refusal = pipe_security_check(owner, dacl);
+            if !sd.is_null() {
+                // SAFETY: `sd` was allocated by `GetSecurityInfo`.
+                unsafe { LocalFree(sd) };
+            }
+            return refusal;
+        }
+        Some("named pipe security descriptor could not be read; nothing was sent".to_string())
+    }
+
+    fn pipe_security_check(owner: PSID, dacl: *mut ACL) -> Option<String> {
+        if !sid_is_trusted(owner) {
+            return Some("named pipe owner is not trusted; nothing was sent".to_string());
+        }
+        if dacl.is_null() {
+            return Some("named pipe has no DACL; nothing was sent".to_string());
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` is non-null inside the security descriptor.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == FALSE
+        {
+            return Some("named pipe DACL could not be read; nothing was sent".to_string());
+        }
+        for index in 0..info.AceCount {
+            let mut raw_ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `index < info.AceCount`.
+            if unsafe { GetAce(dacl, index, &mut raw_ace) } == FALSE || raw_ace.is_null() {
+                return Some("named pipe DACL could not be read; nothing was sent".to_string());
+            }
+            // SAFETY: `GetAce` returned a valid ACE header inside `dacl`.
+            let header = unsafe { &*(raw_ace.cast::<ACE_HEADER>()) };
+            // ACCESS_ALLOWED_ACE_TYPE is 0; deny ACEs only narrow access.
+            if header.AceType != 0 {
+                continue;
+            }
+            // SAFETY: an allow ACE has the `ACCESS_ALLOWED_ACE` layout.
+            let ace = unsafe { &*(raw_ace.cast::<ACCESS_ALLOWED_ACE>()) };
+            let sid = (&ace.SidStart as *const u32)
+                .cast_mut()
+                .cast::<core::ffi::c_void>();
+            if ace.Mask != 0 && !sid_is_trusted(sid) {
+                return Some(format!(
+                    "named pipe DACL grants mask {:#x} to an untrusted SID; nothing was sent",
+                    ace.Mask
+                ));
+            }
+        }
+        None
     }
 
     /// A connected pipe with a per-operation timeout, mirroring the Unix
@@ -454,18 +564,21 @@ mod windows {
         // DACL and the server-process SID are the proof. An untrusted
         // owner, a wider DACL, or another user's server all refuse.
         let refusal = if !pid_known {
-            Some("named pipe peer process is unknown; nothing was sent")
-        } else if !validate_handle_security(handle, true, true) {
-            Some("named pipe owner or DACL is not trusted; nothing was sent")
+            Some("named pipe peer process is unknown; nothing was sent".to_string())
+        } else if let Some(message) = pipe_security_refusal(handle) {
+            Some(message)
         } else if !process_is_current_user(server_pid) {
-            Some("named pipe peer is not a verified current-user process; nothing was sent")
+            Some(
+                "named pipe peer is not a verified current-user process; nothing was sent"
+                    .to_string(),
+            )
         } else {
             None
         };
         if let Some(message) = refusal {
             // SAFETY: `handle` is owned here and not yet wrapped.
             unsafe { CloseHandle(handle) };
-            return Err(permission_denied(message));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
         }
         PipeStream::new(handle, timeout)
     }
