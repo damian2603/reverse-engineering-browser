@@ -161,8 +161,16 @@ function Invoke-LoggedCommand {
   $outLog = Join-Path $WorkDir "$LogBase.log"
   $errLog = Join-Path $WorkDir "$LogBase.err.log"
   Write-Log "$Name : cmd /c $CommandLine (cwd $WorkingDirectory)"
+  # /s /c with ONE outer-quoted string: Start-Process -ArgumentList
+  # @('/c', $CommandLine) re-quotes the command line (it contains
+  # spaces), and cmd /c then mangles the inner quotes when the command
+  # itself has two quoted paths ("python.exe" ... --receipt "..."):
+  # 'The filename, directory name, or volume label syntax is
+  # incorrect' (Azure sync --apply, 2026-12-27; dry-run with one
+  # quoted path happened to survive). /s makes cmd strip exactly the
+  # outer pair and keep the inner quoting intact.
   $proc = Start-Process -FilePath $env:ComSpec `
-    -ArgumentList @('/c', $CommandLine) `
+    -ArgumentList ('/s /c "' + $CommandLine + '"') `
     -WorkingDirectory $WorkingDirectory `
     -NoNewWindow -PassThru `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog
