@@ -24,18 +24,25 @@ use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
         ERROR_LOCK_VIOLATION, FALSE, FILETIME, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE,
+        GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
+        SetHandleInformation, TRUE,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-        AclSizeInformation, AddAccessAllowedAce,
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW},
+        AclSizeInformation, AddAccessAllowedAce, AddAce,
+        Authorization::{
+            GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        },
         Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsWellKnownSid,
+        FreeSid,
+        Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
+        TokenCapabilities,
+        TokenIsAppContainer, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
@@ -53,16 +60,27 @@ use windows_sys::Win32::{
     System::{
         IO::OVERLAPPED,
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_ALL,
+            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
+        Pipes::CreatePipe,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
         Threading::{
-            EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenEventW,
-            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-            PROCESS_TERMINATE, SetEvent,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            DeleteProcThreadAttributeList, EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT,
+            GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
+            InitializeProcThreadAttributeList, OpenEventW, OpenProcess, OpenProcessToken,
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            CreateProcessW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
+        WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
     },
 };
 
@@ -944,6 +962,74 @@ impl JobObject {
         Ok(())
     }
 
+
+    /// Job for a contained JS worker: kill-on-close, at most one active
+    /// process, all UI restrictions, and optional process-memory / job
+    /// CPU-time backstops. The memory backstop must stay more generous
+    /// than the worker allocator ceiling so `REBJSOOM` (exit 75) refuses
+    /// first; callers pass `None` until that allowance is measured.
+    pub(crate) fn new_contained(
+        memory_limit: Option<u64>,
+        cpu_time_limit_100ns: Option<i64>,
+    ) -> io::Result<Self> {
+        // SAFETY: anonymous job object with default security.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(handle);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
+        if let Some(limit) = memory_limit {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.ProcessMemoryLimit = usize::try_from(limit).unwrap_or(usize::MAX);
+        }
+        if let Some(limit) = cpu_time_limit_100ns {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+            info.BasicLimitInformation.PerJobUserTimeLimit = limit;
+        }
+        // SAFETY: `handle` is valid and `info` has the exact struct size.
+        if unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL,
+        };
+        // SAFETY: `handle` is valid and `ui` has the exact struct size.
+        if unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectBasicUIRestrictions,
+                (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Assigns an already-open process handle to this job. Used for the
+    /// suspended contained worker, before it is resumed.
+    pub(crate) fn assign_handle(&self, process: HANDLE) -> io::Result<()> {
+        // SAFETY: both handles are valid; the caller owns `process`.
+        if unsafe { AssignProcessToJobObject(self.0, process) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Terminates every process currently inside the job object.
     pub(crate) fn terminate(&self, exit_code: u32) {
         // SAFETY: `self.0` is an owned job object handle.
@@ -961,6 +1047,694 @@ impl Drop for JobObject {
             CloseHandle(self.0);
         }
     }
+}
+
+/// AppContainer profile for the isolated JavaScript worker (design:
+/// `docs/development/windows-js-worker-sandbox.md`). Versioned: bump the
+/// suffix on any capability or ACL change so a stale profile can never
+/// silently widen what a worker may do.
+pub(crate) const JS_WORKER_PROFILE: &str = "reb.js-worker.v1";
+
+/// Owns a SID allocated by the AppContainer profile APIs (`FreeSid`).
+struct AppContainerSid(PSID);
+
+impl Drop for AppContainerSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from Create/DeriveAppContainer* and is
+            // freed exactly once here.
+            unsafe {
+                FreeSid(self.0);
+            }
+        }
+    }
+}
+
+/// Derives the profile SID without creating anything. Safe to call from
+/// inside the container, where profile creation itself is not available.
+fn derive_js_worker_profile_sid() -> io::Result<AppContainerSid> {
+    let name = wide_null(OsStr::new(JS_WORKER_PROFILE))?;
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated; `sid` is an out pointer freed by
+    // `AppContainerSid`.
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+    if hr != 0 || sid.is_null() {
+        return Err(hresult_error(
+            "DeriveAppContainerSidFromAppContainerName",
+            hr,
+        ));
+    }
+    Ok(AppContainerSid(sid))
+}
+
+fn hresult_error(what: &str, hr: i32) -> io::Error {
+    io::Error::other(format!("{what} failed (HRESULT 0x{:08x})", hr as u32))
+}
+
+/// Creates the worker profile for the current user, or derives its SID when
+/// the profile already exists. The profile is created with zero
+/// capabilities; without `internetClient` (or any other capability) Windows
+/// denies the worker all network access, loopback included.
+fn js_worker_profile_sid() -> io::Result<AppContainerSid> {
+    let name = wide_null(OsStr::new(JS_WORKER_PROFILE))?;
+    let display = wide_null(OsStr::new("REB JavaScript worker"))?;
+    let description = wide_null(OsStr::new(
+        "Isolated JavaScript analysis worker with no capabilities",
+    ))?;
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: all strings are NUL-terminated and live for the call; a null
+    // capability array with count 0 requests no capabilities; `sid` is an
+    // out pointer freed by `AppContainerSid`.
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            display.as_ptr(),
+            description.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut sid,
+        )
+    };
+    if hr == 0 && !sid.is_null() {
+        return Ok(AppContainerSid(sid));
+    }
+    // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the per-user profile is
+    // already there; derive the same SID instead of recreating anything.
+    if hr as u32 != 0x8007_00b7 {
+        return Err(hresult_error("CreateAppContainerProfile", hr));
+    }
+    derive_js_worker_profile_sid()
+}
+
+/// Grants the worker profile SID read+execute on the worker executable file
+/// itself (design section 3, option 1, file-scoped) and verifies the grant
+/// is present. Idempotent; any failure is an error so the caller refuses to
+/// spawn rather than running a worker that cannot start contained — or,
+/// worse, falling back to an uncontained spawn.
+fn ensure_exe_acl_grant(exe: &Path, sid: PSID) -> io::Result<()> {
+    // Serialize grant edits within this process so parallel spawns cannot
+    // lose each other's DACL update.
+    static GRANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GRANT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let wide = wide_null(exe.as_os_str())?;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated; `dacl` points inside `sd`, which is
+    // freed with `LocalFree` on every path below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let result = (|| {
+        if dacl.is_null() {
+            // A null DACL grants everyone full access; never widen or
+            // "fix" that silently — refuse.
+            return Err(io::Error::other(
+                "worker executable has a null DACL; refusing contained spawn",
+            ));
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` is non-null inside the live `sd` allocation.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let wanted = GENERIC_READ | GENERIC_EXECUTE;
+        let mut ace_sizes = Vec::new();
+        for index in 0..info.AceCount {
+            let mut raw_ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `index < info.AceCount`.
+            if unsafe { GetAce(dacl, index, &mut raw_ace) } == FALSE || raw_ace.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `GetAce` returned a valid ACE header inside `dacl`.
+            let header = unsafe { &*(raw_ace.cast::<ACE_HEADER>()) };
+            ace_sizes.push((raw_ace, u32::from(header.AceSize)));
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            // SAFETY: `ACCESS_ALLOWED_ACE_TYPE` guarantees this layout.
+            let ace = unsafe { &*(raw_ace.cast::<ACCESS_ALLOWED_ACE>()) };
+            let ace_sid = (&ace.SidStart as *const u32)
+                .cast_mut()
+                .cast::<core::ffi::c_void>();
+            // SAFETY: both pointers refer to valid SIDs.
+            if unsafe { EqualSid(ace_sid, sid) } != FALSE && (ace.Mask & wanted) == wanted {
+                return Ok(()); // Grant already present and verified.
+            }
+        }
+        // Build a replacement DACL: every existing ACE, plus RX for the
+        // profile SID. Nothing is removed or widened for anyone else.
+        // SAFETY: `sid` is a valid SID from the profile APIs.
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        let acl_bytes = info.AclBytesInUse as usize
+            + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let mut acl = vec![0u64; acl_bytes.div_ceil(8)];
+        let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+        // SAFETY: `acl` is zeroed, aligned storage of at least `acl_bytes`.
+        if unsafe { InitializeAcl(acl_ptr, (acl.len() * 8) as u32, ACL_REVISION) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        for (raw_ace, ace_size) in ace_sizes {
+            // SAFETY: `raw_ace`/`ace_size` describe an ACE inside the live
+            // `sd`; `u32::MAX` appends at the end of the new ACL.
+            if unsafe { AddAce(acl_ptr, ACL_REVISION, u32::MAX, raw_ace, ace_size) } == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // SAFETY: `acl_ptr` is initialized and `sid` is a valid SID.
+        if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, wanted, sid) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `wide` is NUL-terminated and `acl` stays alive for the call.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl_ptr,
+                std::ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    })();
+    if !sd.is_null() {
+        // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW`.
+        unsafe {
+            LocalFree(sd);
+        }
+    }
+    result
+}
+
+/// Quotes one argument for a Windows command line (the `CommandLineToArgvW`
+/// rules): quote only when needed, escape embedded quotes and backslash
+/// runs before a quote or the closing quote.
+fn quote_argument(argument: &OsStr, out: &mut Vec<u16>) {
+    let units: Vec<u16> = argument.encode_wide().collect();
+    let needs_quotes =
+        units.is_empty() || units.iter().any(|unit| matches!(unit, 0x20 | 0x09 | 0x22));
+    if !needs_quotes {
+        out.extend_from_slice(&units);
+        return;
+    }
+    out.push(0x22);
+    let mut backslashes = 0usize;
+    for unit in units {
+        if unit == 0x5c {
+            backslashes += 1;
+            continue;
+        }
+        if unit == 0x22 {
+            out.extend(std::iter::repeat_n(0x5c, backslashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n(0x5c, backslashes));
+        }
+        backslashes = 0;
+        out.push(unit);
+    }
+    out.extend(std::iter::repeat_n(0x5c, backslashes * 2));
+    out.push(0x22);
+}
+
+fn build_command_line(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<Vec<u16>> {
+    let mut line = Vec::new();
+    quote_argument(exe.as_os_str(), &mut line);
+    for argument in args {
+        line.push(0x20);
+        quote_argument(argument, &mut line);
+    }
+    if line.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker command line contains an interior NUL unit",
+        ));
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// A JS worker spawned inside the `reb.js-worker.v1` AppContainer with zero
+/// capabilities, a three-pipe handle whitelist, an empty environment, and a
+/// fail-closed Job Object assigned before the worker was resumed. Dropping
+/// it terminates the job, so a dropped future cannot leave a worker behind.
+/// Wired into `worker::run` by the next sandbox slice; until then only the
+/// contained-spawn proof tests construct it.
+#[allow(dead_code)]
+pub(crate) struct ContainedChild {
+    process: HANDLE,
+    pid: u32,
+    job: JobObject,
+    stdin: Option<File>,
+    stdout: Option<File>,
+    stderr: Option<File>,
+}
+
+// SAFETY: the process handle and pipe ends may move between threads; the
+// job handle already carries the same guarantee.
+unsafe impl Send for ContainedChild {}
+
+impl ContainedChild {
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<File> {
+        self.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<File> {
+        self.stdout.take()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<File> {
+        self.stderr.take()
+    }
+
+    /// Exit code if the worker has finished, `None` while it still runs.
+    pub(crate) fn try_wait(&self) -> io::Result<Option<u32>> {
+        let mut code = 0u32;
+        // SAFETY: `self.process` is a live process handle we own.
+        if unsafe { GetExitCodeProcess(self.process, &mut code) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((code != STILL_ACTIVE).then_some(code))
+    }
+
+    /// Blocks until the worker exits and returns its exit code.
+    pub(crate) fn wait(&self) -> io::Result<u32> {
+        // SAFETY: `self.process` is a live process handle; `u32::MAX` is
+        // INFINITE. WAIT_OBJECT_0 (0) is the only success outcome.
+        let waited = unsafe { WaitForSingleObject(self.process, u32::MAX) };
+        if waited != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.try_wait()?
+            .ok_or_else(|| io::Error::other("worker exited without an exit code"))
+    }
+
+    /// Terminates the worker (and, through the job, anything it managed to
+    /// start despite the child-process restrictions).
+    pub(crate) fn kill(&self) {
+        self.job.terminate(1);
+        // SAFETY: `self.process` is a live process handle we own.
+        unsafe {
+            TerminateProcess(self.process, 1);
+        }
+    }
+}
+
+impl Drop for ContainedChild {
+    fn drop(&mut self) {
+        // Kill-on-drop, matching `worker::run`'s contract. Terminating an
+        // already-exited worker is a no-op.
+        self.kill();
+        // SAFETY: `self.process` is closed exactly once, here.
+        unsafe {
+            CloseHandle(self.process);
+        }
+    }
+}
+
+fn create_pipe_pair() -> io::Result<(HANDLE, HANDLE)> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+    let mut read: HANDLE = std::ptr::null_mut();
+    let mut write: HANDLE = std::ptr::null_mut();
+    // SAFETY: both out pointers are writable; `attributes` requests
+    // inheritable ends, narrowed to the child end by the caller.
+    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read, write))
+}
+
+fn close_handle(handle: HANDLE) {
+    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+        // SAFETY: caller guarantees `handle` is owned and not yet closed.
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// Spawns `exe` as a contained JS worker: AppContainer profile
+/// `reb.js-worker.v1` with zero capabilities, exactly its three pipes
+/// inherited, empty environment, child-process creation restricted, and a
+/// Job Object (kill-on-close, one active process, UI restrictions, plus the
+/// optional memory / CPU-time backstops) assigned while the worker is still
+/// suspended. Every step is fail-closed: any error terminates the suspended
+/// worker and returns `Err`; there is no uncontained fallback.
+#[allow(dead_code)] // Wired into `worker::run` by the next sandbox slice.
+pub(crate) fn spawn_contained_worker(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    memory_limit: Option<u64>,
+    cpu_time_limit_100ns: Option<i64>,
+) -> io::Result<ContainedChild> {
+    let profile = js_worker_profile_sid()?;
+    ensure_exe_acl_grant(exe, profile.0)?;
+    let job = JobObject::new_contained(memory_limit, cpu_time_limit_100ns)?;
+
+    // Three anonymous pipes. The child ends are the only inheritable
+    // handles and the only entries in the handle-list attribute, which is
+    // the Windows equivalent of the Unix fd sweep in `contain()`.
+    let (stdin_read, stdin_write) = create_pipe_pair()?;
+    let (stdout_read, stdout_write) = match create_pipe_pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            close_handle(stdin_read);
+            close_handle(stdin_write);
+            return Err(error);
+        }
+    };
+    let (stderr_read, stderr_write) = match create_pipe_pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            close_handle(stdin_read);
+            close_handle(stdin_write);
+            close_handle(stdout_read);
+            close_handle(stdout_write);
+            return Err(error);
+        }
+    };
+    let child_handles = [stdin_read, stdout_write, stderr_write];
+    let parent_handles = [stdin_write, stdout_read, stderr_read];
+    let cleanup_pipes = |handles: &[HANDLE]| {
+        for handle in handles {
+            close_handle(*handle);
+        }
+    };
+    for parent in parent_handles {
+        // SAFETY: `parent` is a pipe end we own; clearing its inherit flag
+        // keeps it out of the worker even though inheritance is enabled
+        // for the handle list.
+        if unsafe { SetHandleInformation(parent, HANDLE_FLAG_INHERIT, 0) } == FALSE {
+            let error = io::Error::last_os_error();
+            cleanup_pipes(&child_handles);
+            cleanup_pipes(&parent_handles);
+            return Err(error);
+        }
+    }
+
+    // Attribute list: security capabilities (zero), handle list (the three
+    // child pipe ends), child-process policy (restricted).
+    let mut capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: profile.0,
+        Capabilities: std::ptr::null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    let mut child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    let mut attribute_bytes = 0usize;
+    // SAFETY: a null list is the documented size query.
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 3, 0, &mut attribute_bytes);
+    }
+    if attribute_bytes == 0 {
+        cleanup_pipes(&child_handles);
+        cleanup_pipes(&parent_handles);
+        return Err(io::Error::last_os_error());
+    }
+    let mut attribute_storage = vec![0u64; attribute_bytes.div_ceil(8)];
+    let attribute_list = attribute_storage.as_mut_ptr().cast();
+    let mut update = |attribute: usize, value: *const core::ffi::c_void, bytes: usize| {
+        // SAFETY: `attribute_list` is initialized below before any update;
+        // `value` points at storage that outlives `CreateProcessW`.
+        unsafe {
+            UpdateProcThreadAttribute(
+                attribute_list,
+                0,
+                attribute,
+                value,
+                bytes,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } != FALSE
+    };
+    // SAFETY: `attribute_storage` is aligned storage of `attribute_bytes`.
+    let initialized =
+        unsafe { InitializeProcThreadAttributeList(attribute_list, 3, 0, &mut attribute_bytes) }
+            != FALSE;
+    let attributes_ok = initialized
+        && update(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&mut capabilities as *mut SECURITY_CAPABILITIES).cast(),
+            std::mem::size_of::<SECURITY_CAPABILITIES>(),
+        )
+        && update(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            child_handles.as_ptr().cast(),
+            std::mem::size_of_val(&child_handles),
+        )
+        && update(
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+            (&mut child_policy as *mut u32).cast(),
+            std::mem::size_of::<u32>(),
+        );
+    if !attributes_ok {
+        let error = io::Error::last_os_error();
+        if initialized {
+            // SAFETY: the list was successfully initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+        }
+        cleanup_pipes(&child_handles);
+        cleanup_pipes(&parent_handles);
+        return Err(error);
+    }
+
+    let exe_wide = match wide_null(exe.as_os_str()) {
+        Ok(wide) => wide,
+        Err(error) => {
+            // SAFETY: the list was successfully initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+            cleanup_pipes(&child_handles);
+            cleanup_pipes(&parent_handles);
+            return Err(error);
+        }
+    };
+    let mut command_line = match build_command_line(exe, args) {
+        Ok(line) => line,
+        Err(error) => {
+            // SAFETY: the list was successfully initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+            cleanup_pipes(&child_handles);
+            cleanup_pipes(&parent_handles);
+            return Err(error);
+        }
+    };
+    let cwd_wide = exe
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .and_then(|parent| wide_null(parent.as_os_str()).ok());
+    // Empty environment block: one empty string, double-NUL terminated.
+    let environment = [0u16, 0];
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin_read;
+    startup.StartupInfo.hStdOutput = stdout_write;
+    startup.StartupInfo.hStdError = stderr_write;
+    startup.lpAttributeList = attribute_list;
+    let mut process_info = PROCESS_INFORMATION::default();
+    // SAFETY: every pointer refers to storage that outlives the call; the
+    // worker starts suspended so the job assignment below happens before
+    // any worker code runs.
+    let created = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            TRUE,
+            CREATE_SUSPENDED
+                | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+            cwd_wide.as_ref().map_or(std::ptr::null(), |cwd| cwd.as_ptr()),
+            (&startup as *const STARTUPINFOEXW).cast(),
+            &mut process_info,
+        )
+    } != FALSE;
+    let create_error = io::Error::last_os_error();
+    // SAFETY: the list was successfully initialized above and
+    // `CreateProcessW` has copied what it needs.
+    unsafe {
+        DeleteProcThreadAttributeList(attribute_list);
+    }
+    // The child pipe ends now belong to the worker (or to nobody, on
+    // failure); the parent keeps only its own ends.
+    cleanup_pipes(&child_handles);
+    if !created {
+        cleanup_pipes(&parent_handles);
+        return Err(create_error);
+    }
+    // Fail-closed job assignment before resume: if the worker cannot be
+    // put in the job, it never runs.
+    if let Err(error) = job.assign_handle(process_info.hProcess) {
+        // SAFETY: the suspended worker is ours to terminate and close.
+        unsafe {
+            TerminateProcess(process_info.hProcess, 1);
+            CloseHandle(process_info.hThread);
+            CloseHandle(process_info.hProcess);
+        }
+        cleanup_pipes(&parent_handles);
+        return Err(error);
+    }
+    // SAFETY: `hThread` is the suspended worker's primary thread;
+    // `u32::MAX` signals failure.
+    let resumed = unsafe { ResumeThread(process_info.hThread) };
+    if resumed == u32::MAX {
+        let error = io::Error::last_os_error();
+        job.terminate(1);
+        // SAFETY: both handles are ours and closed exactly once here.
+        unsafe {
+            TerminateProcess(process_info.hProcess, 1);
+            CloseHandle(process_info.hThread);
+            CloseHandle(process_info.hProcess);
+        }
+        cleanup_pipes(&parent_handles);
+        return Err(error);
+    }
+    close_handle(process_info.hThread);
+    // SAFETY: each parent pipe end is transferred to exactly one `File`.
+    let (stdin, stdout, stderr) = unsafe {
+        (
+            File::from_raw_handle(stdin_write),
+            File::from_raw_handle(stdout_read),
+            File::from_raw_handle(stderr_read),
+        )
+    };
+    Ok(ContainedChild {
+        process: process_info.hProcess,
+        pid: process_info.dwProcessId,
+        job,
+        stdin: Some(stdin),
+        stdout: Some(stdout),
+        stderr: Some(stderr),
+    })
+}
+
+fn token_information(
+    token: HANDLE,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<u64>> {
+    let mut needed = 0u32;
+    // SAFETY: queries the required buffer size.
+    unsafe {
+        GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: `buffer` is 8-byte aligned and at least `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+/// Worker-side containment verification, the Windows arm of
+/// `js_worker_alloc::contain()`: the current process token must be the
+/// `reb.js-worker.v1` AppContainer with zero capabilities. A worker spawned
+/// any other way refuses to read artifacts, exactly as the previous
+/// platform stub refused — containment is assigned by the parent at
+/// `CreateProcessW` time and only verified here.
+pub(crate) fn verify_js_worker_containment() -> io::Result<()> {
+    let refuse = |why: &str| {
+        io::Error::other(format!(
+            "Worker sandbox unavailable: {why} (expected {JS_WORKER_PROFILE} AppContainer with zero capabilities)"
+        ))
+    };
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is an
+    // out pointer closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == FALSE {
+        return Err(refuse("cannot open own process token"));
+    }
+    let result = (|| {
+        let is_container = token_information(token, TokenIsAppContainer)
+            .map_err(|_| refuse("cannot query TokenIsAppContainer"))?;
+        // SAFETY: `TokenIsAppContainer` initializes a `u32` at buffer start.
+        if unsafe { *(is_container.as_ptr().cast::<u32>()) } == 0 {
+            return Err(refuse("process is not in an AppContainer"));
+        }
+        let capabilities = token_information(token, TokenCapabilities)
+            .map_err(|_| refuse("cannot query TokenCapabilities"))?;
+        // SAFETY: `TokenCapabilities` initializes a `TOKEN_GROUPS`.
+        let groups = unsafe { &*(capabilities.as_ptr().cast::<TOKEN_GROUPS>()) };
+        if groups.GroupCount != 0 {
+            return Err(refuse("AppContainer token carries capabilities"));
+        }
+        let container = token_information(token, TokenAppContainerSid)
+            .map_err(|_| refuse("cannot query TokenAppContainerSid"))?;
+        // SAFETY: `TokenAppContainerSid` initializes this struct; its SID
+        // pointer is valid while `container` is live.
+        let info = unsafe { &*(container.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()) };
+        if info.TokenAppContainer.is_null() {
+            return Err(refuse("token has no AppContainer SID"));
+        }
+        let expected = derive_js_worker_profile_sid()
+            .map_err(|_| refuse("cannot derive the worker profile SID"))?;
+        // SAFETY: both pointers refer to valid SIDs.
+        if unsafe { EqualSid(info.TokenAppContainer, expected.0) } == FALSE {
+            return Err(refuse("AppContainer SID is not the worker profile"));
+        }
+        Ok(())
+    })();
+    // SAFETY: `token` was opened by `OpenProcessToken`.
+    unsafe {
+        CloseHandle(token);
+    }
+    result
 }
 
 /// Checks whether a single directory entry name is safe on Windows (matching
@@ -1080,5 +1854,131 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from(&name)]);
+    }
+
+    #[test]
+    fn worker_command_line_quoting_follows_command_line_to_argv_rules() {
+        let line = build_command_line(
+            Path::new(r"C:\Program Files\reb\backend.exe"),
+            &[
+                std::ffi::OsString::from("--classify-javascript-worker"),
+                std::ffi::OsString::from("two words"),
+                std::ffi::OsString::from("quote\"inside"),
+                std::ffi::OsString::from(r"trailing\"),
+                std::ffi::OsString::from(""),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf16(&line[..line.len() - 1]).unwrap(),
+            r#""C:\Program Files\reb\backend.exe" --classify-javascript-worker "two words" "quote\"inside" trailing\ """#
+        );
+    }
+
+    #[test]
+    fn js_worker_profile_sid_is_stable_and_exe_acl_grant_is_idempotent() {
+        let first = js_worker_profile_sid().unwrap();
+        let derived = derive_js_worker_profile_sid().unwrap();
+        // SAFETY: both pointers refer to valid SIDs.
+        assert_ne!(unsafe { EqualSid(first.0, derived.0) }, FALSE);
+        let exe = std::env::current_exe().unwrap();
+        ensure_exe_acl_grant(&exe, first.0).unwrap();
+        ensure_exe_acl_grant(&exe, first.0).unwrap();
+    }
+
+    #[test]
+    fn containment_verification_refuses_an_uncontained_process() {
+        // The test process itself is not spawned contained, so verification
+        // must fail closed here; the contained proof below is the only
+        // path that may pass.
+        let error = verify_js_worker_containment().unwrap_err();
+        assert!(
+            error.to_string().contains("unavailable"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Runs only inside the contained worker spawned by
+    /// `contained_worker_passes_verification_and_capabilities_proof`.
+    /// Asserts the Windows equivalents of the POSIX `capabilities` fault:
+    /// containment verification passes, the environment is empty, loopback
+    /// TCP is denied, a user-profile file cannot be opened, and no child
+    /// process can be created.
+    #[test]
+    #[ignore = "runs only inside spawn_contained_worker"]
+    fn contained_child_probe() {
+        use std::io::Read as _;
+        verify_js_worker_containment().unwrap();
+        assert_eq!(
+            std::env::vars_os().count(),
+            0,
+            "contained worker environment must be empty"
+        );
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let private_file = input.trim();
+        assert!(
+            std::fs::File::open(private_file).is_err(),
+            "contained worker opened a user-profile file"
+        );
+        let loopback: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert!(
+            std::net::TcpStream::connect_timeout(&loopback, std::time::Duration::from_secs(5))
+                .is_err(),
+            "contained worker reached loopback TCP"
+        );
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            std::process::Command::new(exe)
+                .arg("--list")
+                .output()
+                .is_err(),
+            "contained worker created a child process"
+        );
+        println!("REB-CONTAINED-OK");
+    }
+
+    #[test]
+    fn contained_worker_passes_verification_and_capabilities_proof() {
+        use std::io::{Read as _, Write as _};
+        let exe = std::env::current_exe().unwrap();
+        let private = tempfile::NamedTempFile::new().unwrap();
+        let mut child = spawn_contained_worker(
+            &exe,
+            &[
+                std::ffi::OsString::from("--exact"),
+                std::ffi::OsString::from("windows_platform::tests::contained_child_probe"),
+                std::ffi::OsString::from("--ignored"),
+                std::ffi::OsString::from("--nocapture"),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(child.pid(), 0);
+        let mut stdin = child.take_stdin().unwrap();
+        writeln!(stdin, "{}", private.path().display()).unwrap();
+        drop(stdin);
+        let mut stdout = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .take_stderr()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let code = child.wait().unwrap();
+        assert_eq!(
+            code, 0,
+            "contained probe failed; stdout: {stdout}; stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("REB-CONTAINED-OK"),
+            "contained probe marker missing; stdout: {stdout}; stderr: {stderr}"
+        );
     }
 }
