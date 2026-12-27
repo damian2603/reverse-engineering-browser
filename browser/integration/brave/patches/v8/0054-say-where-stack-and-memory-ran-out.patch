@@ -698,7 +698,7 @@ index 13097b99..719b5cfb 100644
 +  uint64_t NextMemoryRequest() { return ++memory_requests_; }
 +  // The page was told that the stack ran out, or got another answer because
 +  // little of it was left (read kind 4).
-+  V8_EXPORT_PRIVATE static void NoteStackOverflow(Isolate* isolate);
++  static void NoteStackOverflow(Isolate* isolate);
    // The operating system's answers about local time, for the isolate the
    // thread is running (read kind 10). They return what the page's code is to
    // see; with an input source that is the source's answer.

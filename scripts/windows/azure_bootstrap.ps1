@@ -943,6 +943,37 @@ function Invoke-Prepare {
 # ---------------------------------------------------------------- build
 function Invoke-Build {
   Set-BuildEnv
+  # Fetch + resync before resuming: a patch fix pushed after the sync
+  # phase (e.g. dllexport-on-member in v8 isolate.h/reb-host-inputs.h,
+  # Azure 2026-12-27) must reach the worktree, or ninja resumes into
+  # the same compile errors. Textual fixups first make the tree match
+  # the corrected patches so brave_sync sees an applied stack.
+  git -C $Root fetch --quiet --depth 1 origin $Branch
+  if ($LASTEXITCODE -ne 0) { throw 'repo fetch failed before build resume' }
+  git -C $Root reset --hard --quiet FETCH_HEAD
+  Write-Log "repo head before build resume: $(git -C $Root rev-parse --short HEAD)"
+  $fixups = @(
+    @('browser\worktree\src\v8\src\execution\isolate.h',
+      'V8_EXPORT_PRIVATE void NoteRebMemoryLimit', 'void NoteRebMemoryLimit'),
+    @('browser\worktree\src\v8\src\execution\isolate.h',
+      'V8_EXPORT_PRIVATE int64_t ObserveRebTemporalClock', 'int64_t ObserveRebTemporalClock'),
+    @('browser\worktree\src\v8\src\execution\reb-host-inputs.h',
+      'V8_EXPORT_PRIVATE static void NoteStackOverflow', 'static void NoteStackOverflow')
+  )
+  foreach ($f in $fixups) {
+    $path = Join-Path $Root $f[0]
+    if (Test-Path $path) {
+      $text = [IO.File]::ReadAllText($path)
+      if ($text.Contains($f[1])) {
+        [IO.File]::WriteAllText($path, $text.Replace($f[1], $f[2]))
+        Write-Log "dllexport fixup applied: $($f[0]) $($f[2])"
+      }
+    }
+  }
+  $receipt = Join-Path $WorkDir 'brave-sync-receipt.json'
+  Invoke-LoggedCommand -Name 'brave_sync --apply (build resume)' `
+    -CommandLine "`"$script:Python`" scripts\brave_sync.py --apply --receipt `"$receipt`"" `
+    -WorkingDirectory $Root -LogBase 'brave-sync-resume'
   if ((Get-FreeGiB) -lt 40) {
     throw "only $(Get-FreeGiB) GiB free before build; component out needs ~30-50 GiB"
   }

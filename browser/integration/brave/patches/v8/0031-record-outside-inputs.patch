@@ -2030,8 +2030,8 @@ index 5cf9a72..9da6ce5 100644
 +  void set_reb_host_inputs(RebHostInputs* inputs) { reb_host_inputs_ = inputs; }
 +  // Outside input records (reb-host-inputs.h) for code that does not include
 +  // it: a memory limit refused page code, and Temporal.Now's clock.
-+  V8_EXPORT_PRIVATE void NoteRebMemoryLimit(uint32_t which, uint64_t size);
-+  V8_EXPORT_PRIVATE int64_t ObserveRebTemporalClock(int64_t machine);
++  void NoteRebMemoryLimit(uint32_t which, uint64_t size);
++  int64_t ObserveRebTemporalClock(int64_t machine);
    // Called by generated code through reb_recording_next_word.
    static void RebRecordingNextWord(Isolate* isolate) {
      isolate->reb_recorder_.NextWord();
