@@ -568,6 +568,19 @@ function Protect-LongBuild {
       Set-CimInstance $cs -Property @{ AutomaticManagedPagefile = $true } | Out-Null
       Write-Log 'pagefile set to system-managed (link OOM guard)'
     }
+    # Verify actual commit headroom, not just the setting: metagen died
+    # with clang exit 1 and no error: line at 20427/84118, the classic
+    # OOM signature on 16 GiB. Log RAM/pagefile so a repeat is provable.
+    $os = Get-CimInstance Win32_OperatingSystem
+    $pf = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue)
+    $pfAlloc = ($pf | Measure-Object -Property AllocatedBaseSize -Sum).Sum
+    $pfUsed = ($pf | Measure-Object -Property CurrentUsage -Sum).Sum
+    Write-Log ("memory: RAM {0} GiB total / {1} GiB free, virtual {2} GiB, pagefile allocated {3} MiB used {4} MiB, automatic={5}" -f `
+      [math]::Round($os.TotalVisibleMemorySize/1MB,1), [math]::Round($os.FreePhysicalMemory/1MB,1), `
+      [math]::Round($os.TotalVirtualMemorySize/1MB,1), $pfAlloc, $pfUsed, $cs.AutomaticManagedPagefile)
+    if (-not $pf -or $pfAlloc -lt 8192) {
+      Write-Log 'WARNING: pagefile allocated < 8 GiB; system-managed grows on demand, SISO local=2 is the primary OOM guard'
+    }
   } catch { Write-Log "pagefile guard skipped: $($_.Exception.Message)" }
   foreach ($dir in @($Root, $WorkDir)) {
     try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop } catch { }
@@ -579,9 +592,10 @@ function Set-BuildEnv {
   Set-SslCertEnv
   $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
   $env:DEPOT_TOOLS_UPDATE = '0'
-  # 4 vCPU / 16 GiB: cap parallel clang/lld like CircleCI did; uncapped
-  # link steps are the OOM risk.
-  $env:SISO_LIMITS = 'local=4'
+  # 4 vCPU / 16 GiB: local=4 OOM-killed metagen harvest-driver at
+  # 20427/84118 (clang exit 1, no error: line). Halve parallelism for
+  # resume; ninja keeps the 20k done actions, only speed drops.
+  $env:SISO_LIMITS = 'local=2'
   $vs = Get-VsPath
   if (-not $vs) {
     throw 'VS with ATL/MFC not found (vswhere); gn toolchain detection would fail obscurely'
