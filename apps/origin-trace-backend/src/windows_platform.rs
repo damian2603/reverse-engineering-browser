@@ -1491,7 +1491,7 @@ pub(crate) fn spawn_contained_worker(
     let mut update = |attribute: usize, value: *const core::ffi::c_void, bytes: usize| {
         // SAFETY: `attribute_list` is initialized below before any update;
         // `value` points at storage that outlives `CreateProcessW`.
-        unsafe {
+        let updated = unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
                 0,
@@ -1501,12 +1501,13 @@ pub(crate) fn spawn_contained_worker(
                 std::ptr::null_mut(),
                 std::ptr::null(),
             )
-        } != FALSE
+        };
+        updated != FALSE
     };
     // SAFETY: `attribute_storage` is aligned storage of `attribute_bytes`.
-    let initialized =
-        unsafe { InitializeProcThreadAttributeList(attribute_list, 3, 0, &mut attribute_bytes) }
-            != FALSE;
+    let initialized = unsafe {
+        InitializeProcThreadAttributeList(attribute_list, 3, 0, &mut attribute_bytes) != FALSE
+    };
     let attributes_ok = initialized
         && update(
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
@@ -1592,8 +1593,8 @@ pub(crate) fn spawn_contained_worker(
             cwd_wide.as_ref().map_or(std::ptr::null(), |cwd| cwd.as_ptr()),
             (&startup as *const STARTUPINFOEXW).cast(),
             &mut process_info,
-        )
-    } != FALSE;
+        ) != FALSE
+    };
     let create_error = io::Error::last_os_error();
     // SAFETY: the list was successfully initialized above and
     // `CreateProcessW` has copied what it needs.
