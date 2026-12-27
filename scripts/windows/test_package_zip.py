@@ -23,6 +23,7 @@ def make_tree(base: Path) -> dict[str, Path]:
     services.mkdir()
     for name in package_zip.SERVICES:
         (services / name).write_bytes(name.encode())
+    (services / package_zip.ZLIB_LICENSE_NAME).write_text("zlib license\n")
     backend = base / "origin-trace-backend.exe"
     backend.write_bytes(b"backend")
     launcher = base / "run_live_session.py"
@@ -59,6 +60,10 @@ class PackageZipTest(unittest.TestCase):
             self.assertIn("reb-windows-0.1.0/brave/locales/en-US.pak", names)
             self.assertNotIn("reb-windows-0.1.0/brave/brave.exe.pdb", names)
             self.assertIn("reb-windows-0.1.0/bin/reb-recorder.exe", names)
+            self.assertIn("reb-windows-0.1.0/bin/reb-decoder.exe", names)
+            self.assertIn(
+                "reb-windows-0.1.0/licenses/zlib-LICENSE.txt", names
+            )
             self.assertIn("reb-windows-0.1.0/bin/origin-trace-backend.exe", names)
             self.assertIn(
                 "reb-windows-0.1.0/launcher/run_live_session.py", names
@@ -101,6 +106,53 @@ class PackageZipTest(unittest.TestCase):
             base = Path(tmp)
             tree = make_tree(base)
             (tree["services"] / "reb-recorder.exe").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_missing_decoder_refused(self) -> None:
+        # The launcher refuses to start without the decoder, so a
+        # package without it is incomplete, not a smaller variant.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "reb-decoder.exe").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_missing_zlib_license_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / package_zip.ZLIB_LICENSE_NAME).unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_stray_zlib_dll_refused(self) -> None:
+        # A shared-zlib decoder would need its DLL in the ZIP; the
+        # package carries none, so that build shape is refused rather
+        # than shipped broken.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "zlib1.dll").write_bytes(b"dll")
             with self.assertRaises(package_zip.PackageError):
                 package_zip.plan_entries(
                     tree["brave"],
