@@ -32,8 +32,18 @@ the profile stay loadable by pointing the component updater at an unused
 loopback port and waiting for the compiled adblock engines, exactly as on
 macOS; installing/updating the lists themselves is not ported yet.
 
-Not yet: Shields list installation, VM analyzer, summary, console binding
-read. Those stay with the slices that own them.
+The start summary mirrors scripts/live-session/summary.sh for the switches
+this launcher owns, and stopping mirrors cleanup.sh: Brave first, then the
+broker/receiver/backend, and the recorder last -- signalled to drain and
+seal (never TerminateProcess first), recovered with --recover-only when it
+did not close cleanly, then checked by reb-recording-verify, whose verdict
+is the end summary. Helpers run in their own process groups so the drain
+signal is CTRL_BREAK_EVENT, the SIGBREAK the services install a handler
+for; Popen.terminate() on Windows is TerminateProcess and drains nothing.
+
+Not yet: Shields list installation, VM analyzer, console binding read,
+recorder restart while Brave runs, graceful Brave close (WM_CLOSE).
+Those stay with the slices that own them.
 """
 
 from __future__ import annotations
@@ -41,7 +51,9 @@ from __future__ import annotations
 import argparse
 import ntpath
 import os
+import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -152,6 +164,21 @@ class SessionPaths:
     def endpoint_file(self) -> Path:
         return self.session_dir / "research-ui.endpoint"
 
+    @property
+    def recording_verification_text(self) -> Path:
+        return self.session_dir / "recording-verification.txt"
+
+    @property
+    def recording_verification_json(self) -> Path:
+        return self.session_dir / "recording-verification.json"
+
+    @property
+    def recording_browser_status(self) -> Path:
+        # <recorder socket>.browser-status, as on macOS (preflight.sh): the
+        # browser writes it beside the socket name it was given, which on
+        # Windows is this absolute path string inside the session directory.
+        return Path(self.recorder_socket + ".browser-status")
+
     # Socket strings are identifiers, not files, on Windows: the pipe name
     # derives from the absolute path. One spelling, built once, shared by
     # every child. Backslashes only, so the hash input is stable.
@@ -186,6 +213,7 @@ class Binaries:
     console: Path
     backend: Path
     decoder: Path
+    recording_verify: Path
 
     @classmethod
     def from_build_dir(cls, build_dir: Path, backend: Path) -> "Binaries":
@@ -196,21 +224,24 @@ class Binaries:
             console=build_dir / "reb-console.exe",
             backend=backend,
             decoder=build_dir / "reb-decoder.exe",
+            recording_verify=build_dir / "reb-recording-verify.exe",
         )
 
-    def missing(self) -> list[Path]:
-        return [
-            path
-            for path in (
-                self.broker,
-                self.artifact_receiver,
-                self.recorder,
-                self.console,
-                self.backend,
-                self.decoder,
-            )
-            if not path.is_file()
+    def missing(self, recording_mode: str = "off") -> list[Path]:
+        # The verifier is required only when a recording will be checked,
+        # as in preflight.sh; a session without recording must not fail
+        # closed over a binary it never runs.
+        required = [
+            self.broker,
+            self.artifact_receiver,
+            self.recorder,
+            self.console,
+            self.backend,
+            self.decoder,
         ]
+        if recording_mode != "off":
+            required.append(self.recording_verify)
+        return [path for path in required if not path.is_file()]
 
 
 @dataclass(frozen=True)
@@ -400,6 +431,226 @@ def shields_engines_compiled(profile: Path) -> bool:
     )
 
 
+def session_summary_lines(
+    paths: SessionPaths, options: Options, shields_lists_state: str
+) -> list[str]:
+    """Start summary, mirroring summary.sh for the switches owned here.
+
+    Only claims this launcher can back: no canvas/request-content/native
+    switch lines, because those options do not exist on Windows yet, and
+    the Shields line says lists already in the profile, never installed.
+    """
+    lines = [
+        f"Origin Trace live session {paths.session_id}",
+        f"Evidence store: {paths.store}",
+        f"Origin trace store: {paths.trace_store}",
+        f"Request signal profile store: {paths.signal_store}",
+        f"Artifact store: {paths.artifact_store}",
+    ]
+    if options.brave_binary is not None:
+        lines += [
+            f"Brave executable: {options.brave_binary}",
+            f"Brave log: {paths.log('brave')}",
+        ]
+    else:
+        lines.append("Brave: not started by this launcher (no --brave-binary)")
+    lines.append(f"Category mask: {options.category_mask}")
+    if options.duration_seconds != OPEN_ENDED_DURATION_SECONDS:
+        lines.append(
+            "Session duration: capture stops after "
+            f"{options.duration_seconds} seconds"
+        )
+    else:
+        lines.append("Session duration: runs until the session is ended")
+    if options.brave_profile is not None:
+        lines.append(
+            f"Browser profile: {options.brave_profile} (--brave-profile); "
+            "logins and site data carry over to the next session"
+        )
+    else:
+        lines.append(
+            "Browser profile: a fresh profile for this session only, "
+            f"{paths.brave_profile}"
+        )
+    if shields_lists_state == "loaded":
+        lines.append(
+            "Shields filter lists: on, the lists already in the profile; "
+            "blocked scripts do not run, and Brave changes pages and runs "
+            "scripts of its own in them"
+        )
+    elif shields_lists_state == "not_confirmed":
+        lines.append(
+            "Shields filter lists: not confirmed; Brave had not compiled "
+            "every list in the profile when the start went on, so whether "
+            "Shields blocks is not known"
+        )
+    else:
+        lines.append(
+            "Shields filter lists: off; pass --shields-lists to load the "
+            "lists already in the profile"
+        )
+    if options.allow_sensitive_artifacts:
+        lines.append(
+            "Sensitive artifacts: allowed for this session; outputs may "
+            "contain sensitive page content"
+        )
+    if options.recording_mode == "complete":
+        lines.append(
+            "Recording files: every page thread's execution is stored in "
+            f"{paths.recording_dir} and checked when the session ends; "
+            "the verdict follows in the end summary"
+        )
+        lines.append(
+            "Complete recording: on for this session; the page runs much "
+            "slower, a script can notice that, and a busy page can fill "
+            "the disk. Only for a target you own or are authorized to test"
+        )
+    elif options.recording_mode == "light":
+        lines.append(
+            "Recording files: what comes in from outside each page "
+            f"thread's code is stored in {paths.recording_dir} and "
+            "checked when the session ends; the verdict follows in the "
+            "end summary"
+        )
+        lines.append(
+            "Light recording: on for this session; it stores the page's "
+            "outside inputs and not its steps, which a replay adds later. "
+            "A script can still time calls into the browser, and the page "
+            "may wait for the recorder. Only for a target you own or are "
+            "authorized to test"
+        )
+    if options.native_console:
+        lines.append(
+            "Native Console: on for this session; Brave received the "
+            "live-binding switches"
+        )
+    lines.append("Capture transport: native only")
+    if options.brave_binary is not None:
+        lines.append("Close Brave to stop this capture session.")
+    return lines
+
+
+def recorder_recover_command(
+    binaries: Binaries, paths: SessionPaths
+) -> list[str]:
+    """Seal what a recorder that did not close cleanly left (cleanup.sh)."""
+    return [
+        str(binaries.recorder),
+        "--directory", str(paths.recording_dir),
+        "--session-id", str(paths.session_id),
+        "--recover-only",
+    ]
+
+
+def recording_verify_command(
+    binaries: Binaries, paths: SessionPaths
+) -> list[str]:
+    """cleanup.sh's verifier call: text report, JSON beside it, and the
+    browser's own recorder status, so a browser that could not reach the
+    recorder is not reported complete on the recorder's word alone."""
+    return [
+        str(binaries.recording_verify),
+        "--json-out", str(paths.recording_verification_json),
+        "--browser-status", str(paths.recording_browser_status),
+        str(paths.recording_dir),
+    ]
+
+
+def recording_needs_recovery(recorder_exit_status: int | None) -> bool:
+    """0 is a closed recording, 3 a closed one that stopped for a full
+    disk; anything else left streams to seal from their rings."""
+    return recorder_exit_status is not None and recorder_exit_status not in (0, 3)
+
+
+def parse_recording_summary(
+    report_text: str,
+    *,
+    recorder_exit_status: int | None,
+    recorder_restarts: int = 0,
+    report_path: Path,
+) -> str:
+    """The one-line verdict of cleanup.sh's finish_recording, verbatim in
+    shape: verdict, whole-stream count, the EMPTY special case, the
+    full-disk and restart suffixes, and where the full report is."""
+    verdict = None
+    whole = None
+    for line in report_text.splitlines():
+        match = re.match(r"^  result: (.+)$", line)
+        if match:
+            verdict = match.group(1)
+        match = re.match(r"^  (.* streams are whole)$", line)
+        if match:
+            whole = match.group(1)
+    if whole == "0 of 0 streams are whole":
+        summary = (
+            f"Recording EMPTY ({whole}): no page thread stored a stream, "
+            "so nothing was recorded; the browser may not have reached "
+            "the recorder"
+        )
+    else:
+        summary = f"Recording {verdict or 'NOT COMPLETE'}"
+        if whole:
+            summary += f"; {whole}"
+    if recorder_exit_status == 3:
+        summary += (
+            ": the recorder stopped because the disk filled, so the "
+            "streams end where it did"
+        )
+    if recorder_restarts > 0:
+        plural = "" if recorder_restarts == 1 else "s"
+        summary += (
+            f"; the recorder had to be started again "
+            f"{recorder_restarts} time{plural}"
+        )
+    return f"{summary}. Report: {report_path}"
+
+
+def transport_note(brave_log_text: str) -> str:
+    """session-end.sh's transport_note: the browser's own last word on
+    records it could not deliver, or delivered at a clean quit. Only a
+    line that starts the log line counts; Chromium's prefixed copy of
+    the same line must not double-report."""
+    loss = flush = ""
+    for line in brave_log_text.splitlines():
+        if line.startswith("REB_TRANSPORT_LOSS "):
+            loss = line[:400]
+        elif line.startswith("REB_TRANSPORT_FLUSH "):
+            flush = line[:400]
+    if loss:
+        return (
+            " The browser reported records it could not deliver to the "
+            f"broker: {loss.removeprefix('REB_TRANSPORT_LOSS ')}."
+        )
+    if flush:
+        return (
+            " The browser delivered its queue to the broker at quit: "
+            f"{flush.removeprefix('REB_TRANSPORT_FLUSH ')}."
+        )
+    return ""
+
+
+# Stop order of cleanup.sh: Brave first (its last records reach the broker
+# only while the broker still reads), then broker/receiver/backend, and
+# the recorder last of all, drained by finish_recording. Names not listed
+# stop with the middle group, never before Brave or after the recorder.
+_STOP_GROUPS = (("brave",), ("broker", "artifact-receiver", "console",
+                              "backend"), ("recorder",))
+
+
+def shutdown_plan(child_names: list[str]) -> list[list[str]]:
+    """Child names grouped in stop order; each group is signalled together
+    and waited for before the next, so the recorder group is the drain."""
+    known = {name for group in _STOP_GROUPS for name in group}
+    plan = []
+    for index, group in enumerate(_STOP_GROUPS):
+        names = [name for name in child_names if name in group]
+        if index == 1:
+            names += [name for name in child_names if name not in known]
+        if names:
+            plan.append(names)
+    return plan
+
+
 # Listening lines, verbatim from the services (grep-verified):
 LISTENING_LINES = {
     "broker": "Broker listening on ",
@@ -570,17 +821,35 @@ class Session:
     job: JobObject | None = None
     children: list[Child] = field(default_factory=list)
     shields_lists_state: str = "off"  # off | loaded | not_confirmed
+    # Set by launch(); the smoke test sets them too so its stop drains and
+    # verifies the (empty) recording. Without them finish_recording can
+    # only drain, and says so instead of claiming a verdict.
+    binaries: Binaries | None = None
+    options: Options = field(default_factory=Options)
+    recorder_exit_status: int | None = None
+    recorder_restarts: int = 0
+    recording_finished: bool = False
+    recording_summary: str = ""
 
     def start(self, name: str, command: list[str]) -> Child:
         log_path = self.paths.log(name)
         log = open(log_path, "ab", buffering=0)
         try:
+            # Own process group on Windows, so a helper can be signalled
+            # with CTRL_BREAK_EVENT (its SIGBREAK handler drains and
+            # seals) instead of TerminateProcess, which drains nothing.
+            # The Job Object still owns the tree if the launcher dies.
+            creationflags = (
+                subprocess.CREATE_NEW_PROCESS_GROUP
+                if sys.platform == "win32" else 0
+            )
             process = subprocess.Popen(
                 command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 cwd=self.paths.session_dir,
+                creationflags=creationflags,
             )
         finally:
             log.close()
@@ -642,21 +911,171 @@ class Session:
             time.sleep(0.1)
         self.shields_lists_state = "not_confirmed"
 
-    def stop_all(self, grace_seconds: float = 10.0) -> None:
-        # Reverse start order: backend/console first, recorder last among
-        # helpers is wrong for evidence (recorder drains after Brave), but
-        # in this draft Brave is not started here, so reverse order stands.
-        for child in reversed(self.children):
-            if child.process.poll() is None:
-                child.process.terminate()
+    def child(self, name: str) -> Child | None:
+        return next((c for c in self.children if c.name == name), None)
+
+    @staticmethod
+    def _signal_graceful(child: Child) -> None:
+        """Ask a helper to drain and end: CTRL_BREAK_EVENT on Windows
+        (SIGBREAK, which every service installs a stop handler for),
+        SIGTERM elsewhere. Brave is excluded by the caller: it has no
+        such handler, and a graceful WM_CLOSE close is not ported yet."""
+        if child.process.poll() is not None:
+            return
+        try:
+            if sys.platform == "win32":
+                child.process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                child.process.send_signal(signal.SIGTERM)
+        except (OSError, ValueError):
+            pass  # already gone; the wait below reaps it either way
+
+    @staticmethod
+    def _wait_group(children: list[Child], grace_seconds: float) -> None:
+        """One shared deadline for the group, then kill the survivors:
+        a blocked helper must not postpone the others' shutdown."""
         deadline = time.monotonic() + grace_seconds
-        for child in reversed(self.children):
+        for child in children:
             remaining = max(0.0, deadline - time.monotonic())
             try:
                 child.process.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 child.process.kill()
                 child.process.wait(timeout=5)
+
+    def finish_recording(
+        self,
+        *,
+        drain_seconds: float = 60.0,
+        recover_seconds: float = 300.0,
+        verify_seconds: float = 900.0,
+    ) -> str:
+        """End the recording and verify it (cleanup.sh finish_recording).
+
+        Always after Brave has stopped, because a recorder stopped first
+        would leave page threads waiting for it. The recorder is
+        signalled, never terminated first: on the signal it drains every
+        word its producers stored, seals every stream and writes the
+        closed manifest. A recorder that did not close (killed, crashed,
+        drain timed out) is sealed by a --recover-only run, then
+        reb-recording-verify checks the files; the verdict lands in
+        recording_summary and the reports beside the recording. Bounds
+        mirror macOS: 60s drain, 15 minutes to verify. Idempotent.
+        """
+        if (
+            self.options.recording_mode == "off"
+            or self.recording_finished
+            or self.child("recorder") is None
+        ):
+            return self.recording_summary
+        self.recording_finished = True
+        recorder = self.child("recorder")
+        assert recorder is not None
+        if recorder.process.poll() is None:
+            self._signal_graceful(recorder)
+            try:
+                recorder.process.wait(timeout=drain_seconds)
+            except subprocess.TimeoutExpired:
+                print(
+                    "Live session cleanup: forcing the recorder to stop.",
+                    file=sys.stderr,
+                )
+                recorder.process.kill()
+                recorder.process.wait(timeout=5)
+        self.recorder_exit_status = recorder.process.returncode
+        if self.binaries is None:
+            self.recording_summary = (
+                "Recording: drained, not verified (no verifier was "
+                f"configured for this session). Recording: "
+                f"{self.paths.recording_dir}"
+            )
+            return self.recording_summary
+        if recording_needs_recovery(self.recorder_exit_status):
+            print(
+                "Live session cleanup: the recorder ended with status "
+                f"{self.recorder_exit_status}; sealing the streams it left.",
+                file=sys.stderr,
+            )
+            with open(recorder.log_path, "ab", buffering=0) as log:
+                try:
+                    subprocess.run(
+                        recorder_recover_command(self.binaries, self.paths),
+                        stdout=log, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        cwd=self.paths.session_dir,
+                        timeout=recover_seconds, check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    print(
+                        "Live session cleanup: sealing the recording "
+                        f"took over {recover_seconds:.0f}s; verifying "
+                        "what is there.",
+                        file=sys.stderr,
+                    )
+        try:
+            with open(
+                self.paths.recording_verification_text, "wb", buffering=0
+            ) as report:
+                subprocess.run(
+                    recording_verify_command(self.binaries, self.paths),
+                    stdout=report, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, cwd=self.paths.session_dir,
+                    timeout=verify_seconds, check=False,
+                )
+        except subprocess.TimeoutExpired:
+            self.recording_summary = (
+                "Recording: not verified, because checking its files "
+                f"took over {verify_seconds / 60:.0f} minutes. Run: "
+                f"{self.binaries.recording_verify} "
+                f"{self.paths.recording_dir}"
+            )
+            return self.recording_summary
+        # Its content is in the report now (cleanup.sh removes it too).
+        self.paths.recording_browser_status.unlink(missing_ok=True)
+        try:
+            report_text = self.paths.recording_verification_text.read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except FileNotFoundError:
+            report_text = ""
+        self.recording_summary = parse_recording_summary(
+            report_text,
+            recorder_exit_status=self.recorder_exit_status,
+            recorder_restarts=self.recorder_restarts,
+            report_path=self.paths.recording_verification_text,
+        )
+        return self.recording_summary
+
+    def stop_all(self, grace_seconds: float = 20.0) -> None:
+        """cleanup.sh order: Brave, broker/receiver/backend, recorder.
+
+        The broker reads Brave's connection until Brave closes it, so
+        signalling them together would lose Brave's last records; the
+        recorder outlives Brave on purpose and is drained last by
+        finish_recording. Brave itself is terminated (no graceful
+        WM_CLOSE yet); helpers get the drain signal, with kill only
+        after the shared grace.
+        """
+        by_name = {child.name: child for child in self.children}
+        for group in shutdown_plan([child.name for child in self.children]):
+            children = [by_name[name] for name in group]
+            if group == ["recorder"]:
+                self.finish_recording()
+                continue
+            for child in children:
+                if child.process.poll() is not None:
+                    continue
+                if child.name == "brave":
+                    child.process.terminate()
+                else:
+                    self._signal_graceful(child)
+            # Brave gets the longer teardown grace of cleanup.sh (20s),
+            # capped by the caller's grace; the middle group shares 5s.
+            group_grace = (
+                min(grace_seconds, 20.0) if group == ["brave"]
+                else min(grace_seconds, 5.0)
+            )
+            self._wait_group(children, group_grace)
         if self.job is not None:
             self.job.close()
 
@@ -672,7 +1091,7 @@ def launch(
     options.validate()
     if options.brave_binary is not None and not options.brave_binary.is_file():
         raise LauncherError(f"Brave binary not found: {options.brave_binary}")
-    missing = binaries.missing()
+    missing = binaries.missing(options.recording_mode)
     if missing:
         raise LauncherError(
             "missing binaries: " + ", ".join(str(path) for path in missing)
@@ -694,7 +1113,8 @@ def launch(
             f"{paths.token_file}; refusing a stale secret"
         )
 
-    session = Session(paths=paths, job=JobObject())
+    session = Session(paths=paths, job=JobObject(),
+                      binaries=binaries, options=options)
     try:
         broker = session.start("broker", broker_command(binaries, paths, options))
         session.wait_listening(broker)
@@ -712,6 +1132,9 @@ def launch(
 
         if options.recording_mode != "off":
             create_user_only_directory(paths.recording_dir)
+            # A browser-status an earlier session left under the same
+            # socket name must not judge this recording (helpers.sh).
+            paths.recording_browser_status.unlink(missing_ok=True)
             recorder = session.start(
                 "recorder", recorder_command(binaries, paths, options)
             )
@@ -811,9 +1234,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REB_LIVE_SESSION_FAILURE: {error}", file=sys.stderr)
         return 1
 
-    print(f"session {session.paths.session_id} at {session.paths.session_dir}")
-    print(f"endpoint file: {session.paths.endpoint_file}")
-    print(f"shields lists: {session.shields_lists_state}")
+    for line in session_summary_lines(
+        session.paths, session.options, session.shields_lists_state
+    ):
+        print(line)
+    print(f"Session folder: {session.paths.session_dir}")
+    print(f"Endpoint file: {session.paths.endpoint_file}")
     try:
         while all(child.process.poll() is None for child in session.children):
             time.sleep(0.25)
@@ -821,6 +1247,22 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         session.stop_all()
+    if session.recording_summary:
+        print(session.recording_summary)
+    brave = session.child("brave")
+    if brave is not None:
+        try:
+            note = transport_note(
+                brave.log_path.read_text(encoding="utf-8", errors="replace")
+            )
+        except FileNotFoundError:
+            note = ""
+        if note:
+            print(f"Capture transport:{note}")
+    print(
+        f"Live session ended. Its evidence stays in "
+        f"{session.paths.session_dir}."
+    )
     return 0
 
 
