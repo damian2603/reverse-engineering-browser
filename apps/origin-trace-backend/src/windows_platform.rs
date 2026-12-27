@@ -61,7 +61,7 @@ use windows_sys::Win32::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_ALL,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
             JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
@@ -1000,8 +1000,11 @@ impl JobObject {
         {
             return Err(io::Error::last_os_error());
         }
+        // JOB_OBJECT_UILIMIT_ALL: every UI restriction bit (desktop,
+        // clipboard, global atoms, display settings, ...). windows-sys
+        // does not export the combined constant.
         let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL,
+            UIRestrictionsClass: 0xff,
         };
         // SAFETY: `handle` is valid and `ui` has the exact struct size.
         if unsafe {
@@ -1485,14 +1488,14 @@ pub(crate) fn spawn_contained_worker(
     }
     let mut attribute_storage = vec![0u64; attribute_bytes.div_ceil(8)];
     let attribute_list = attribute_storage.as_mut_ptr().cast();
-    let mut update = |attribute: usize, value: *const core::ffi::c_void, bytes: usize| {
+    let mut update = |attribute: u32, value: *const core::ffi::c_void, bytes: usize| {
         // SAFETY: `attribute_list` is initialized below before any update;
         // `value` points at storage that outlives `CreateProcessW`.
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
                 0,
-                attribute,
+                attribute as usize,
                 value,
                 bytes,
                 std::ptr::null_mut(),
