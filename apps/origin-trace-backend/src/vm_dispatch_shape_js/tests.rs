@@ -1,8 +1,8 @@
 //! Worker containment, allocation refusal and stack-estimate tests for the
 //! JavaScript classifier.
-use super::worker::{WORKER_FAILED, classify, test_harness};
 #[cfg(unix)]
-use super::worker::{WORKER_FAULT, classify_with_heap};
+use super::worker::WORKER_FAULT;
+use super::worker::{WORKER_FAILED, classify, classify_with_heap, test_harness};
 use super::*;
 
 #[test]
@@ -28,8 +28,6 @@ fn test_harnesses_are_known_by_name_in_either_cargo_layout() {
     assert!(test_harness(&std::env::current_exe().unwrap()));
 }
 
-// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-#[cfg(unix)]
 #[test]
 fn allocation_refusal_is_counted_and_does_not_poison_the_next_artifact() {
     let source = "{}".repeat(50_000);

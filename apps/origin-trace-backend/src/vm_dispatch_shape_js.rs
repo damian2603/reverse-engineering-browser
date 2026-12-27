@@ -24,8 +24,8 @@ mod walk;
 mod worker;
 
 use parse::parsed;
-pub use worker::worker_entry;
 pub(crate) use worker::{classify, worker_command_for};
+pub use worker::{worker_entry, worker_entry_test};
 
 const COLUMN_CHECKPOINT: usize = 4096;
 const PARSER_STACK: usize = 32 << 20;

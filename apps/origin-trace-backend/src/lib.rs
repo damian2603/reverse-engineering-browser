@@ -127,6 +127,8 @@ mod native_screen;
 pub use js_worker_alloc::JavaScriptWorkerAllocator;
 #[doc(hidden)]
 pub use vm::dispatch_shape::javascript::worker_entry as javascript_worker_entry;
+#[doc(hidden)]
+pub use vm::dispatch_shape::javascript::worker_entry_test as javascript_worker_entry_test;
 
 // libtest owns main, so each harness explicitly includes this ignored entry.
 // The parent still re-executes itself, including integration and binary tests.
@@ -136,10 +138,18 @@ macro_rules! javascript_worker_test_entry {
     () => {
         #[test]
         #[ignore]
-        fn __reb_javascript_worker() {
-            if std::env::var_os("REB_JS_TEST_WORKER").is_some() {
-                $crate::javascript_worker_entry();
-            }
+        fn __reb_javascript_worker_classify() {
+            $crate::javascript_worker_entry_test("__reb_javascript_worker_classify", "classify");
+        }
+        #[test]
+        #[ignore]
+        fn __reb_javascript_worker_format() {
+            $crate::javascript_worker_entry_test("__reb_javascript_worker_format", "format");
+        }
+        #[test]
+        #[ignore]
+        fn __reb_javascript_worker_graph() {
+            $crate::javascript_worker_entry_test("__reb_javascript_worker_graph", "graph");
         }
     };
 }

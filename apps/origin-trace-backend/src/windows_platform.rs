@@ -1309,9 +1309,8 @@ fn build_command_line(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<Vec
 /// capabilities, a three-pipe handle whitelist, a profile-folder-only environment, and a
 /// fail-closed Job Object assigned before the worker was resumed. Dropping
 /// it terminates the job, so a dropped future cannot leave a worker behind.
-/// Wired into `worker::run` by the next sandbox slice; until then only the
-/// contained-spawn proof tests construct it.
-#[allow(dead_code)]
+/// Constructed through `spawn_contained_worker` by the classify, format
+/// and graph-layout paths in `crate::worker` and `graph_layout`.
 pub(crate) struct ContainedChild {
     process: HANDLE,
     pid: u32,
@@ -1322,11 +1321,14 @@ pub(crate) struct ContainedChild {
 }
 
 // SAFETY: the process handle and pipe ends may move between threads; the
-// job handle already carries the same guarantee.
+// job handle already carries the same guarantee. Shared use is limited to
+// `try_wait`/`wait`/`kill`, which only call thread-safe Win32 process and
+// job APIs on the handles; the pipe ends are taken through `&mut self`.
 unsafe impl Send for ContainedChild {}
+unsafe impl Sync for ContainedChild {}
 
-#[allow(dead_code)] // Wired into `worker::run` by the next sandbox slice.
 impl ContainedChild {
+    #[allow(dead_code)] // Diagnostics and the contained-spawn proof tests.
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
@@ -1353,7 +1355,9 @@ impl ContainedChild {
         Ok((code != STILL_ACTIVE).then_some(code))
     }
 
-    /// Blocks until the worker exits and returns its exit code.
+    /// Blocks until the worker exits and returns its exit code. The async
+    /// callers poll `try_wait`; this is for blocking contexts and tests.
+    #[allow(dead_code)]
     pub(crate) fn wait(&self) -> io::Result<u32> {
         // SAFETY: `self.process` is a live process handle; `u32::MAX` is
         // INFINITE. WAIT_OBJECT_0 (0) is the only success outcome.
@@ -1494,7 +1498,6 @@ fn js_worker_environment(sid: PSID) -> io::Result<Vec<u16>> {
 /// optional memory / CPU-time backstops) assigned while the worker is still
 /// suspended. Every step is fail-closed: any error terminates the suspended
 /// worker and returns `Err`; there is no uncontained fallback.
-#[allow(dead_code)] // Wired into `worker::run` by the next sandbox slice.
 pub(crate) fn spawn_contained_worker(
     exe: &Path,
     args: &[std::ffi::OsString],

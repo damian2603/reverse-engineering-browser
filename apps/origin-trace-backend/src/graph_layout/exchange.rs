@@ -2,14 +2,12 @@
 //! request's graphs, the replies it reads and checks, and why a worker
 //! stopped.
 use super::{
-    Graph, INVALID, MEMORY_EXIT, MEMORY_LIMIT, Outcome, REPLY, WORKER_FLAG, WORKER_TEST_VALUE,
+    Graph, INVALID, MEMORY_EXIT, MEMORY_LIMIT, Outcome, REPLY, WORKER_FLAG, WORKER_TEST_NAME,
     WORKERS,
 };
+#[cfg(not(windows))]
 use std::process::Stdio;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout},
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// One graph as the worker reads it, with the counts its result must match.
 pub(super) struct Job {
@@ -70,39 +68,132 @@ pub(super) async fn in_worker(jobs: &[Job]) -> Vec<Outcome> {
     outcomes
 }
 
-/// A contained worker in its own process group, which is killed with it.
-fn start_worker() -> Option<(Child, Option<crate::worker::ProcessGroup>)> {
-    let mut command =
-        crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_VALUE)
-            .ok()?;
-    #[cfg(all(test, unix))]
-    if let Some(fault) = super::tests::FAULT.get() {
-        command.env(super::tests::FAULT_VARIABLE, fault);
+/// A started layout worker: its two pipes, and the guard that kills it
+/// (process group, job object, or the contained child's job) on every
+/// return path, including a dropped exchange future.
+struct StartedWorker {
+    stdin: Box<dyn AsyncWrite + Unpin + Send>,
+    stdout: Box<dyn AsyncRead + Unpin + Send>,
+    finish: Finish,
+}
+
+// The Tokio arm is constructed only off Windows, where the worker
+// contains itself; on Windows every layout worker is contained-spawned.
+#[allow(dead_code)]
+enum Finish {
+    Tokio(
+        Box<tokio::process::Child>,
+        Option<crate::worker::ProcessGroup>,
+    ),
+    #[cfg(windows)]
+    Contained(
+        std::sync::Arc<crate::windows_platform::ContainedChild>,
+        crate::worker::ContainedGuard,
+    ),
+}
+
+impl Finish {
+    /// Waits for the worker and reports `(exit code, signal)`.
+    async fn wait(&mut self) -> std::io::Result<(Option<i32>, Option<i32>)> {
+        match self {
+            Finish::Tokio(child, _group) => {
+                let status = child.wait().await?;
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(not(unix))]
+                let signal = None;
+                Ok((status.code(), signal))
+            }
+            #[cfg(windows)]
+            Finish::Contained(child, _guard) => loop {
+                if let Some(code) = child.try_wait()? {
+                    return Ok((Some(code as i32), None));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            },
+        }
     }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let child = command.spawn().ok()?;
-    #[cfg(all(test, unix))]
-    super::tests::WORKER.set(child.id());
-    let group = crate::worker::ProcessGroup::from_child(&child);
-    Some((child, group))
+}
+
+/// Starts the contained layout worker. On Windows it is spawned inside
+/// the `reb.js-worker.v1` AppContainer by
+/// `windows_platform::spawn_contained_worker` — no uncontained fallback;
+/// elsewhere the worker contains itself before reading input, in its own
+/// process group.
+fn start_worker() -> Option<StartedWorker> {
+    let launch =
+        crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_NAME)
+            .ok()?;
+    #[cfg(windows)]
+    {
+        let _ = &launch.command;
+        let mut child = crate::windows_platform::spawn_contained_worker(
+            &launch.contained.exe,
+            &launch.contained.args,
+            None,
+            None,
+        )
+        .ok()?;
+        let stdin = child.take_stdin()?;
+        let stdout = child.take_stdout()?;
+        // The worker redirects stray engine output to stderr; drain it to
+        // a sink so a full pipe can never stall a layout. The task ends
+        // when the worker dies and the pipe reaches EOF.
+        if let Some(stderr) = child.take_stderr() {
+            tokio::spawn(async move {
+                let mut stderr = tokio::fs::File::from_std(stderr);
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            });
+        }
+        let child = std::sync::Arc::new(child);
+        let guard = crate::worker::ContainedGuard(child.clone());
+        Some(StartedWorker {
+            stdin: Box::new(tokio::fs::File::from_std(stdin)),
+            stdout: Box::new(tokio::fs::File::from_std(stdout)),
+            finish: Finish::Contained(child, guard),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut launch = launch;
+        #[cfg(all(test, unix))]
+        if let Some(fault) = super::tests::FAULT.get() {
+            launch.command.env(super::tests::FAULT_VARIABLE, fault);
+        }
+        launch
+            .command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        launch.command.process_group(0);
+        let mut child = launch.command.spawn().ok()?;
+        #[cfg(all(test, unix))]
+        super::tests::WORKER.set(child.id());
+        let group = crate::worker::ProcessGroup::from_child(&child);
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        Some(StartedWorker {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            finish: Finish::Tokio(Box::new(child), group),
+        })
+    }
 }
 
 /// One worker for `jobs`; each result that arrives is pushed to `outcomes`.
 async fn exchange(jobs: &[Job], outcomes: &mut Vec<Outcome>) -> Stop {
     let not_started = || Stop::Abandon("The layout worker could not start".to_owned());
-    // The group guard kills the worker's whole process group on every return path.
-    let Some((mut child, _group)) = start_worker() else {
+    // The guard inside `worker` kills the worker on every return path.
+    let Some(worker) = start_worker() else {
         return not_started();
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return not_started();
-    };
+    let StartedWorker {
+        mut stdin,
+        stdout,
+        mut finish,
+    } = worker;
     // The worker reads its whole request, one JSON array of the graphs,
     // before it replies. One that exits early breaks the pipe, and its exit
     // status says why.
@@ -115,14 +206,15 @@ async fn exchange(jobs: &[Job], outcomes: &mut Vec<Outcome>) -> Stop {
                 .await?;
             stdin.write_all(&job.json).await?;
         }
-        stdin.write_all(b"]").await
+        stdin.write_all(b"]").await?;
+        stdin.shutdown().await
     }
     .await;
     let mut reader = BufReader::new(stdout);
     for job in jobs {
         let line = match next_reply(&mut reader).await {
             Ok(Some(line)) => line,
-            Ok(None) => return stopped(child.wait().await),
+            Ok(None) => return stopped(finish.wait().await),
             Err(reason) => return Stop::Graph(reason.to_owned()),
         };
         match parse_reply(line, job).await {
@@ -136,7 +228,7 @@ async fn exchange(jobs: &[Job], outcomes: &mut Vec<Outcome>) -> Stop {
 /// The next reply line, prefix and newline included, or `None` at the end of
 /// the worker's output.
 async fn next_reply(
-    reader: &mut BufReader<ChildStdout>,
+    reader: &mut BufReader<Box<dyn AsyncRead + Unpin + Send>>,
 ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
     let mut line = Vec::new();
     loop {
@@ -204,27 +296,23 @@ fn checked(
 
 /// A signal or the memory limit belongs to the graph in progress; any other
 /// exit is the worker's own failure.
-fn stopped(status: std::io::Result<std::process::ExitStatus>) -> Stop {
-    let Ok(status) = status else {
+fn stopped(status: std::io::Result<(Option<i32>, Option<i32>)>) -> Stop {
+    let Ok((code, signal)) = status else {
         return Stop::Abandon("The layout worker could not be observed".to_owned());
     };
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+    if let Some(signal) = signal {
         return Stop::Graph(format!(
             "The layout worker stopped on signal {signal} while laying out this graph"
         ));
     }
     #[cfg(windows)]
-    if status
-        .code()
-        .is_some_and(|code| (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32)))
-    {
+    if code.is_some_and(|code| (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32))) {
         return Stop::Graph(format!(
             "The layout worker terminated with Windows exception status {:#010x} while laying out this graph",
-            status.code().unwrap_or_default() as u32
+            code.unwrap_or_default() as u32
         ));
     }
-    match status.code() {
+    match code {
         Some(MEMORY_EXIT) => Stop::Graph(format!(
             "The layout worker exceeded its {} GiB memory limit on this graph",
             MEMORY_LIMIT >> 30

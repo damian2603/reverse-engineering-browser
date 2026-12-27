@@ -11,7 +11,7 @@ use std::{collections::VecDeque, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 pub(crate) const WORKER_FLAG: &str = "--format-javascript-worker";
-pub(crate) const WORKER_TEST_VALUE: &str = "format";
+pub(crate) const WORKER_TEST_NAME: &str = "__reb_javascript_worker_format";
 const MAGIC: &[u8; 8] = b"REBFMT01";
 pub(crate) const MAX_WINDOW_LINES: u64 = 10_000;
 const CACHE_ENTRIES: usize = 4;
@@ -336,16 +336,16 @@ async fn contained(source: String, language: Language) -> Result<Outcome> {
     input.extend_from_slice(&(program.len() as u64).to_le_bytes());
     input.extend_from_slice(program.as_bytes());
     drop(program);
-    let mut command =
-        crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_VALUE)
+    let mut launch =
+        crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_NAME)
             .map_err(|_| {
-            Error::new(503, "The JavaScript formatter worker could not start")
-                .with_code(Code::DependencyUnavailable)
-        })?;
+                Error::new(503, "The JavaScript formatter worker could not start")
+                    .with_code(Code::DependencyUnavailable)
+            })?;
     // No deadline or output cap: a large bundle formats for as long as it
     // takes, and a request that goes away drops this future, which kills the
     // worker. The reply is whitespace-only output, checked below.
-    let output = crate::worker::run(&mut command, &input, None, None).await?;
+    let output = crate::worker::run_contained(&mut launch, &input, None, None).await?;
     drop(input);
     let bytes = reply(&output.bytes);
     if bytes.starts_with(crate::js_worker_alloc::REFUSED) && output.exit_code == Some(75) {
@@ -498,8 +498,6 @@ mod tests {
         assert!(!whitespace_only("ab", "a b c"));
     }
 
-    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-    #[cfg(unix)]
     #[tokio::test]
     async fn contained_worker_formats_caches_and_refuses_broken_syntax() {
         let service = SourceFormat::default();
@@ -580,8 +578,6 @@ mod tests {
         }
     }
 
-    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
-    #[cfg(unix)]
     #[tokio::test]
     async fn long_call_and_index_chains_are_laid_out_at_any_depth() {
         let service = SourceFormat::default();

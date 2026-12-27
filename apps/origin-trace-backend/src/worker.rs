@@ -1,6 +1,7 @@
 use crate::error::{Code, Error, Phase, Reason, Result};
 use std::{
-    path::Path,
+    ffi::OsString,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -31,6 +32,9 @@ pub(crate) struct ProcessGroup(#[allow(dead_code)] Option<crate::windows_platfor
 pub(crate) struct ProcessGroup;
 
 impl ProcessGroup {
+    // On Windows the graph worker is contained-spawned, so only the Unix
+    // graph path constructs a group from a tokio child.
+    #[allow(dead_code)]
     pub(crate) fn from_child(child: &tokio::process::Child) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -101,6 +105,152 @@ pub async fn run(
     )
     .await
 }
+/// How to start a contained JavaScript worker: this same executable with
+/// `args` selecting the worker mode. On Windows the worker is spawned by
+/// `windows_platform::spawn_contained_worker` inside the
+/// `reb.js-worker.v1` AppContainer (zero capabilities, profile-folder-only
+/// environment, fail-closed job assigned before resume) and the
+/// `tokio::process::Command` the caller built is not used; everywhere else
+/// the command runs as built, and the worker contains itself in
+/// `js_worker_alloc::contain()` before reading input. There is no
+/// uncontained Windows fallback: a contained spawn that fails is the same
+/// 503 `DependencyUnavailable` a failed `Command::spawn` produces.
+pub(crate) struct ContainedSpec {
+    pub(crate) exe: PathBuf,
+    pub(crate) args: Vec<OsString>,
+}
+
+/// A contained worker launch: the command for platforms where the worker
+/// contains itself, and the spec for the Windows contained spawn. Both
+/// describe the same executable and mode selection; the mode travels in
+/// `args` (a flag, or the exact libtest entry in a test harness), never in
+/// the environment, which a contained Windows worker does not inherit.
+pub(crate) struct WorkerLaunch {
+    pub(crate) command: Command,
+    pub(crate) contained: ContainedSpec,
+}
+
+/// [`run`] for a contained JavaScript worker (classify, format). The
+/// deadline, output limit, cancellation-by-drop and exit-code contract are
+/// exactly [`run`]'s on every platform.
+pub async fn run_contained(
+    launch: &mut WorkerLaunch,
+    input: &[u8],
+    output_limit: Option<usize>,
+    deadline: Option<Duration>,
+) -> Result<Output> {
+    #[cfg(windows)]
+    {
+        let _ = &launch.command;
+        run_contained_windows(&launch.contained, input, output_limit, deadline).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &launch.contained;
+        run(&mut launch.command, input, output_limit, deadline).await
+    }
+}
+
+/// Kills a contained Windows worker when dropped, so a dropped or
+/// cancelled future cannot leave it running. The job object inside
+/// `ContainedChild` also kills on close; this guard covers the window
+/// where a wait still holds the child.
+#[cfg(windows)]
+pub(crate) struct ContainedGuard(
+    pub(crate) std::sync::Arc<crate::windows_platform::ContainedChild>,
+);
+
+#[cfg(windows)]
+impl Drop for ContainedGuard {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
+/// The Windows arm of [`run_contained`]. The contained child's pipe ends
+/// are synchronous anonymous pipes; `tokio::fs::File` drives them on the
+/// blocking pool, so reads and writes stay async for the caller and a
+/// kill unblocks them with EOF. There is no async wait handle for a raw
+/// process handle, so exit is polled with `try_wait`; the deadline and
+/// cancellation arms kill through the job, exactly as the Unix arm kills
+/// the process group.
+#[cfg(windows)]
+async fn run_contained_windows(
+    spec: &ContainedSpec,
+    input: &[u8],
+    output_limit: Option<usize>,
+    deadline: Option<Duration>,
+) -> Result<Output> {
+    let started = Instant::now();
+    let mut child =
+        crate::windows_platform::spawn_contained_worker(&spec.exe, &spec.args, None, None)
+            .map_err(|e| {
+                Error::new(503, format!("Worker could not start: {e}"))
+                    .with_code(Code::DependencyUnavailable)
+            })?;
+    let stdin = child
+        .take_stdin()
+        .ok_or_else(|| Error::new(503, "Worker input is unavailable"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| Error::new(503, "Worker output is unavailable"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| Error::new(503, "Worker diagnostics are unavailable"))?;
+    let child = std::sync::Arc::new(child);
+    let _guard = ContainedGuard(child.clone());
+    let mut stdin = tokio::fs::File::from_std(stdin);
+    let stdout = tokio::fs::File::from_std(stdout);
+    let stderr = tokio::fs::File::from_std(stderr);
+    let wait_child = child.clone();
+    let work = async {
+        tokio::try_join!(
+            async {
+                stdin.write_all(input).await?;
+                drop(stdin);
+                Ok::<_, Error>(())
+            },
+            bounded_read(stdout, output_limit),
+            bounded_read(stderr, Some(64 * 1024)),
+            async {
+                loop {
+                    if let Some(code) = wait_child.try_wait()? {
+                        return Ok::<_, Error>(code);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        )
+    };
+    let result = match deadline {
+        Some(deadline) => tokio::time::timeout(deadline, work).await,
+        None => Ok(work.await),
+    };
+    match result {
+        Ok(Ok(((), bytes, stderr, code))) => Ok(Output {
+            bytes,
+            stderr,
+            success: code == 0,
+            exit_code: Some(code as i32),
+            signal: None,
+            duration_us: started
+                .elapsed()
+                .as_micros()
+                .max(1)
+                .min(u128::from(u64::MAX)) as u64,
+        }),
+        Ok(Err(error)) => {
+            child.kill();
+            Err(error)
+        }
+        Err(_) => {
+            child.kill();
+            Err(Error::new(504, "Worker execution deadline exceeded")
+                .with_reason(Reason::at(Code::Timeout, Phase::Worker)))
+        }
+    }
+}
+
 /// One part of a worker's stdin. Parts are written in order, so a large part
 /// reaches the worker without first being copied after the others.
 pub enum Input<'a> {

@@ -103,27 +103,64 @@ pub fn worker_main() -> std::io::Result<()> {
     output.flush()
 }
 
+/// Which contained worker this process is. The mode is selected by the
+/// first argument in a built program, and by the exact libtest entry name
+/// in a test harness; it never travels in the environment, which a
+/// contained Windows worker does not inherit from its parent.
+#[derive(Clone, Copy, PartialEq)]
+enum WorkerMode {
+    Classify,
+    Format,
+    Graph,
+}
+
 /// Enter before an application runtime or libtest worker starts analysis.
 #[doc(hidden)]
 pub fn worker_entry() {
-    // The graph layout worker shares this hidden entry and its test harness.
-    if std::env::args().nth(1).as_deref() == Some(crate::graph_layout::WORKER_FLAG)
-        || std::env::var("REB_JS_TEST_WORKER").as_deref()
-            == Ok(crate::graph_layout::WORKER_TEST_VALUE)
-    {
-        std::process::exit(crate::graph_layout::worker_main());
+    let flag = std::env::args().nth(1);
+    let mode = match flag.as_deref() {
+        Some("--classify-javascript-worker") => Some(WorkerMode::Classify),
+        Some(flag) if flag == crate::source_format::WORKER_FLAG => Some(WorkerMode::Format),
+        Some(flag) if flag == crate::graph_layout::WORKER_FLAG => Some(WorkerMode::Graph),
+        // A harness spawned by an older parent selected the mode through
+        // the environment; keep reading it so the two never disagree.
+        _ => match std::env::var("REB_JS_TEST_WORKER").as_deref() {
+            Ok("1") => Some(WorkerMode::Classify),
+            Ok("format") => Some(WorkerMode::Format),
+            Ok("graph-layout") => Some(WorkerMode::Graph),
+            _ => None,
+        },
+    };
+    if let Some(mode) = mode {
+        run_worker(mode);
     }
-    let format = std::env::args().nth(1).as_deref() == Some(crate::source_format::WORKER_FLAG)
-        || std::env::var("REB_JS_TEST_WORKER").as_deref()
-            == Ok(crate::source_format::WORKER_TEST_VALUE);
-    if !format
-        && std::env::args().nth(1).as_deref() != Some("--classify-javascript-worker")
-        && std::env::var_os("REB_JS_TEST_WORKER").is_none()
-    {
+}
+
+/// The libtest entry for one worker mode, included by
+/// `javascript_worker_test_entry!` in every harness. It enters worker mode
+/// only when this harness was re-executed for exactly this entry, so
+/// running the ignored tests by hand does not start a worker.
+#[doc(hidden)]
+pub fn worker_entry_test(test_name: &str, mode: &str) {
+    let args: Vec<String> = std::env::args().collect();
+    let exact = args.iter().any(|arg| arg == "--exact") && args.iter().any(|arg| arg == test_name);
+    if !exact {
         return;
     }
+    run_worker(match mode {
+        "format" => WorkerMode::Format,
+        "graph" => WorkerMode::Graph,
+        _ => WorkerMode::Classify,
+    });
+}
+
+fn run_worker(mode: WorkerMode) -> ! {
+    // The graph layout worker shares this hidden entry and its test harness.
+    if mode == WorkerMode::Graph {
+        std::process::exit(crate::graph_layout::worker_main());
+    }
     let result = crate::js_worker_alloc::contain().and_then(|()| {
-        if format {
+        if mode == WorkerMode::Format {
             return crate::source_format::worker_main();
         }
         #[cfg(all(test, unix))]
@@ -162,19 +199,25 @@ pub fn worker_entry() {
     std::process::exit(if result.is_ok() { 0 } else { 74 });
 }
 
-fn worker_command() -> std::io::Result<tokio::process::Command> {
-    worker_command_for("--classify-javascript-worker", "1")
+fn worker_command() -> std::io::Result<crate::worker::WorkerLaunch> {
+    worker_command_for(
+        "--classify-javascript-worker",
+        "__reb_javascript_worker_classify",
+    )
 }
 
 /// The contained worker for one JavaScript operation, selected by `flag`
-/// (or `test_value` when a test harness re-executes itself).
+/// in a built program or by the exact libtest entry `test_name` when a
+/// test harness re-executes itself. The returned launch carries both the
+/// command (platforms where the worker contains itself) and the spec for
+/// the Windows AppContainer spawn; see `crate::worker::run_contained`.
 pub(crate) fn worker_command_for(
     flag: &'static str,
-    test_value: &'static str,
-) -> std::io::Result<tokio::process::Command> {
+    test_name: &'static str,
+) -> std::io::Result<crate::worker::WorkerLaunch> {
     let current = std::env::current_exe()?;
     let harness = test_harness(&current);
-    let mut command = tokio::process::Command::new(current);
+    let mut command = tokio::process::Command::new(&current);
     command.env_clear();
     #[cfg(all(test, unix))]
     if let Some(fault) = WORKER_FAULT.get() {
@@ -200,23 +243,23 @@ pub(crate) fn worker_command_for(
             }
         }
     }
-    if harness {
-        command
-            .args([
-                "--ignored",
-                "--exact",
-                "__reb_javascript_worker",
-                "--nocapture",
-            ])
-            .env("REB_JS_TEST_WORKER", test_value);
+    let args: Vec<std::ffi::OsString> = if harness {
+        ["--ignored", "--exact", test_name, "--nocapture"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
     } else {
-        command.arg(flag);
-    }
-    Ok(command)
+        vec![std::ffi::OsString::from(flag)]
+    };
+    command.args(&args);
+    Ok(crate::worker::WorkerLaunch {
+        command,
+        contained: crate::worker::ContainedSpec { exe: current, args },
+    })
 }
 
 /// Whether `executable` is a libtest harness, which runs a worker through its
-/// ignored `__reb_javascript_worker` entry rather than a flag. Cargo names a
+/// ignored `__reb_javascript_worker_*` entry rather than a flag. Cargo names a
 /// harness `<crate>-<16 hex digit hash>` and never copies it out under a plain
 /// name, both in `deps/` and in the `build/<package>/<hash>/out/` layout of
 /// newer releases, so the name says so where the directory no longer does. A
@@ -289,7 +332,7 @@ pub(super) fn classify_with_heap(source: &str, meter: &Meter, heap: u64) -> Clas
                     .enable_all()
                     .build()
                     .map_err(|_| "spawn")?;
-                let mut command = worker_command().map_err(|_| "spawn")?;
+                let mut launch = worker_command().map_err(|_| "spawn")?;
                 let mut input = Vec::with_capacity(40 + source.len());
                 input.extend_from_slice(REPLY_MAGIC);
                 for number in [work, retained, heap, source.len() as u64] {
@@ -297,8 +340,8 @@ pub(super) fn classify_with_heap(source: &str, meter: &Meter, heap: u64) -> Clas
                 }
                 input.extend_from_slice(source.as_bytes());
                 runtime
-                    .block_on(crate::worker::run(
-                        &mut command,
+                    .block_on(crate::worker::run_contained(
+                        &mut launch,
                         &input,
                         None,
                         Some(worker_deadline(source.len())),

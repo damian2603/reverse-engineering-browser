@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 use worker::{no_core_dump, watch_memory};
 
 pub(crate) const WORKER_FLAG: &str = "--graph-layout-worker";
-pub(crate) const WORKER_TEST_VALUE: &str = "graph-layout";
+pub(crate) const WORKER_TEST_NAME: &str = "__reb_javascript_worker_graph";
 const ENGINE_REVISION: &str = "196ba112eba992c1460af3097c038defcf7a7e45";
 const SCHEMA: &str = "graph-layout-v1";
 const MAX_NODE_SIZE: f64 = 100_000.0;

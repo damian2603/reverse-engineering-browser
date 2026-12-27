@@ -5,6 +5,24 @@ Owner of the implementation: Gemini (`apps/origin-trace-backend/**`); this
 document is a design draft for that slice, not code. Every path/line cited
 below was verified in that tree.
 
+## Status (2026-12-27)
+
+Slices 1-2 of section 10 have landed on `windows-port-jaga`:
+`windows_platform::spawn_contained_worker` (profile SID, exe ACL grant,
+three-pipe handle whitelist, profile-folder-only environment, restricted
+child-process policy, fail-closed job assigned while suspended),
+`contain()` verifying the AppContainer token on Windows, and the
+classify/format/graph paths wired through it (`worker::run_contained`,
+graph exchange streaming over the contained pipes) with the same
+deadline, cancel-by-drop and exit-code contract as Unix. The worker mode
+travels in argv (flag, or the exact `__reb_javascript_worker_*` libtest
+entry in a harness), never in the environment. Test un-gating (section
+8.4) proceeds in module batches as each passes Windows Rust CI; the
+Unix-only fault-injection tests (`timeout`/`crash`/`protocol`/
+`capabilities`, graph faults) stay gated until they have Windows
+equivalents. Mitigation policies, LPAC and job memory/CPU backstops
+remain slice-3 hardening, still unmeasured.
+
 ## 1. The gap
 
 `js_worker_alloc::contain()` (`apps/origin-trace-backend/src/js_worker_alloc.rs:18`)
