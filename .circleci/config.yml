@@ -385,6 +385,39 @@ jobs:
               Write-Host "Applied pre-initialization patch $($patch.Name)"
             }
 
+            # Brave's GitPatcher resets every patched Chromium file with a
+            # single `git checkout <all paths>`; util.normalizeCommand wraps
+            # git in `cmd /c` on Windows, whose command line caps at 8191
+            # chars, so a fresh init (all patches, >1000 paths) always
+            # fails that reset with only a console.warn ("failures during
+            # git reset of specific repo paths"). Chunk the reset into
+            # batches well under the cmd.exe limit. Fail closed if the
+            # pinned brave-core shape changes.
+            $patcher = Join-Path $braveDir 'build\commands\lib\gitPatcher.js'
+            $patcherText = Get-Content $patcher -Raw
+            $resetOld = "  resetRepoFiles(filePaths) {`n    return util.runGitAsync(this.repoPath, ['checkout', ...filePaths])`n  }"
+            if (-not $patcherText.Contains($resetOld)) { throw 'gitPatcher resetRepoFiles shape changed; update the chunking patch' }
+            $resetNew = @(
+              '  async resetRepoFiles(filePaths) {',
+              '    let batch = []',
+              '    let length = 0',
+              '    for (const filePath of filePaths) {',
+              '      if (batch.length && length + filePath.length > 6000) {',
+              '        await util.runGitAsync(this.repoPath, [''checkout'', ''--'', ...batch])',
+              '        batch = []',
+              '        length = 0',
+              '      }',
+              '      batch.push(filePath)',
+              '      length += filePath.length + 1',
+              '    }',
+              '    if (batch.length) {',
+              '      await util.runGitAsync(this.repoPath, [''checkout'', ''--'', ...batch])',
+              '    }',
+              '  }'
+            ) -join "`n"
+            Set-Content -Path $patcher -Value $patcherText.Replace($resetOld, $resetNew) -NoNewline
+            Write-Host 'Chunked gitPatcher resetRepoFiles for cmd.exe command-line limit'
+
             # Chromium must become its own repository at browser/worktree/src;
             # without this ceiling git can mistake this repo for the checkout.
             $env:GIT_CEILING_DIRECTORIES = $root
@@ -415,7 +448,13 @@ jobs:
               $initCode = $init.ExitCode
               if ($null -eq $initCode) { $initCode = -1 }
               Write-Host "pnpm run init exit code: $initCode"
-              if ($initCode -ne 0) { throw "pnpm run init failed with exit code $initCode; see brave-init logs" }
+              if ($initCode -ne 0) {
+                Write-Host '--- brave-init.log (last 80 lines) ---'
+                Get-Content "$root\brave-init.log" -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+                Write-Host '--- brave-init.err.log (last 80 lines) ---'
+                Get-Content "$root\brave-init.err.log" -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+                throw "pnpm run init failed with exit code $initCode; see brave-init logs"
+              }
             } finally { Pop-Location }
 
       # Ordered patch stacks + overlay, cross-platform port of
