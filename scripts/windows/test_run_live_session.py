@@ -4,7 +4,9 @@ python3 -m unittest scripts.windows.test_run_live_session (from repo root)
 or python3 scripts/windows/test_run_live_session.py
 """
 
+import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -188,6 +190,219 @@ class BraveCommandTest(unittest.TestCase):
             launcher.Options(start_url="file:///etc/passwd").validate()
         with self.assertRaises(launcher.LauncherError):
             launcher.Options(brave_profile=Path("relative")).validate()
+
+
+class SessionSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+
+    def test_summary_mirrors_macos_contract_lines(self):
+        options = launcher.Options(
+            category_mask=512, recording_mode="complete",
+            brave_binary=Path("/brave/brave.exe"), shields_lists=True)
+        lines = launcher.session_summary_lines(self.paths, options, "loaded")
+        text = "\n".join(lines)
+        self.assertIn("Origin Trace live session 42", lines)
+        self.assertIn(f"Evidence store: {self.paths.store}", lines)
+        self.assertIn(f"Artifact store: {self.paths.artifact_store}", lines)
+        self.assertIn("Category mask: 512", lines)
+        self.assertIn(
+            "Session duration: runs until the session is ended", lines)
+        self.assertIn("a fresh profile for this session only", text)
+        self.assertIn("Shields filter lists: on", text)
+        self.assertIn("checked when the session ends", text)
+        self.assertIn("Complete recording: on", text)
+        self.assertEqual(
+            lines[-1], "Close Brave to stop this capture session.")
+
+    def test_summary_off_states_say_how_to_turn_on(self):
+        lines = launcher.session_summary_lines(
+            self.paths, launcher.Options(duration_seconds=60), "off")
+        text = "\n".join(lines)
+        self.assertIn("capture stops after 60 seconds", text)
+        self.assertIn("Shields filter lists: off; pass --shields-lists", text)
+        self.assertIn("Brave: not started by this launcher", text)
+        self.assertNotIn("Recording files:", text)
+        self.assertNotIn("Close Brave", text)
+
+    def test_summary_not_confirmed_and_shared_profile(self):
+        options = launcher.Options(
+            recording_mode="light", brave_binary=Path("/brave/brave.exe"),
+            brave_profile=Path("/profiles/research"), native_console=True,
+            allow_sensitive_artifacts=True)
+        text = "\n".join(launcher.session_summary_lines(
+            self.paths, options, "not_confirmed"))
+        self.assertIn("Shields filter lists: not confirmed", text)
+        self.assertIn("/profiles/research (--brave-profile)", text)
+        self.assertIn("Light recording: on", text)
+        self.assertIn("Native Console: on", text)
+        self.assertIn("Sensitive artifacts: allowed", text)
+
+
+class RecorderDrainVerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def test_verify_and_recover_commands(self):
+        verify = launcher.recording_verify_command(
+            self.binaries, self.paths)
+        self.assertTrue(verify[0].endswith("reb-recording-verify.exe"))
+        self.assertEqual(
+            verify[verify.index("--json-out") + 1],
+            str(self.paths.recording_verification_json))
+        self.assertEqual(
+            verify[verify.index("--browser-status") + 1],
+            self.paths.recorder_socket + ".browser-status")
+        self.assertEqual(verify[-1], str(self.paths.recording_dir))
+        recover = launcher.recorder_recover_command(
+            self.binaries, self.paths)
+        self.assertEqual(recover[-1], "--recover-only")
+        self.assertEqual(
+            recover[recover.index("--session-id") + 1], "42")
+        self.assertNotIn("--socket", recover)
+
+    def test_recovery_only_when_not_closed(self):
+        self.assertFalse(launcher.recording_needs_recovery(0))
+        self.assertFalse(launcher.recording_needs_recovery(3))
+        self.assertFalse(launcher.recording_needs_recovery(None))
+        self.assertTrue(launcher.recording_needs_recovery(1))
+        self.assertTrue(launcher.recording_needs_recovery(-9))
+
+    def test_verdict_complete_and_empty_and_unreadable(self):
+        report = Path("/sessions/42/recording-verification.txt")
+        complete = (
+            "  2 of 2 streams are whole\n"
+            "  result: COMPLETE (conditions 1 to 4 hold; condition 5, "
+            "the decoder, was not run)\n")
+        self.assertEqual(
+            launcher.parse_recording_summary(
+                complete, recorder_exit_status=0, report_path=report),
+            "Recording COMPLETE (conditions 1 to 4 hold; condition 5, "
+            "the decoder, was not run); 2 of 2 streams are whole. "
+            f"Report: {report}")
+        empty = "  0 of 0 streams are whole\n  result: NOT COMPLETE\n"
+        summary = launcher.parse_recording_summary(
+            empty, recorder_exit_status=0, report_path=report)
+        self.assertTrue(summary.startswith("Recording EMPTY"))
+        self.assertIn("browser may not have reached the recorder", summary)
+        # Manifest unreadable: a result line but no whole-stream line.
+        summary = launcher.parse_recording_summary(
+            "  result: NOT COMPLETE\n",
+            recorder_exit_status=1, report_path=report)
+        self.assertEqual(
+            summary, f"Recording NOT COMPLETE. Report: {report}")
+        self.assertEqual(
+            launcher.parse_recording_summary(
+                "", recorder_exit_status=None, report_path=report),
+            f"Recording NOT COMPLETE. Report: {report}")
+
+    def test_verdict_disk_full_and_restarts_suffixes(self):
+        summary = launcher.parse_recording_summary(
+            "  1 of 2 streams are whole\n  result: NOT COMPLETE\n",
+            recorder_exit_status=3, recorder_restarts=2,
+            report_path=Path("/r.txt"))
+        self.assertIn("the recorder stopped because the disk filled", summary)
+        self.assertIn("started again 2 times", summary)
+
+    def test_verifier_required_only_when_recording(self):
+        off = self.binaries.missing("off")
+        light = self.binaries.missing("light")
+        self.assertNotIn(self.binaries.recording_verify, off)
+        self.assertIn(self.binaries.recording_verify, light)
+
+    def test_shutdown_plan_brave_first_recorder_last(self):
+        plan = launcher.shutdown_plan(
+            ["broker", "artifact-receiver", "recorder", "backend", "brave"])
+        self.assertEqual(plan[0], ["brave"])
+        self.assertEqual(plan[-1], ["recorder"])
+        self.assertEqual(
+            sorted(plan[1]), ["artifact-receiver", "backend", "broker"])
+        self.assertEqual(launcher.shutdown_plan(["broker"]), [["broker"]])
+        self.assertEqual(launcher.shutdown_plan([]), [])
+
+    def test_transport_note_anchored_lines_only(self):
+        log = (
+            "[123:ERROR] REB_TRANSPORT_LOSS prefixed copy\n"
+            "REB_TRANSPORT_FLUSH delivered=10\n")
+        self.assertIn("delivered its queue", launcher.transport_note(log))
+        log += "REB_TRANSPORT_LOSS lost=3 reason=quit\n"
+        note = launcher.transport_note(log)
+        self.assertIn("could not deliver", note)
+        self.assertIn("lost=3", note)
+        self.assertEqual(launcher.transport_note("nothing\n"), "")
+
+@unittest.skipIf(sys.platform == "win32", "fake helpers speak POSIX signals")
+class FinishRecordingFakeHelpersTest(unittest.TestCase):
+    """finish_recording against fake recorder/verifier processes: the
+    drain signal, the recover-only seal after a bad exit, the reports
+    and the verdict, without Windows or a real recording."""
+
+    def _fake(self, directory, name, body):
+        path = Path(directory) / name
+        path.write_text("#!/usr/bin/env python3\n" + body)
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        return path
+
+    def _session(self, directory, recorder_body):
+        recorder = self._fake(directory, "reb-recorder", recorder_body)
+        verifier = self._fake(directory, "reb-recording-verify", (
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "open(args[args.index('--json-out') + 1], 'w').write('{}\\n')\n"
+            "print('  0 of 0 streams are whole')\n"
+            "print('  result: NOT COMPLETE')\n"))
+        session_dir = Path(directory) / "42"
+        (session_dir / "recording").mkdir(parents=True)
+        paths = launcher.SessionPaths(session_dir, 42)
+        paths.recording_browser_status.write_text("{}")
+        binaries = launcher.Binaries(
+            broker=recorder, artifact_receiver=recorder, recorder=recorder,
+            console=recorder, backend=recorder, decoder=recorder,
+            recording_verify=verifier)
+        session = launcher.Session(
+            paths=paths, binaries=binaries,
+            options=launcher.Options(recording_mode="light"))
+        return session, paths
+
+    def test_clean_drain_verifies_and_clears_browser_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, (
+                "import signal, sys, time\n"
+                "if '--recover-only' in sys.argv: sys.exit(9)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "print('Recorder listening on x', flush=True)\n"
+                "time.sleep(30)\n"))
+            child = session.start(
+                "recorder", [str(session.binaries.recorder)])
+            # Handler is installed before the listening line prints.
+            session.wait_listening(child, timeout_seconds=5)
+            summary = session.finish_recording(drain_seconds=5)
+            self.assertEqual(session.recorder_exit_status, 0)
+            self.assertTrue(summary.startswith("Recording EMPTY"))
+            self.assertTrue(paths.recording_verification_text.is_file())
+            self.assertTrue(paths.recording_verification_json.is_file())
+            self.assertFalse(paths.recording_browser_status.exists())
+            # Idempotent: a second stop does not re-verify.
+            self.assertEqual(session.finish_recording(), summary)
+
+    def test_dead_recorder_is_recovered_before_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "recovered"
+            session, paths = self._session(directory, (
+                "import pathlib, sys\n"
+                "if '--recover-only' in sys.argv:\n"
+                f"    pathlib.Path({str(marker)!r}).write_text('sealed')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(7)\n"))
+            child = session.start(
+                "recorder", [str(session.binaries.recorder)])
+            child.process.wait(timeout=5)
+            summary = session.finish_recording(drain_seconds=5)
+            self.assertEqual(session.recorder_exit_status, 7)
+            self.assertTrue(marker.is_file())
+            self.assertIn("Recording EMPTY", summary)
 
 
 if __name__ == "__main__":
