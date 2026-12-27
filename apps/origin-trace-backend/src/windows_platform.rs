@@ -1320,6 +1320,7 @@ pub(crate) struct ContainedChild {
 // job handle already carries the same guarantee.
 unsafe impl Send for ContainedChild {}
 
+#[allow(dead_code)] // Wired into `worker::run` by the next sandbox slice.
 impl ContainedChild {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
@@ -1487,7 +1488,7 @@ pub(crate) fn spawn_contained_worker(
     }
     let mut attribute_storage = vec![0u64; attribute_bytes.div_ceil(8)];
     let attribute_list = attribute_storage.as_mut_ptr().cast();
-    let mut update = |attribute: u32, value: *const core::ffi::c_void, bytes: usize| {
+    let update = |attribute: u32, value: *const core::ffi::c_void, bytes: usize| {
         // SAFETY: `attribute_list` is initialized below before any update;
         // `value` points at storage that outlives `CreateProcessW`.
         let updated = unsafe {
