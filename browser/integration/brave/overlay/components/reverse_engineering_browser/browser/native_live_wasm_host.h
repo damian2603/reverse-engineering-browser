@@ -13,11 +13,12 @@ namespace reb {
 // created and nothing listens. Called on the browser UI thread before the
 // first renderer launches, like the pausing debugger's host.
 //
-// This host serves the socket fail-closed, judged against the attachment
-// registry (native_live_wasm_registry.h): until the renderer agent
-// registers the instance the dispatch hooks are attached to, a list
-// reports the unsupported state and every action is refused `unavailable`
-// with nothing read, written or entered.
+// Each well-formed command hops to the renderer agents of the shown
+// frames, one frame at a time under the reply deadline: the agent whose
+// registry holds the instance answers for it, and until one does -- no
+// frame, no agent, no registered instance -- a list reports the
+// unsupported state and every action is refused `unavailable` with
+// nothing read, written or entered.
 [[nodiscard]] bool IsNativeLiveWasmEnabled();
 void StartNativeLiveWasmHost();
 

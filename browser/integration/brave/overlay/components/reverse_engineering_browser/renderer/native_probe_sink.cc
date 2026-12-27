@@ -5,6 +5,7 @@
 
 #include "brave/components/reverse_engineering_browser/renderer/native_probe_sink.h"
 #include "brave/components/reverse_engineering_browser/renderer/native_live_wasm_agent.h"
+#include "brave/components/reverse_engineering_browser/common/native_live_wasm_entry.h"
 #include "brave/components/reverse_engineering_browser/common/native_wasm_guest_wire.h"
 
 #include "brave/components/reverse_engineering_browser/common/native_network_request.h"
@@ -6170,10 +6171,26 @@ void NativeProbeSink::RecordNativeWasmGuest(std::uint64_t execution_context_id,
   if (state)
     state->dispatch_sequence = 0;
   // The dispatch hook names the instance it is attached to; the live-wasm
-  // agent registers that identity (entry follows separately). No agent or
-  // an ambiguous frame registers nothing and commands stay fail-closed.
-  NativeLiveWasmAgent::RegisterDispatchInstance(
-      frame_id, view.instance_id, document_token_high, document_token_low);
+  // agent registers that identity, and the module bytes beside it give
+  // the memory/exports/functions entry for the same instance. No agent
+  // or an ambiguous frame registers nothing -- the module is not even
+  // parsed -- and commands stay fail-closed. A module the entry parser
+  // refuses registers no entry, never a truncated one.
+  if (NativeLiveWasmAgent::RegisterDispatchInstance(
+          frame_id, view.instance_id, document_token_high,
+          document_token_low) &&
+      !module_bytes.empty()) {
+    try {
+      if (const auto entry = ParseNativeLiveWasmModuleEntry(module_bytes)) {
+        NativeLiveWasmAgent::RegisterInstanceEntry(
+            frame_id, view.instance_id, document_token_high,
+            document_token_low, *entry);
+      }
+    } catch (...) {
+      // Allocation failure while describing the instance registers no
+      // entry; dispatch recording itself carries on.
+    }
+  }
   if (!IsNativeWasmGuestEnabled() || module_bytes.empty() || source_url.empty() ||
       source_url.size() > kNativeArtifactMaxUrlBytes || !execution_context_id || !frame_id ||
       !(document_token_high || document_token_low))

@@ -37,8 +37,12 @@ when the owning frame is ambiguous), and the agent accepts a validated
 memory/exports/functions entry (`RegisterInstanceEntry`): with an entry a
 list returns the ready state, unknown names, out-of-bounds slices and
 signature mismatches are refused exactly, and known actions still stay
-`unavailable` with `entered: false`. What is still missing is the hook
-supplying that entry from the real instance and the agent entering it, so
+`unavailable` with `entered: false`. The hook supplies that entry
+from the real instance's module bytes (memories, exports and functions
+parsed from the module the dispatch is attached to; an oversize or
+malformed module registers no entry), and the browser host hops each
+command over Mojo to the shown frames' agents, judged again there.
+What is still missing is the agent entering the instance, so
 no memory is read or written and no function is called yet. A list therefore returns
 `availability: unsupported` and `reason: browser_command_unsupported`, with
 null budget and counters and no attachments — the same state the backend

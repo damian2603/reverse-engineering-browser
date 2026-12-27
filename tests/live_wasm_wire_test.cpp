@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "components/reverse_engineering_browser/common/native_live_wasm.h"
+#include "components/reverse_engineering_browser/common/native_live_wasm_entry.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 
 namespace {
@@ -449,6 +450,312 @@ void Registry() {
          "refused entry changes nothing");
 }
 
+// The entry read from a real module's bytes, hand-built section by
+// section the way a compiler writes them.
+void ModuleEntry() {
+  using Bytes = std::vector<std::uint8_t>;
+  const auto leb = [](Bytes& out, const std::uint64_t value) {
+    std::uint64_t rest = value;
+    do {
+      std::uint8_t byte = static_cast<std::uint8_t>(rest & 0x7f);
+      rest >>= 7;
+      if (rest != 0) {
+        byte = static_cast<std::uint8_t>(byte | 0x80);
+      }
+      out.push_back(byte);
+    } while (rest != 0);
+  };
+  const auto name = [&leb](Bytes& out, const std::string_view text) {
+    leb(out, text.size());
+    for (const char character : text) {
+      out.push_back(static_cast<std::uint8_t>(character));
+    }
+  };
+  const auto section = [&leb](const std::uint8_t id, const Bytes& payload) {
+    Bytes out{id};
+    leb(out, payload.size());
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+  };
+  const auto module_of = [](const std::vector<Bytes>& sections) {
+    Bytes out{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+    for (const Bytes& part : sections) {
+      out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+  };
+  const auto refused = [](const Bytes& module, const std::string_view why) {
+    Expect(!reb::ParseNativeLiveWasmModuleEntry(module).has_value(), why);
+  };
+  // One type, () -> (), for the modules that need a function and no more.
+  const Bytes type_void = section(1, Bytes{1, 0x60, 0, 0});
+
+  // A module with an imported function, memory, table and global, a
+  // defined function and a shared defined memory, and exports of every
+  // kind. Only the function and memory exports are listed.
+  Bytes types{2, 0x60, 2, 0x7f, 0x7e, 1, 0x7d, 0x60, 0, 0};
+  Bytes imports{4};
+  name(imports, "env");
+  name(imports, "imp");
+  imports.insert(imports.end(), {0, 1});  // function, type 1
+  name(imports, "env");
+  name(imports, "imem");
+  imports.insert(imports.end(), {2, 1, 1, 2});  // memory, 1..2 pages
+  name(imports, "env");
+  name(imports, "t");
+  imports.insert(imports.end(), {1, 0x70, 0, 1});  // table, funcref, min 1
+  name(imports, "env");
+  name(imports, "g");
+  imports.insert(imports.end(), {3, 0x7f, 0});  // global, i32 constant
+  Bytes exports{7};
+  const auto add_export = [&name](Bytes& out, const std::string_view text,
+                                  const std::uint8_t kind,
+                                  const std::uint8_t target) {
+    name(out, text);
+    out.push_back(kind);
+    out.push_back(target);
+  };
+  add_export(exports, "run", 0, 1);
+  add_export(exports, "imp", 0, 0);
+  add_export(exports, "memory", 2, 1);
+  add_export(exports, "imem", 2, 0);
+  add_export(exports, "run2", 0, 1);
+  add_export(exports, "t", 1, 0);
+  add_export(exports, "g", 3, 0);
+  Bytes custom;
+  name(custom, "name");
+  custom.insert(custom.end(), {1, 2, 3});
+  const Bytes valid = module_of({section(0, custom), section(1, types),
+                                 section(2, imports), section(3, Bytes{1, 0}),
+                                 section(5, Bytes{1, 3, 2, 2}),
+                                 section(7, exports), section(0, custom)});
+  const auto entry = reb::ParseNativeLiveWasmModuleEntry(valid);
+  Expect(entry.has_value(), "a real module's bytes parse into an entry");
+  if (entry.has_value()) {
+    Expect(entry->attachment.instance_id == 0 &&
+               entry->attachment.document_epoch == 0,
+           "parsing names no instance or epoch");
+    Expect(entry->functions.size() == 2 && entry->functions[0].index == 0 &&
+               entry->functions[0].params.empty() &&
+               entry->functions[0].export_name == "imp" &&
+               entry->functions[1].index == 1 &&
+               entry->functions[1].params ==
+                   std::vector<std::uint8_t>({1, 2}) &&
+               entry->functions[1].results == std::vector<std::uint8_t>({3}) &&
+               entry->functions[1].export_name == "run",
+           "imported and defined functions with signatures and first export");
+    Expect(entry->exports.size() == 5 && entry->exports[0].name == "run" &&
+               !entry->exports[0].is_memory &&
+               entry->exports[0].params == std::vector<std::uint8_t>({1, 2}) &&
+               entry->exports[0].results == std::vector<std::uint8_t>({3}) &&
+               entry->exports[2].name == "memory" &&
+               entry->exports[2].is_memory &&
+               entry->exports[4].name == "run2",
+           "function and memory exports listed, table and global not");
+    Expect(entry->memories.size() == 2 &&
+               entry->memories[0].name == "memory" &&
+               entry->memories[0].byte_length == 131072 &&
+               entry->memories[0].shared &&
+               entry->memories[1].name == "imem" &&
+               entry->memories[1].byte_length == 65536 &&
+               !entry->memories[1].shared,
+           "exported memories at initial pages times 65536, shared flagged");
+    reb::NativeLiveWasmEntry named = *entry;
+    named.attachment = {kInstance, kHigh, kLow, kEpoch};
+    Expect(reb::IsValidNativeLiveWasmEntry(named),
+           "the parsed entry is one the registry accepts once named");
+  }
+
+  // The empty module is an instance with nothing to list, and a memory
+  // exported under two names is listed under both.
+  const auto empty = reb::ParseNativeLiveWasmModuleEntry(module_of({}));
+  Expect(empty.has_value() && empty->functions.empty() &&
+             empty->memories.empty() && empty->exports.empty(),
+         "a header alone is an empty entry");
+  Bytes alias_exports{2};
+  add_export(alias_exports, "a", 2, 0);
+  add_export(alias_exports, "b", 2, 0);
+  const auto alias = reb::ParseNativeLiveWasmModuleEntry(module_of(
+      {section(5, Bytes{1, 5, 1, 1}), section(7, alias_exports)}));
+  Expect(alias.has_value() && alias->memories.size() == 2 &&
+             alias->memories[0].byte_length == 65536 &&
+             alias->memories[1].name == "b",
+         "a 64-bit memory exported under two names lists both");
+  // A non-numeric signature no listed function uses refuses nothing.
+  const auto unused = reb::ParseNativeLiveWasmModuleEntry(module_of(
+      {section(1, Bytes{2, 0x60, 1, 0x7b, 0, 0x60, 0, 0}),
+       section(3, Bytes{1, 1})}));
+  Expect(unused.has_value() && unused->functions.size() == 1,
+         "an unreferenced v128 signature is not a listed function");
+
+  // Malformed modules refuse whole.
+  Bytes broken = module_of({type_void});
+  broken[1] = 0x62;
+  refused(broken, "another format's magic");
+  broken = module_of({type_void});
+  broken[4] = 2;
+  refused(broken, "another module version");
+  broken = module_of({type_void});
+  broken.pop_back();
+  refused(broken, "a section cut short");
+  refused(module_of({Bytes{1, 100, 0}}), "a section past the module's end");
+  refused(module_of({Bytes{1, 0xff, 0xff, 0xff, 0xff, 0x7f}}),
+          "a section size that does not fit in 32 bits");
+  refused(module_of({Bytes{1, 0x80}}), "a LEB128 that never ends");
+  refused(module_of({section(14, Bytes{})}), "a section id past the last");
+  refused(module_of({type_void, section(5, Bytes{1, 0, 1}),
+                     section(3, Bytes{1, 0})}),
+          "sections out of order");
+  refused(module_of({type_void, type_void}), "a section twice");
+  refused(module_of({section(1, Bytes{1, 0x5f, 0})}),
+          "a struct type where a function type belongs");
+  refused(module_of({section(1, Bytes{1, 0x60, 0, 0, 0})}),
+          "a trailing byte inside the type section");
+  refused(module_of({type_void, section(3, Bytes{1, 1})}),
+          "a defined function of a type that does not exist");
+  Bytes bad_import{1};
+  name(bad_import, "env");
+  name(bad_import, "f");
+  bad_import.insert(bad_import.end(), {0, 3});
+  refused(module_of({type_void, section(2, bad_import)}),
+          "an imported function of a type that does not exist");
+  bad_import.back() = 0;
+  bad_import[bad_import.size() - 2] = 9;
+  refused(module_of({type_void, section(2, bad_import)}),
+          "an import kind past the last");
+  refused(module_of({section(5, Bytes{1, 2, 1})}),
+          "a shared memory with no maximum");
+  refused(module_of({section(5, Bytes{1, 1, 2, 1})}),
+          "a memory whose maximum is under its minimum");
+  refused(module_of({section(5, Bytes{1, 1, 1, 0x81, 0x80, 0x04})}),
+          "a 32-bit memory declaring past 65536 pages");
+  refused(module_of({section(0, Bytes{5, 'a'})}),
+          "a custom section whose name runs past its end");
+  Bytes bad_table{1};
+  name(bad_table, "env");
+  name(bad_table, "t");
+  bad_table.insert(bad_table.end(), {1, 0x7b, 0, 1});
+  refused(module_of({section(2, bad_table)}),
+          "a table of v128 is no table");
+  // A tag import is not listed: a long parameter list is its own
+  // business, a result is malformed.
+  Bytes tag_types{2, 0x60, 17};
+  tag_types.insert(tag_types.end(), 17, 0x7f);
+  tag_types.insert(tag_types.end(), {0, 0x60, 0, 0});
+  Bytes tag_import{1};
+  name(tag_import, "env");
+  name(tag_import, "e");
+  tag_import.insert(tag_import.end(), {4, 0, 0});
+  Expect(reb::ParseNativeLiveWasmModuleEntry(module_of(
+             {section(1, tag_types), section(2, tag_import),
+              section(3, Bytes{1, 1})}))
+             .has_value(),
+         "a tag with 17 parameters lists no function and refuses none");
+  Bytes tag_result_types{1, 0x60, 0, 1, 0x7f};
+  refused(module_of({section(1, tag_result_types), section(2, tag_import)}),
+          "a tag whose signature returns a value");
+  const auto export_module = [&section, &module_of, &type_void](
+                                 const Bytes& payload) {
+    return module_of({type_void, section(3, Bytes{1, 0}),
+                      section(5, Bytes{1, 0, 1}), section(7, payload)});
+  };
+  Bytes payload{1};
+  add_export(payload, "f", 0, 1);
+  refused(export_module(payload), "an export of a function that does not exist");
+  payload = Bytes{1};
+  add_export(payload, "m", 2, 1);
+  refused(export_module(payload), "an export of a memory that does not exist");
+  payload = Bytes{1};
+  add_export(payload, "t", 1, 0);
+  refused(export_module(payload), "an export of a table that does not exist");
+  payload = Bytes{2};
+  add_export(payload, "x", 0, 0);
+  add_export(payload, "x", 2, 0);
+  refused(export_module(payload), "two exports under one name");
+  payload = Bytes{1, 1, 0xff, 0, 0};
+  refused(export_module(payload), "an export name that is not UTF-8");
+  payload = Bytes{1};
+  add_export(payload, "", 0, 0);
+  refused(export_module(payload), "an empty export name");
+  payload = Bytes{1};
+  add_export(payload, std::string(65, 'a'), 0, 0);
+  refused(export_module(payload), "an export name past the name limit");
+  refused(export_module(Bytes{1, 10, 'a'}),
+          "an export name past the section's end");
+  // A listed signature the contract cannot name, however it is spelled.
+  refused(module_of({section(1, Bytes{1, 0x60, 1, 0x7b, 0}),
+                     section(3, Bytes{1, 0})}),
+          "a v128 parameter on a listed function");
+  refused(module_of({section(1, Bytes{1, 0x60, 0, 1, 0x70}),
+                     section(3, Bytes{1, 0})}),
+          "a funcref result on a listed function");
+  refused(module_of({section(1, Bytes{1, 0x60, 1, 0x64, 0x70, 0}),
+                     section(3, Bytes{1, 0})}),
+          "a ref parameter on a listed function");
+  Bytes long_signature{1, 0x60, 17};
+  long_signature.insert(long_signature.end(), 17, 0x7f);
+  long_signature.push_back(0);
+  refused(module_of({section(1, long_signature), section(3, Bytes{1, 0})}),
+          "a signature past the argument limit, never clipped");
+
+  // The contract bounds refuse past them and hold at them.
+  const auto functions_module = [&leb, &section, &module_of,
+                                 &type_void](const std::uint64_t count) {
+    Bytes body;
+    leb(body, count);
+    body.insert(body.end(), static_cast<std::size_t>(count), 0);
+    return module_of({type_void, section(3, body)});
+  };
+  const auto at_functions = reb::ParseNativeLiveWasmModuleEntry(
+      functions_module(64));
+  Expect(at_functions.has_value() && at_functions->functions.size() == 64,
+         "64 functions list whole");
+  refused(functions_module(65), "65 functions refuse, never truncated to 64");
+  const auto memories_module = [&leb, &section,
+                                &module_of](const std::uint64_t count) {
+    Bytes body;
+    leb(body, count);
+    for (std::uint64_t index = 0; index < count; ++index) {
+      body.insert(body.end(), {0, 0});
+    }
+    return module_of({section(5, body)});
+  };
+  Expect(reb::ParseNativeLiveWasmModuleEntry(memories_module(16)).has_value(),
+         "16 memories parse");
+  refused(memories_module(17), "17 memories refuse, never truncated to 16");
+  Bytes memory_export{1};
+  add_export(memory_export, "memory", 2, 0);
+  const auto at_memory = reb::ParseNativeLiveWasmModuleEntry(
+      module_of({section(5, Bytes{1, 0, 16}), section(7, memory_export)}));
+  Expect(at_memory.has_value() && at_memory->memories.size() == 1 &&
+             at_memory->memories[0].byte_length == 1048576,
+         "a 16-page memory is the 1 MiB bound itself");
+  refused(module_of({section(5, Bytes{1, 0, 17}), section(7, memory_export)}),
+          "a 17-page memory is past 1 MiB");
+  Bytes big_import{1};
+  name(big_import, "env");
+  name(big_import, "m");
+  big_import.insert(big_import.end(), {2, 0, 17});
+  refused(module_of({section(2, big_import)}),
+          "an imported 17-page memory is past 1 MiB too");
+  const auto exports_module = [&leb, &name, &section, &module_of, &type_void](
+                                  const std::uint64_t count) {
+    Bytes body;
+    leb(body, count);
+    for (std::uint64_t index = 0; index < count; ++index) {
+      name(body, "f" + std::to_string(index));
+      body.insert(body.end(), {0, 0});
+    }
+    return module_of(
+        {type_void, section(3, Bytes{1, 0}), section(7, body)});
+  };
+  const auto at_exports =
+      reb::ParseNativeLiveWasmModuleEntry(exports_module(128));
+  Expect(at_exports.has_value() && at_exports->exports.size() == 128,
+         "128 exports list whole");
+  refused(exports_module(129), "129 exports refuse, never truncated to 128");
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +764,7 @@ int main() {
   Answers();
   ReplyBytes();
   Registry();
+  ModuleEntry();
   if (failures != 0) {
     std::cerr << failures << " live wasm wire checks failed\n";
     return 1;

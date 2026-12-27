@@ -57,6 +57,7 @@ source_set("debugger_pause_protocol") {
 source_set("live_wasm_protocol") {
   sources = [
     "common/native_live_wasm.h",
+    "common/native_live_wasm_entry.h",
     "common/native_live_wasm_registry.h",
   ]
 }

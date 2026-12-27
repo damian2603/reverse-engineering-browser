@@ -89,14 +89,21 @@ bool NativeLiveWasmAgent::RegisterDispatchInstance(
 
 bool NativeLiveWasmAgent::RegisterInstanceEntry(
     const std::uint64_t frame_id,
+    const std::uint64_t instance_id,
+    const std::uint64_t document_token_high,
+    const std::uint64_t document_token_low,
     const NativeLiveWasmEntry& entry) {
   const std::lock_guard<std::mutex> lock(AgentsMutex());
   (void)frame_id;
-  if (Agents().size() != 1 ||
-      entry.attachment.document_epoch != Agents().begin()->second->document_epoch_) {
+  if (Agents().size() != 1) {
     return false;
   }
-  return Agents().begin()->second->registry_.RegisterEntry(entry);
+  NativeLiveWasmAgent* agent = Agents().begin()->second;
+  NativeLiveWasmEntry named = entry;
+  named.attachment = NativeLiveWasmAttachment{
+      instance_id, document_token_high, document_token_low,
+      agent->document_epoch_};
+  return agent->registry_.RegisterEntry(named);
 }
 
 NativeLiveWasmAgent::NativeLiveWasmAgent(content::RenderFrame* frame)

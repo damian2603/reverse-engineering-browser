@@ -27,6 +27,7 @@ on:
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_console_io.cc"
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_live_wasm.h"
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_live_wasm_registry.h"
+      - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_live_wasm_entry.h"
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_local_ipc_name.h"
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_local_ipc_server.h"
       - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_recording_protocol.h"

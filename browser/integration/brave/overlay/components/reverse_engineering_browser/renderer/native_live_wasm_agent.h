@@ -42,8 +42,15 @@ class NativeLiveWasmAgent final : public content::RenderFrameObserver,
                                        std::uint64_t instance_id,
                                        std::uint64_t document_token_high,
                                        std::uint64_t document_token_low);
-  // The memory/exports/functions entry for the attached instance.
+  // The memory/exports/functions entry for the attached instance. The
+  // caller names the instance it parsed the entry from; the entry's own
+  // attachment is ignored and the agent fills the identity and its
+  // document epoch, so a parsed entry can never name another document.
+  // False when no agent owns the frame, as above.
   static bool RegisterInstanceEntry(std::uint64_t frame_id,
+                                    std::uint64_t instance_id,
+                                    std::uint64_t document_token_high,
+                                    std::uint64_t document_token_low,
                                     const NativeLiveWasmEntry& entry);
 
  private:
