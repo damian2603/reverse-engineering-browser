@@ -40,7 +40,7 @@ impl Parts {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.state().kept.is_empty()
     }
