@@ -11,7 +11,8 @@ mod launch;
 mod machines;
 mod recipe;
 mod session;
-#[cfg(test)]
+// Uses Unix symlinks, POSIX signals, and kill(pid, 0) against a Python helper.
+#[cfg(all(test, unix))]
 mod tests;
 
 use crate::{
@@ -23,10 +24,13 @@ use crate::{
     },
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,12 +45,26 @@ const MOST_REPORT: u64 = 16 << 20;
 
 /// Opens a file of a replay's folder. The program that wrote it ran recorded code,
 /// so a link or a pipe in its place is not followed.
+#[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(flags)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_platform::open_regular_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }

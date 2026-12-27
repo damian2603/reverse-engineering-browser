@@ -222,10 +222,22 @@ fn no_tool_below_full_returns_planted_content_in_any_form() {
     let answers = walk(&mut mcp, &planted, |_| true);
     let leaks = leaks(&answers);
     assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    #[cfg(unix)]
+    let platform_fail_closed: [&str; 0] = [];
+    #[cfg(not(unix))]
+    let platform_fail_closed = [
+        // Requires Windows AppContainer/WFP network sandbox (js_worker_alloc::contain()).
+        "get_source_format",
+        // Safe evidence package export is fail-closed on Windows pending evidence_guard.hpp alignment.
+        "export_evidence_package",
+        "validate_evidence_package",
+        "compare_evidence_packages",
+    ];
     let excused = NO_ANSWER_HERE
         .map(|(name, _)| name)
         .into_iter()
         .chain(PARSE_SCRIPTS)
+        .chain(platform_fail_closed)
         .collect::<Vec<_>>();
     let silent = silent(&answers, &excused);
     assert!(silent.is_empty(), "never answered: {silent:#?}");
@@ -254,7 +266,18 @@ fn content_only_when_allowed(server: &Server, planted: &Planted, tools: &[&str])
 fn stored_content_is_returned_only_when_content_is_allowed() {
     let server = Server::start();
     let planted = plant(&server);
-    content_only_when_allowed(&server, &planted, &HOLD_CONTENT);
+    let tools: Vec<&str> = HOLD_CONTENT
+        .into_iter()
+        // Requires Windows AppContainer/WFP network sandbox (js_worker_alloc::contain()).
+        .filter(|tool| {
+            cfg!(unix)
+                || !matches!(
+                    *tool,
+                    "get_source_format" | "get_vm_analysis" | "get_vm_opcode_workspace"
+                )
+        })
+        .collect();
+    content_only_when_allowed(&server, &planted, &tools);
 }
 
 #[test]

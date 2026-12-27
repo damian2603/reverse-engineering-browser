@@ -36,10 +36,39 @@ impl Stamp {
         }
         #[cfg(not(unix))]
         {
+            let nanos = |time: std::io::Result<std::time::SystemTime>| {
+                time.ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+            };
+            let modified = nanos(metadata.modified());
+            let changed = nanos(metadata.created()).max(modified);
             Self {
                 bytes: metadata.len(),
-                ..Self::default()
+                inode: 0,
+                modified,
+                changed,
             }
+        }
+    }
+
+    /// Reads a stamp from an open handle, using NTFS `ChangeTime` on Windows so
+    /// same-tick in-place rewrites are detected without relying on `mtime`.
+    pub fn of_file(file: &std::fs::File, metadata: &Metadata) -> Self {
+        #[cfg(windows)]
+        {
+            let mut stamp = Self::of(metadata);
+            if let Some(changed) = crate::windows_platform::file_change_time(file)
+                && let Ok(d) = changed.duration_since(std::time::UNIX_EPOCH)
+            {
+                stamp.changed = d.as_nanos().min(i64::MAX as u128) as i64;
+            }
+            stamp
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            Self::of(metadata)
         }
     }
 

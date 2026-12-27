@@ -662,6 +662,7 @@ async fn a_redirect_of_a_service_worker_names_where_it_went() {
 }
 
 /// The memory of the backend in megabytes.
+#[cfg(unix)]
 fn resident(server: &Server) -> u64 {
     let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &server.child.id().to_string()])
@@ -669,6 +670,18 @@ fn resident(server: &Server) -> u64 {
         .unwrap();
     let kilobytes = String::from_utf8(output.stdout).unwrap();
     kilobytes.trim().parse::<u64>().unwrap() / 1024
+}
+
+/// The memory of the backend in megabytes.
+#[cfg(windows)]
+fn resident(server: &Server) -> u64 {
+    let command = format!("(Get-Process -Id {}).WorkingSet64", server.child.id());
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &command])
+        .output()
+        .unwrap();
+    let bytes = String::from_utf8(output.stdout).unwrap();
+    bytes.trim().parse::<u64>().unwrap() / (1024 * 1024)
 }
 
 /// Two exports at once, each in the middle of a body of 64 MB, hold a piece of

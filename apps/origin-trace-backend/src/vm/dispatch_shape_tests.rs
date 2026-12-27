@@ -1,6 +1,7 @@
 //! Tests for the dispatch-shape classification the analysis records: the
 //! checked-in fixtures, the classification contract, and trace and site-order
 //! invariants for JavaScript and Wasm.
+#[cfg(unix)]
 use super::artifact::analyze;
 use super::*;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ fn sources() -> Vec<PathBuf> {
     sources
 }
 
+#[cfg(unix)]
 fn classify(name: &str) -> Value {
     let bytes = std::fs::read(fixtures().join(name)).unwrap();
     let kind = if name.ends_with(".js") {
@@ -66,6 +68,8 @@ fn write_dispatch_shape_fixtures() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn dispatch_shape_fixtures_classify_as_expected() {
     let expected: Value =
@@ -140,6 +144,8 @@ fn dispatch_shape_fixtures_classify_as_expected() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// The native JavaScript dispatch probe anchors a switch at its keyword
 /// and an indexed call at the `[` of its callee's computed member, found
 /// from the AST. An aliased call is anchored at the read its temporary holds.
@@ -278,6 +284,8 @@ fn field_state_machine_loops_are_not_interpreter_candidates() {
     assert_eq!(site["role"], "other");
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn javascript_saved_positions_must_advance_to_repeat() {
     let classify = |source: &str| {
@@ -425,6 +433,8 @@ fn wasm_fetch_helpers_and_threaded_cycles_classify_structurally() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// JavaScript threaded dispatch: a self call tied to a table whose
 /// handlers return a cursor fetch, and handlers that dispatch their own
 /// table again, directly or through a shared helper, are threaded

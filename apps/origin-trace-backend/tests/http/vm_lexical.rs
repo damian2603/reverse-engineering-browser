@@ -1,10 +1,15 @@
 //! Lexical VM scoring: comments, strings and templates, UTF-8 coordinates,
 //! dispatch families and region failures.
+#[cfg(unix)]
 use crate::support::{Server, assert_contract_response};
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::process::Command;
 
+#[cfg(unix)]
 fn put_vm_lexical_sources(server: &Server, sources: &[String]) -> Vec<Value> {
     let artifacts = sources
         .iter()
@@ -25,6 +30,8 @@ fn put_vm_lexical_sources(server: &Server, sources: &[String]) -> Vec<Value> {
     artifacts
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_lexical_scoring_ignores_comments_strings_and_raw_templates() {
     let server = Server::start().await;
@@ -61,6 +68,8 @@ async fn vm_lexical_scoring_ignores_comments_strings_and_raw_templates() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_lexical_scoring_preserves_positive_evidence_and_utf8_coordinates() {
     let server = Server::start().await;
@@ -127,6 +136,8 @@ async fn vm_lexical_scoring_preserves_positive_evidence_and_utf8_coordinates() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_lexical_scoring_retains_dispatch_families_and_original_artifacts() {
     let server = Server::start().await;
@@ -306,6 +317,8 @@ async fn vm_lexical_scoring_retains_dispatch_families_and_original_artifacts() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn vm_lexical_scoring_preserves_region_failures_and_limits() {
     let server = Server::start().await;

@@ -8,10 +8,10 @@ use super::{
     session::{ConsoleDir, Session},
 };
 use crate::{error::Result, worker};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    ffi::CString,
     io::Write,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -122,10 +122,39 @@ impl Inner {
         // Capture paths can exceed sockaddr_un.sun_path, especially beneath
         // macOS Application Support. Publish the binding there, but keep the
         // authenticated socket and token in a short, privately owned directory.
+        #[cfg(unix)]
         let transport = match tempfile::Builder::new()
             .prefix("reb-console-live.")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
+        {
+            Ok(directory) => directory,
+            Err(_) => {
+                write_absent(&directory);
+                return;
+            }
+        };
+        #[cfg(windows)]
+        let transport = match tempfile::Builder::new()
+            .prefix("reb-console-live.")
+            .tempdir_in(std::env::temp_dir())
+        {
+            Ok(dir) => {
+                if crate::windows_platform::set_private_security(dir.path()).is_err() {
+                    write_absent(&directory);
+                    return;
+                }
+                dir
+            }
+            Err(_) => {
+                write_absent(&directory);
+                return;
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let transport = match tempfile::Builder::new()
+            .prefix("reb-console-live.")
+            .tempdir()
         {
             Ok(directory) => directory,
             Err(_) => {
@@ -202,17 +231,39 @@ pub(super) fn lost_message(why: &str) -> String {
 }
 
 fn private_directory(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
-        return false;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+            return false;
+        }
+        let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        let mut info = unsafe { std::mem::zeroed::<libc::stat>() };
+        unsafe { libc::lstat(path.as_ptr(), &mut info) == 0 && info.st_uid == libc::geteuid() }
     }
-    let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    let mut info = unsafe { std::mem::zeroed::<libc::stat>() };
-    unsafe { libc::lstat(path.as_ptr(), &mut info) == 0 && info.st_uid == libc::geteuid() }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let Ok(dir) = crate::windows_platform::open_dir_nofollow(path) else {
+            return false;
+        };
+        let Ok(info) = crate::windows_platform::handle_info(&dir) else {
+            return false;
+        };
+        info.is_dir()
+            && !info.is_reparse_point()
+            && crate::windows_platform::validate_handle_security(dir.as_raw_handle(), false, true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn write_absent(directory: &Path) {
@@ -220,20 +271,36 @@ fn write_absent(directory: &Path) {
     if path.exists() {
         return;
     }
+    #[cfg(unix)]
     let _ = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .open(path);
+    #[cfg(windows)]
+    let _ = crate::windows_platform::create_new_private_file(&path, false);
+    #[cfg(not(any(unix, windows)))]
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
         .open(path);
 }
 
 fn write_binding(directory: &Path, bridge: &BridgeProcess) -> Result<()> {
     let temporary = directory.join(format!("binding.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temporary);
+    #[cfg(unix)]
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .open(&temporary)?;
+    #[cfg(windows)]
+    let mut file = crate::windows_platform::create_new_private_file(&temporary, false)?;
+    #[cfg(not(any(unix, windows)))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
         .open(&temporary)?;
     file.write_all(
         format!(
@@ -245,16 +312,28 @@ fn write_binding(directory: &Path, bridge: &BridgeProcess) -> Result<()> {
         .as_bytes(),
     )?;
     file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    crate::windows_platform::replace_file(&temporary, &directory.join("binding"))?;
+    #[cfg(not(windows))]
     std::fs::rename(temporary, directory.join("binding"))?;
     Ok(())
 }
 
 async fn wait_for_socket(path: &Path) -> bool {
-    for _ in 0..100 {
-        if std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket()) {
-            return true;
+    #[cfg(unix)]
+    {
+        for _ in 0..100 {
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        false
     }
-    false
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }

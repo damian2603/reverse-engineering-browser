@@ -1,8 +1,10 @@
 //! Cooperative workspace transaction lock. The stable sidecar is never renamed
 //! or removed; locking the atomically replaced data file would split ownership.
+#[cfg(not(windows))]
+use crate::error::Code;
 use crate::{
     durable,
-    error::{Code, Error, Result},
+    error::{Error, Result},
 };
 use std::path::Path;
 
@@ -371,14 +373,227 @@ mod unix {
 }
 #[cfg(unix)]
 pub use unix::Lease;
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::windows_platform;
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::windows::io::AsRawHandle,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use unicode_casefold::UnicodeCaseFold;
+
+    const SUFFIX: &str = ".reb-workspace-lock-v1";
+    static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    fn admit_sidecar<T>(mut open: impl FnMut(bool) -> std::io::Result<T>) -> std::io::Result<T> {
+        match open(false) {
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => match open(true) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => open(false),
+                result => result,
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    fn regular_owned(file: &File, label: &str) -> Result<windows_platform::HandleInfo> {
+        let info = windows_platform::handle_info(file)?;
+        if !info.is_regular()
+            || info.links != 1
+            || !windows_platform::validate_handle_security(file.as_raw_handle(), false, true)
+        {
+            return Err(Error::bad(format!(
+                "{label} must be a user-owned regular file with one link and no untrusted write access"
+            )));
+        }
+        Ok(info)
+    }
+
+    pub struct Lease {
+        parent: PathBuf,
+        target: PathBuf,
+        lock: File,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let _ = windows_platform::unlock(&self.lock);
+        }
+    }
+
+    impl Lease {
+        pub fn acquire(path: &Path) -> Result<Self> {
+            let filename = path
+                .file_name()
+                .ok_or_else(|| Error::bad("Workspace path must name a file"))?;
+            let filename_str = filename
+                .to_str()
+                .ok_or_else(|| Error::bad("Workspace filename must be valid UTF-8"))?;
+            if !windows_platform::is_safe_entry_name(filename_str) {
+                return Err(Error::bad(
+                    "Workspace path uses a name that is not valid on Windows",
+                ));
+            }
+            let folded = filename_str.case_fold().collect::<String>();
+            if folded.ends_with(SUFFIX) || folded.starts_with(".reb-workspace-") {
+                return Err(Error::bad(
+                    "Workspace path uses a reserved writer-lock or temporary filename",
+                ));
+            }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            windows_platform::create_dir_all_private(parent)
+                .map_err(|error| durable::refused(parent, "written", error))?;
+            let directory = windows_platform::open_dir_nofollow(parent)
+                .map_err(|error| durable::refused(parent, "written", error))?;
+            let dir_info = windows_platform::handle_info(&directory)?;
+            if !dir_info.is_dir()
+                || dir_info.is_reparse_point()
+                || !windows_platform::validate_handle_security(
+                    directory.as_raw_handle(),
+                    false,
+                    true,
+                )
+            {
+                return Err(Error::bad(
+                    "Workspace directory must be a non-reparse directory owned by the user or trusted administrator with no untrusted write access",
+                ));
+            }
+            let lock_path = parent.join(format!("{filename_str}{SUFFIX}"));
+            let lock = admit_sidecar(|create| {
+                if create {
+                    windows_platform::create_new_private_file(&lock_path, true)
+                } else {
+                    windows_platform::open_file_nofollow(&lock_path, true)
+                }
+            })
+            .map_err(|error| {
+                Error::bad(format!(
+                    "Workspace writer lock could not be opened safely: {error}"
+                ))
+            })?;
+            let lock_info = windows_platform::handle_info(&lock)?;
+            if !lock_info.is_regular()
+                || lock_info.links != 1
+                || lock_info.size != 0
+                || !windows_platform::validate_handle_security(lock.as_raw_handle(), true, true)
+            {
+                return Err(Error::bad(
+                    "Workspace writer lock must be an empty user-owned regular file with one link and private permissions",
+                ));
+            }
+            if let Err(error) = windows_platform::try_lock_exclusive(&lock) {
+                if windows_platform::is_lock_contention(&error) {
+                    return Err(Error::conflict(
+                        "Workspace is busy saving in another window or process; reload before saving again",
+                    ));
+                }
+                return Err(Error::storage(format!(
+                    "Workspace writer lock could not be acquired: {error}. Keep the workspace on a local disk, then repeat the call."
+                )));
+            }
+            // Re-verify the lock pathname still names the exact locked file.
+            let verify = windows_platform::open_file_nofollow(&lock_path, false)
+                .map_err(|_| Error::bad("Workspace writer lock changed while being acquired"))?;
+            let verify_info = windows_platform::handle_info(&verify)
+                .map_err(|_| Error::bad("Workspace writer lock changed while being acquired"))?;
+            if verify_info.volume != lock_info.volume
+                || verify_info.file_index != lock_info.file_index
+                || !verify_info.is_regular()
+                || verify_info.links != 1
+                || verify_info.size != 0
+                || !windows_platform::validate_handle_security(verify.as_raw_handle(), true, true)
+            {
+                return Err(Error::bad(
+                    "Workspace writer lock changed while being acquired",
+                ));
+            }
+            Ok(Self {
+                parent: parent.to_path_buf(),
+                target: parent.join(filename_str),
+                lock,
+            })
+        }
+
+        pub fn read(&self, maximum: usize) -> Result<Option<Vec<u8>>> {
+            let file = match windows_platform::open_file_nofollow(&self.target, false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(Error::bad("Workspace store must be a regular file")),
+            };
+            regular_owned(&file, "Workspace store")?;
+            let mut bytes = Vec::new();
+            file.take((maximum as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > maximum {
+                return Err(Error::bad("Store exceeds its byte limit"));
+            }
+            Ok(Some(bytes))
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> Result<()> {
+            let failed = |error: std::io::Error| durable::refused(&self.target, "written", error);
+            let (temp_path, mut temporary) = (0..64)
+                .find_map(|_| {
+                    let sequence = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+                    let path = self.parent.join(format!(
+                        ".reb-workspace-{}-{sequence}.tmp",
+                        std::process::id()
+                    ));
+                    match windows_platform::create_new_private_file(&path, false) {
+                        Ok(file) => Some(Ok((path, file))),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(error) => Some(Err(failed(error))),
+                    }
+                })
+                .unwrap_or_else(|| {
+                    Err(Error::new(500, "Workspace temporary-file limit reached"))
+                })?;
+            let mut renamed = false;
+            let result = (|| {
+                let temp_info = windows_platform::handle_info(&temporary).map_err(failed)?;
+                if let Ok(existing) = windows_platform::open_file_nofollow(&self.target, false)
+                    && let Ok(existing_info) = windows_platform::handle_info(&existing)
+                    && existing_info.volume == temp_info.volume
+                    && existing_info.file_index == temp_info.file_index
+                {
+                    return Err(Error::bad(
+                        "Workspace filename aliases the reserved temporary namespace",
+                    ));
+                }
+                temporary
+                    .write_all(bytes)
+                    .and_then(|()| temporary.sync_all())
+                    .map_err(failed)?;
+                // Close handle before MoveFileExW on Windows.
+                drop(temporary);
+                windows_platform::replace_file(&temp_path, &self.target).map_err(failed)?;
+                renamed = true;
+                Ok(())
+            })();
+            if !renamed {
+                let _ = std::fs::remove_file(&temp_path);
+            }
+            result
+        }
+    }
+}
+#[cfg(windows)]
+pub use windows::Lease;
+#[cfg(not(any(unix, windows)))]
 pub struct Lease;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Lease {
     pub fn acquire(_: &Path) -> Result<Self> {
         Err(Error::new(
             503,
-            "Cooperative workspace saves require a supported local Unix filesystem",
+            "Cooperative workspace saves require a supported local filesystem",
         )
         .with_code(Code::DependencyUnavailable))
     }

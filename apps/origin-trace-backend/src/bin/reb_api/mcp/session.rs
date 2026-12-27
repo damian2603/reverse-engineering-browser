@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use super::arguments::{accepted, refusal};
 use super::compact;
+#[cfg(unix)]
 use super::results::tool_message;
 use super::schema::client_schema;
 use origin_trace_backend::home_path::shown;
@@ -144,6 +145,7 @@ pub(super) enum Over {
 pub(super) enum After {
     /// On what that session stored. `home` says it came from another session, to
     /// which it can go back.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Reading { home: bool },
     /// Back on the session it was opened on.
     Home,

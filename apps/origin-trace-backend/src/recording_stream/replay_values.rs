@@ -9,10 +9,13 @@
 use super::error::{Reason, Result, StreamError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::Instant,
 };
@@ -145,11 +148,26 @@ pub enum Found {
     Values(Values),
 }
 
+#[cfg(unix)]
 fn open_file(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is no regular file"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    crate::windows_platform::open_regular_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().read(true).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("it is no regular file"));
     }

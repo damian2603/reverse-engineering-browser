@@ -67,11 +67,18 @@ pub(super) const NONCE_FALLBACK: &str = "hashed_fallback";
 /// counter: still 24 digits and unrelated to the run's inputs, though not
 /// cryptographic. The source is returned so the record can say which.
 pub(super) fn nonce() -> (String, &'static str) {
-    use std::io::Read as _;
     let mut bytes = [0u8; 12];
-    let read = std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
-        .is_ok();
+    #[cfg(unix)]
+    let read = {
+        use std::io::Read as _;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut bytes))
+            .is_ok()
+    };
+    #[cfg(windows)]
+    let read = crate::windows_platform::random_bytes(&mut bytes).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let read = false;
     nonce_from(read.then_some(bytes))
 }
 

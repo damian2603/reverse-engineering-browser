@@ -126,7 +126,7 @@ pub fn worker_entry() {
         if format {
             return crate::source_format::worker_main();
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         match std::env::var("REB_JS_TEST_FAULT").as_deref() {
             Ok("timeout") => {
                 unsafe { libc::raise(libc::SIGSTOP) };
@@ -176,7 +176,7 @@ pub(crate) fn worker_command_for(
     let harness = test_harness(&current);
     let mut command = tokio::process::Command::new(current);
     command.env_clear();
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(fault) = WORKER_FAULT.get() {
         if fault == "spawn" {
             return Err(std::io::Error::other("fixture spawn failure"));

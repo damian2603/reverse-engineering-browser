@@ -103,6 +103,8 @@ mod wasm_value_flow_fuzz;
 mod wasm_value_flow_fuzz_extended;
 pub mod wasm_value_slice;
 mod websocket;
+#[cfg(windows)]
+mod windows_platform;
 mod worker;
 mod workspace;
 mod workspace_lease;

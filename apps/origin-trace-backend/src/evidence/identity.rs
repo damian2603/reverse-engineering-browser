@@ -31,7 +31,7 @@ pub(crate) fn observed_identity(path: &Path, follow: bool) -> String {
         path.symlink_metadata()
     };
     let stat = match &metadata {
-        Ok(metadata) => metadata_identity(metadata),
+        Ok(metadata) => metadata_identity(path, metadata),
         Err(error) => format!("missing:{:?}", error.kind()),
     };
     let digest = match &metadata {
@@ -72,7 +72,7 @@ fn remembered_digest(
     let (size, modified, changed) = (
         metadata.len(),
         metadata.modified().ok(),
-        change_time(metadata),
+        change_time(path, metadata),
     );
     let key = (path.to_path_buf(), follow);
     {
@@ -114,24 +114,36 @@ fn remembered_digest(
     digest
 }
 
-fn change_time(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+fn change_time(path: &Path, metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         let seconds = u64::try_from(metadata.ctime()).ok()?;
         let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, nanos))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        if let Ok(file) = crate::windows_platform::open_file_nofollow(path, false)
+            && let Some(changed) = crate::windows_platform::file_change_time(&file)
+        {
+            return Some(changed);
+        }
+        metadata.created().ok().max(metadata.modified().ok())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
         // No change time: the latest of creation and modification stands in.
         metadata.created().ok().max(metadata.modified().ok())
     }
 }
 
-fn metadata_identity(metadata: &std::fs::Metadata) -> String {
+fn metadata_identity(path: &Path, metadata: &std::fs::Metadata) -> String {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         format!(
             "{}:{}:{}:{}",
@@ -141,8 +153,19 @@ fn metadata_identity(metadata: &std::fs::Metadata) -> String {
             metadata.ctime_nsec()
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        if let Ok(file) = crate::windows_platform::open_file_nofollow(path, false)
+            && let Ok(info) = crate::windows_platform::handle_info(&file)
+        {
+            let changed = crate::windows_platform::file_change_time(&file);
+            return format!("{}:{}:{changed:?}", info.volume, info.file_index);
+        }
+        format!("{:?}:{:?}", metadata.created(), metadata.modified())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
         format!("{:?}", metadata.created())
     }
 }

@@ -43,11 +43,10 @@ pub(crate) mod service;
 mod wasm_rules;
 
 pub(crate) use artifact::finish_classification;
+#[cfg(all(test, unix))]
+pub(crate) use artifact::{analyze_with_meter, classification_under, javascript_classification};
 #[cfg(test)]
-pub(crate) use artifact::{
-    analyze_with_meter, analyze_with_roles, classification_under, dispatch_roles,
-    javascript_classification,
-};
+pub(crate) use artifact::{analyze_with_roles, dispatch_roles};
 use build::Kept;
 use build::build_documents;
 #[cfg(unix)]
@@ -295,7 +294,8 @@ pub fn store(root: &Path, event_store: &Path) -> Result<Value> {
 #[cfg(all(test, unix))]
 mod chain_tests;
 
-#[cfg(test)]
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(all(test, unix))]
 mod continuation_tests;
 
 #[cfg(test)]

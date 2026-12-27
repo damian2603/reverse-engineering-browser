@@ -41,6 +41,7 @@ struct Options {
     lock_descriptor: Option<i32>,
 }
 /// `EX_TEMPFAIL` of sysexits.h, which lockf(1) answers with too.
+#[cfg(unix)]
 const BUSY: i32 = 75;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     origin_trace_backend::javascript_worker_entry();
@@ -57,15 +58,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(descriptor) = options.lock_descriptor {
-        if unsafe { libc::flock(descriptor, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                std::process::exit(BUSY);
+        #[cfg(unix)]
+        {
+            if unsafe { libc::flock(descriptor, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    std::process::exit(BUSY);
+                }
+                eprintln!("{error}");
+                std::process::exit(1);
             }
-            eprintln!("{error}");
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = descriptor;
+            eprintln!("--lock-descriptor is only supported on Unix platforms");
             std::process::exit(1);
         }
-        return Ok(());
     }
     if let (Some(kind), Some(input), Some(output)) =
         (options.prepare, &options.input, &options.output)

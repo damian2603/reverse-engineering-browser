@@ -1257,5 +1257,7 @@ mod excluded_events;
 mod page_ended;
 mod recording;
 mod second_review;
+// Uses std::os::unix::fs::FileExt::write_at.
+#[cfg(unix)]
 mod stored_files;
 mod third_review;

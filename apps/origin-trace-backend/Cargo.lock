@@ -1130,6 +1130,7 @@ dependencies = [
  "wasmi_core",
  "wasmparser 0.240.0",
  "wat",
+ "windows-sys",
 ]
 
 [[package]]

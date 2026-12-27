@@ -1,8 +1,12 @@
 //! Capture control against a stand-in broker: clearing, stopping, natural
 //! ends, stale sockets and contradictory capture flags.
+#[cfg(unix)]
 use crate::support::broker::{FakeBroker, capture_action};
-use crate::support::{Server, assert_contract_response, jsonl, metadata_event};
+use crate::support::{Server, assert_contract_response};
+#[cfg(unix)]
+use crate::support::{jsonl, metadata_event};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{process::Command, time::Duration};
 
 #[cfg(unix)]

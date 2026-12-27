@@ -474,5 +474,6 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
+// Uses Unix-socket Peer fixture.
+#[cfg(all(test, unix))]
 mod tests;

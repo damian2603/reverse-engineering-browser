@@ -148,7 +148,6 @@ fn call_sites_leave_out_every_read_and_ladder() {
 
 #[test]
 fn the_prepared_file_is_private_and_the_input_unchanged() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("adapter.json");
     let output = root.path().join("copy.json");
@@ -160,8 +159,12 @@ fn the_prepared_file_is_private_and_the_input_unchanged() {
         ADAPTER.trim_end()
     );
     assert_eq!(std::fs::read_to_string(&input).unwrap(), written);
-    let mode = std::fs::metadata(&output).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&output).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     std::fs::remove_file(&output).unwrap();
     std::fs::write(&input, "{}").unwrap();
     assert!(prepare(GuestAdapter, &input, &output).is_err());

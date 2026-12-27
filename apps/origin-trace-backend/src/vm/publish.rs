@@ -66,9 +66,12 @@ pub(super) fn publish(
             }
         }
     }
+    #[cfg(unix)]
     if removed && let Some(directory) = paths[0].parent() {
         std::fs::File::open(directory)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = removed;
     write(&paths[0], &mut documents.analysis.reader())?;
     for index in [1, 2] {
         let document = if index == 1 {

@@ -1,6 +1,7 @@
 //! The session context and the lifetime of an owned backend.
 use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{
     process::Command,
     time::{Duration, Instant},

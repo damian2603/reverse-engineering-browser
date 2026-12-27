@@ -91,14 +91,21 @@ fn main() {
     }
 
     let mut base = cc::Build::new();
+    let is_msvc = base.get_compiler().is_like_msvc();
     base.cpp(true)
-        .std("c++23")
+        // VS 2022 MSVC maps `cc::Build::std("c++23")` to `-std:c++23`, which
+        // cl.exe rejects before MSVC 19.50; `c++latest` provides C++23 ranges
+        // on Windows runners. GCC/Clang stay on strict `c++23`.
+        .std(if is_msvc { "c++latest" } else { "c++23" })
         // Layout time matters even in debug builds, and Triskel's asserts are
         // not a safety boundary: the worker process is.
         .opt_level(2)
         .debug(false)
         .define("NDEBUG", None)
         .define("FMT_HEADER_ONLY", None);
+    if is_msvc {
+        base.flag("/EHsc").flag("/utf-8");
+    }
     // Upstream warnings are not ours to fix in an unmodified copy.
     let mut vendored = base.clone();
     vendored
@@ -107,11 +114,19 @@ fn main() {
         .warnings(false)
         .cargo_warnings(false);
     let mut own = base.clone();
-    own.flag("-isystem")
-        .flag(triskel.join("include"))
-        .flag("-isystem")
-        .flag(&fmt)
-        .warnings(true)
+    if is_msvc {
+        own.flag("/external:W0")
+            .flag("/external:I")
+            .flag(triskel.join("include"))
+            .flag("/external:I")
+            .flag(&fmt);
+    } else {
+        own.flag("-isystem")
+            .flag(triskel.join("include"))
+            .flag("-isystem")
+            .flag(&fmt);
+    }
+    own.warnings(true)
         .extra_warnings(true)
         .warnings_into_errors(true);
 
@@ -160,8 +175,10 @@ fn main() {
 /// upstream revision without an edit's text stops the build, so the fix is
 /// either carried over or dropped on purpose.
 fn fixed(source: &Path, fix: &Fix, out: &Path) -> PathBuf {
+    // Normalize CRLF checkouts on Windows before applying LF upstream edits.
     let mut text = std::fs::read_to_string(source)
-        .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+        .unwrap_or_else(|error| panic!("{}: {error}", source.display()))
+        .replace("\r\n", "\n");
     for edit in fix.edits {
         assert_eq!(
             text.matches(edit.upstream).count(),

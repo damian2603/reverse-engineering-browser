@@ -68,8 +68,8 @@ pub(super) struct Taken(pub u64);
 
 impl Taken {
     pub fn new<L: Look>(look: &L, puts: bool, mut runs: impl Iterator<Item = u32>) -> Self {
-        let mut takes = |step: u32| look.grew(step).map(|grew| i64::from(puts) - grew);
-        let first = runs.next().and_then(&mut takes);
+        let takes = |step: u32| look.grew(step).map(|grew| i64::from(puts) - grew);
+        let first = runs.next().and_then(takes);
         let same = runs.all(|step| takes(step) == first);
         Self(first.filter(|_| same).unwrap_or(0).try_into().unwrap_or(0))
     }

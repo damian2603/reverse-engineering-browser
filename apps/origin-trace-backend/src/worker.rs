@@ -10,16 +10,45 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-// Workers own a process group. Cancellation and dropped futures must also stop
-// descendants that inherited stdout, not leave the pipe reader alive forever.
+// Workers own a process group (Unix) or Job Object (Windows). Cancellation
+// and dropped futures must also stop descendants that inherited stdout, not
+// leave the pipe reader alive forever.
+#[cfg(unix)]
 pub(crate) struct ProcessGroup(pub(crate) u32);
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if self.0 <= i32::MAX as u32 {
             unsafe {
                 libc::kill(-(self.0 as i32), libc::SIGKILL);
             }
+        }
+    }
+}
+#[cfg(windows)]
+pub(crate) struct ProcessGroup(#[allow(dead_code)] Option<crate::windows_platform::JobObject>);
+#[cfg(not(any(unix, windows)))]
+pub(crate) struct ProcessGroup;
+
+impl ProcessGroup {
+    pub(crate) fn from_child(child: &tokio::process::Child) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            child.id().map(Self)
+        }
+        #[cfg(windows)]
+        {
+            let pid = child.id()?;
+            let job = crate::windows_platform::JobObject::new().ok();
+            if let Some(job) = &job {
+                let _ = job.assign_pid(pid);
+            }
+            Some(Self(job))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Some(Self)
         }
     }
 }
@@ -142,11 +171,25 @@ pub async fn run_cancel(
         Error::new(503, format!("Worker could not start: {e}"))
             .with_code(Code::DependencyUnavailable)
     })?;
+    #[cfg(unix)]
     let _group = ProcessGroup(
         child
             .id()
             .ok_or_else(|| Error::new(503, "Worker process is unavailable"))?,
     );
+    #[cfg(windows)]
+    let _group = {
+        let pid = child
+            .id()
+            .ok_or_else(|| Error::new(503, "Worker process is unavailable"))?;
+        let job = crate::windows_platform::JobObject::new().ok();
+        if let Some(job) = &job {
+            let _ = job.assign_pid(pid);
+        }
+        ProcessGroup(job)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let _group = ProcessGroup;
     let mut stdin = child
         .stdin
         .take()
@@ -187,18 +230,24 @@ pub async fn run_cancel(
         }=>result,
     };
     match result {
-        Ok(Ok(((), bytes, stderr, status))) => Ok(Output {
-            bytes,
-            stderr,
-            success: status.success(),
-            exit_code: status.code(),
-            signal: std::os::unix::process::ExitStatusExt::signal(&status),
-            duration_us: started
-                .elapsed()
-                .as_micros()
-                .max(1)
-                .min(u128::from(u64::MAX)) as u64,
-        }),
+        Ok(Ok(((), bytes, stderr, status))) => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal = None;
+            Ok(Output {
+                bytes,
+                stderr,
+                success: status.success(),
+                exit_code: status.code(),
+                signal,
+                duration_us: started
+                    .elapsed()
+                    .as_micros()
+                    .max(1)
+                    .min(u128::from(u64::MAX)) as u64,
+            })
+        }
         Ok(Err(error)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;

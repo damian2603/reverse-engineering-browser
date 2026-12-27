@@ -1,6 +1,8 @@
 //! Worker containment, allocation refusal and stack-estimate tests for the
 //! JavaScript classifier.
-use super::worker::{WORKER_FAILED, WORKER_FAULT, classify, classify_with_heap, test_harness};
+use super::worker::{WORKER_FAILED, classify, test_harness};
+#[cfg(unix)]
+use super::worker::{WORKER_FAULT, classify_with_heap};
 use super::*;
 
 #[test]
@@ -26,6 +28,8 @@ fn test_harnesses_are_known_by_name_in_either_cargo_layout() {
     assert!(test_harness(&std::env::current_exe().unwrap()));
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn allocation_refusal_is_counted_and_does_not_poison_the_next_artifact() {
     let source = "{}".repeat(50_000);
@@ -51,6 +55,8 @@ fn allocation_refusal_is_counted_and_does_not_poison_the_next_artifact() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn a_source_past_the_former_8_mib_ceiling_is_classified_whole() {
     // The interpreter sits after 9 MiB, where the classifier used to refuse.
@@ -71,6 +77,8 @@ fn a_source_past_the_former_8_mib_ceiling_is_classified_whole() {
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn worker_failures_are_counted_not_saved_and_retry_without_input_changes() {
     use std::fs;
@@ -117,6 +125,8 @@ fn worker_failures_are_counted_not_saved_and_retry_without_input_changes() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn worker_drops_inherited_environment_descriptors_and_network() {
     WORKER_FAULT.set(Some("capabilities"));

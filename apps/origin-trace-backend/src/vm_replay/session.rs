@@ -11,9 +11,13 @@ use crate::{
     },
     session_completeness::{files::writer_active, recording::FOLDER},
 };
+#[cfg(unix)]
 use std::{
-    fs::{DirBuilder, File, OpenOptions, TryLockError},
+    fs::DirBuilder,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
     path::Path,
     time::{Duration, Instant},
 };
@@ -62,7 +66,35 @@ pub fn sources(session: &Path, recordings: &Service) -> Option<u32> {
 pub fn lock(session: &Path) -> Result<Option<File>> {
     let folder = session.join(replays::FOLDER);
     let open = || {
+        #[cfg(unix)]
         match DirBuilder::new().mode(0o700).create(&folder) {
+            Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => return Err(why),
+            _ => {}
+        }
+        #[cfg(windows)]
+        {
+            match std::fs::symlink_metadata(&folder) {
+                Ok(metadata) => {
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return Err(std::io::Error::other(format!(
+                            "{} is no folder",
+                            folder.display()
+                        )));
+                    }
+                    if !crate::windows_platform::is_private_directory(&folder) {
+                        return Err(std::io::Error::other(
+                            "replay folder is not privately owned",
+                        ));
+                    }
+                }
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                    crate::windows_platform::create_dir_all_private(&folder)?;
+                }
+                Err(why) => return Err(why),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        match std::fs::create_dir(&folder) {
             Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => return Err(why),
             _ => {}
         }
@@ -73,13 +105,21 @@ pub fn lock(session: &Path) -> Result<Option<File>> {
                 folder.display()
             )));
         }
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(folder.join(LOCK))
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        crate::windows_platform::no_reparse(&mut options);
+        let lock_file = folder.join(LOCK);
+        let file = options.open(&lock_file)?;
+        #[cfg(windows)]
+        if !crate::windows_platform::is_private_file(&file) {
+            return Err(std::io::Error::other("replay lock file is not private"));
+        }
+        Ok(file)
     };
     let failed =
         |why: std::io::Error| Error::new(500, format!("The replays of this session: {why}"));

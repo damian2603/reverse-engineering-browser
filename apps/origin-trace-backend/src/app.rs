@@ -21,7 +21,8 @@ mod library;
 mod native;
 mod query;
 mod recording;
-#[cfg(test)]
+// Uses POSIX symlinks to verify replay-folder containment.
+#[cfg(all(test, unix))]
 mod recording_replay_tests;
 #[cfg(test)]
 mod recording_tests;

@@ -66,6 +66,8 @@ fn offline_pack_cli_compares_owned_builds_and_writes_private_no_clobber_report()
     );
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn offline_pack_cli_applies_default_rankings_and_refuses_executable_extensions() {
     use serde_json::json;

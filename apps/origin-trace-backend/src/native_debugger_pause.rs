@@ -14,32 +14,41 @@
 //! both sides share, `engine` the contract peer's fixture document, and `peer`
 //! the socket server that hosts it.
 
-use crate::{
-    error::{Cause, Code, Error, Reason, Result},
-    validation,
-};
+#[cfg(unix)]
+use crate::error::Cause;
+use crate::error::{Code, Error, Result};
+#[cfg(unix)]
+use crate::{error::Reason, validation};
 use serde_json::{Value, json};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+#[cfg(unix)]
 use std::{
     io::Read,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::Path,
+    sync::atomic::Ordering,
     time::Duration,
 };
 
 mod engine;
+#[cfg(unix)]
 mod peer;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod wire;
 
 pub use engine::{
     Engine, FIXTURE_CHILD_TARGET, FIXTURE_HEAP, FIXTURE_SCRIPT_ID, FIXTURE_SCRIPT_URL,
     FIXTURE_SOURCE, FIXTURE_TARGET,
 };
+#[cfg(unix)]
 pub use peer::Peer;
 
+#[cfg(unix)]
 use wire::{
     MAGIC, MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, OP_STATE, REQUEST_HEADER, RESPONSE_HEADER,
     Status, VERSION, operation, silence_sigpipe, write_all,
@@ -81,6 +90,7 @@ fn unsupported_state(reason: &str) -> Value {
 
 /// The pausing half when the browser took the read and gave no answer that can
 /// be read. Nothing here is a fact about the page, so nothing says it runs.
+#[cfg(unix)]
 fn unread_state() -> Value {
     let mut state = unsupported_state("peer_not_answering");
     state["availability"] = json!("unknown");
@@ -111,6 +121,7 @@ impl NativeDebuggerPause {
         let Some(socket) = &self.socket else {
             return unsupported_state("browser_debugger_unsupported");
         };
+        #[cfg(unix)]
         match exchange(socket, OP_STATE, 0, 0, &[]) {
             Ok(reply) => available_state(reply).unwrap_or_else(unread_state),
             // Refused before anything was sent: nothing serves the socket.
@@ -119,70 +130,89 @@ impl NativeDebuggerPause {
             }
             Err(_) => unread_state(),
         }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            unsupported_state("peer_unavailable")
+        }
     }
 
     /// One command. Every refusal before the socket write says plainly that
     /// nothing was sent; an interrupted exchange says the outcome is unknown
     /// and is never retried.
     pub fn action(&self, value: &Value) -> Result<Value> {
-        let action = value["action"].as_str().unwrap_or_default();
-        let Some(op) = operation(action) else {
-            return Err(Error::bad("Native debugger action is invalid"));
-        };
-        let Some(socket) = &self.socket else {
-            return Err(Error::new(
+        #[cfg(not(unix))]
+        {
+            let _ = value;
+            Err(Error::new(
+                503,
+                "The pausing debugger transport is not available on this platform. Nothing was sent.",
+            )
+            .with_code(Code::DependencyUnavailable))
+        }
+        #[cfg(unix)]
+        {
+            let action = value["action"].as_str().unwrap_or_default();
+            let Some(op) = operation(action) else {
+                return Err(Error::bad("Native debugger action is invalid"));
+            };
+            let Some(socket) = &self.socket else {
+                return Err(Error::new(
                 503,
                 "This session did not turn on the pausing debugger experiment. Nothing was sent; no page paused, stepped or resumed.",
             )
             .with_code(Code::DependencyUnavailable));
-        };
-        let target = validation::canonical(&value["target_id"], 64, true, "Target ID")?;
-        let lease = match value.get("lease_id") {
-            Some(id) => validation::canonical(id, 64, true, "Lease ID")?,
-            None => 0,
-        };
-        let payload = serde_json::to_vec(value).map_err(|_| Error::bad("Action is not JSON"))?;
-        if payload.len() > MAX_REQUEST_PAYLOAD {
-            return Err(Error::bad("Native debugger action is too large"));
-        }
-        let reply = exchange(socket, op, target, lease, &payload)?;
-        let body = reply.body;
-        if body["action"] != action {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The native debugger peer reply did not match the action. Whether the command ran is unknown.",
-            ));
-        }
-        if body["status"] != reply.status.as_str()
-            || body["paused"] != json!(reply.paused)
-            || body["resumed"] != json!(reply.resumed)
-        {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The native debugger peer reply disagreed with its header. Whether the command ran is unknown.",
-            ));
-        }
-        // A reply this contract does not define is a peer that cannot be
-        // read, like one whose body disagrees with its header: the client
-        // gets that named outcome and the validator's own words, not a 500
-        // that reads as a fault in this backend.
-        if let Err(invalid) = validation::schema("NativeDebuggerActionResult", &body, 500) {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                &format!(
-                    "The native debugger peer reply does not match this contract: {}. \
+            };
+            let target = validation::canonical(&value["target_id"], 64, true, "Target ID")?;
+            let lease = match value.get("lease_id") {
+                Some(id) => validation::canonical(id, 64, true, "Lease ID")?,
+                None => 0,
+            };
+            let payload =
+                serde_json::to_vec(value).map_err(|_| Error::bad("Action is not JSON"))?;
+            if payload.len() > MAX_REQUEST_PAYLOAD {
+                return Err(Error::bad("Native debugger action is too large"));
+            }
+            let reply = exchange(socket, op, target, lease, &payload)?;
+            let body = reply.body;
+            if body["action"] != action {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The native debugger peer reply did not match the action. Whether the command ran is unknown.",
+                ));
+            }
+            if body["status"] != reply.status.as_str()
+                || body["paused"] != json!(reply.paused)
+                || body["resumed"] != json!(reply.resumed)
+            {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The native debugger peer reply disagreed with its header. Whether the command ran is unknown.",
+                ));
+            }
+            // A reply this contract does not define is a peer that cannot be
+            // read, like one whose body disagrees with its header: the client
+            // gets that named outcome and the validator's own words, not a 500
+            // that reads as a fault in this backend.
+            if let Err(invalid) = validation::schema("NativeDebuggerActionResult", &body, 500) {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    &format!(
+                        "The native debugger peer reply does not match this contract: {}. \
                      Whether the command ran is unknown.",
-                    invalid.message
-                ),
-            ));
+                        invalid.message
+                    ),
+                ));
+            }
+            Ok(body)
         }
-        Ok(body)
     }
 }
 
 /// A `state` reply must not claim it changed anything, and it must carry the
 /// pausing fields. Anything else is a peer that cannot be read, not an idle
 /// debugger with no breakpoints.
+#[cfg(unix)]
 fn available_state(reply: Reply) -> Option<Value> {
     if reply.status != Status::Ok || reply.resumed {
         return None;
@@ -230,10 +260,12 @@ fn available_state(reply: Reply) -> Option<Value> {
     Some(body)
 }
 
+#[cfg(unix)]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
+#[cfg(unix)]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504
@@ -243,15 +275,18 @@ fn uncertain(cause: Cause, message: &str) -> Error {
     Error::new(status, message).with_reason(Reason::uncertain(cause))
 }
 
+#[cfg(unix)]
 struct Reply {
-    status: Status,
+    status: wire::Status,
     paused: bool,
     resumed: bool,
     body: Value,
 }
 
+#[cfg(unix)]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> Result<Reply> {
     trusted_socket(socket)?;
     let mut stream = UnixStream::connect(socket).map_err(|_| {
@@ -344,6 +379,7 @@ fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> 
     })
 }
 
+#[cfg(unix)]
 struct ResponseHeader {
     id: u64,
     status: Status,
@@ -352,6 +388,7 @@ struct ResponseHeader {
     payload_len: usize,
 }
 
+#[cfg(unix)]
 fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
     let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
     let version = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
@@ -386,6 +423,7 @@ fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
 
 /// Same checks as the live Wasm socket: a user-only socket in a user-only
 /// directory, neither of them a symlink.
+#[cfg(unix)]
 fn trusted_socket(path: &Path) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let parent = path
@@ -410,5 +448,5 @@ fn trusted_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

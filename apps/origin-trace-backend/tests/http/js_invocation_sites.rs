@@ -3,6 +3,7 @@
 use crate::support::source_facts::put_source_facts_artifact;
 use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Command};
 
@@ -23,6 +24,7 @@ fn invocation_site_worker(directory: &Path) -> std::path::PathBuf {
 
 /// What the worker indexes in `source`: a function whose `(` is at each
 /// anchor, the first bound to `window.hsw`.
+#[cfg(unix)]
 fn invocation_site_index(source: &str, anchors: &[usize]) -> Value {
     let functions = anchors
         .iter()

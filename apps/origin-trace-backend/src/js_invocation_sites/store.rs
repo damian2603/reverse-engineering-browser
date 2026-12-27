@@ -171,11 +171,20 @@ impl Store {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty())
             && !parent.exists()
         {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|error| durable::refused(parent, "written", error))?;
+            }
+            #[cfg(windows)]
+            crate::windows_platform::create_dir_all_private(parent)
+                .map_err(|error| durable::refused(parent, "written", error))?;
+            #[cfg(not(any(unix, windows)))]
+            std::fs::create_dir_all(parent)
                 .map_err(|error| durable::refused(parent, "written", error))?;
         }
         let labels = json!({

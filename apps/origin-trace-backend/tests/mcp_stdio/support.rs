@@ -1,6 +1,7 @@
 //! Shared harness of the mcp_stdio tests: a private backend, a `reb-api mcp`
 //! client over stdio, OpenAPI lookups and the tool result helpers the topic
 //! modules share. The agent session fixture is in support/agent.rs.
+#[cfg(unix)]
 pub(crate) mod agent;
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +32,7 @@ impl Server {
         Self::start_config(port, None, &[])
     }
     /// A backend that serves the pausing debugger through this peer socket.
+    #[cfg(unix)]
     pub(crate) fn start_with_debugger(socket: &std::path::Path) -> Self {
         Self::start_with_args(&[
             "--native-debugger-socket".into(),
@@ -72,7 +74,9 @@ impl Server {
                 .arg("--socket")
                 .arg(root.path().join("owned-disconnected-broker.sock"));
         }
-        let mut child = command
+        let stderr_path = root.path().join("backend-stderr.log");
+        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+        let child = command
             .args(["--port", &port.to_string(), "--endpoint-file"])
             .arg(&endpoint)
             .args(["--store"])
@@ -90,9 +94,20 @@ impl Server {
             .args(["--js-invocation-site-store"])
             .arg(root.path().join("js-invocation-sites.json"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap();
+        // Kill the spawned backend if startup exits or times out before Server owns it.
+        struct KillOnDrop(Option<Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut guard = KillOnDrop(Some(child));
         let deadline = Instant::now() + Duration::from_secs(20);
         let url = loop {
             if let Ok(url) = std::fs::read_to_string(&endpoint) {
@@ -107,15 +122,32 @@ impl Server {
                     break url;
                 }
             }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "backend exited during startup"
-            );
-            assert!(Instant::now() < deadline, "backend endpoint timeout");
+            if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("backend exited during startup ({status}): {stderr}");
+            }
+            if Instant::now() >= deadline {
+                let endpoint_state = std::fs::read_to_string(&endpoint);
+                let active_state = active_endpoint.map(std::fs::read_to_string);
+                let endpoint_dir: Vec<_> = std::fs::read_dir(root.path())
+                    .map(|it| it.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default();
+                let active_dir = active_endpoint.and_then(|p| p.parent()).map(|dir| {
+                    std::fs::read_dir(dir)
+                        .map(|it| it.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                });
+                drop(guard);
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "backend endpoint timeout\nendpoint ({}): {endpoint_state:?}\nendpoint_dir: {endpoint_dir:?}\nactive ({active_endpoint:?}): {active_state:?}\nactive_dir: {active_dir:?}\nstderr:\n{stderr}",
+                    endpoint.display()
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         };
         Self {
-            child,
+            child: guard.0.take().unwrap(),
             url,
             _root: root,
         }
@@ -283,12 +315,25 @@ impl Mcp {
 
     /// The memory the server holds in RAM now, in megabytes.
     pub(crate) fn resident_megabytes(&self) -> u64 {
-        let output = Command::new("ps")
-            .args(["-o", "rss=", "-p", &self.child.id().to_string()])
-            .output()
-            .unwrap();
-        let kilobytes = String::from_utf8(output.stdout).unwrap();
-        kilobytes.trim().parse::<u64>().unwrap() / 1024
+        #[cfg(unix)]
+        {
+            let output = Command::new("ps")
+                .args(["-o", "rss=", "-p", &self.child.id().to_string()])
+                .output()
+                .unwrap();
+            let kilobytes = String::from_utf8(output.stdout).unwrap();
+            kilobytes.trim().parse::<u64>().unwrap() / 1024
+        }
+        #[cfg(windows)]
+        {
+            let command = format!("(Get-Process -Id {}).WorkingSet64", self.child.id());
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &command])
+                .output()
+                .unwrap();
+            let bytes = String::from_utf8(output.stdout).unwrap();
+            bytes.trim().parse::<u64>().unwrap() / (1024 * 1024)
+        }
     }
 
     /// Waits for the server to exit on its own, with stdin still open.

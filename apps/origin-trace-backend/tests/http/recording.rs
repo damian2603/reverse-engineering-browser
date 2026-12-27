@@ -1,6 +1,7 @@
 //! The recording routes over HTTP: the contract answers for a session with a
 //! recording and one without, a clear that removes the recording and the
 //! index built from it, and evidence packages that never hold a recording.
+#[cfg(unix)]
 use crate::support::evidence_packages::{EXPORT_PACKAGE_ROUTE, prepare_export_fixture};
 use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
@@ -307,6 +308,7 @@ async fn complete_recording_server(socket: &std::path::Path) -> Server {
     server
 }
 
+#[cfg(unix)]
 async fn clear(server: &Server) -> reqwest::Response {
     server
         .action(
@@ -449,6 +451,8 @@ async fn capture_clear_that_cannot_remove_the_index_says_so_and_finishes_when_re
 
 /// An evidence package is made of events and artifacts the selection names;
 /// a recording in the same session folder is not in it.
+// Guarded evidence export uses Unix-only evidence::frozen.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_evidence_package_never_holds_the_recording() {
     let server = Server::start_with_helper_canaries(true).await;

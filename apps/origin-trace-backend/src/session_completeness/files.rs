@@ -91,20 +91,33 @@ pub struct Stores<'a> {
 
 /// Reads at most `limit` bytes of a regular file without following a symlink.
 pub(super) fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
+    #[cfg(windows)]
+    let file = match crate::windows_platform::open_regular_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("it cannot be opened ({})", error.kind())),
     };
+    #[cfg(not(windows))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("it cannot be opened ({})", error.kind())),
+        }
+    };
     let metadata = file.metadata().map_err(|error| error.kind().to_string())?;
     if !metadata.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    #[cfg(windows)]
+    if !crate::windows_platform::same_file(&file, path).unwrap_or(false) {
         return Err("it is not a regular file".to_owned());
     }
     if metadata.len() > limit {
@@ -185,8 +198,24 @@ pub fn writer_active(lock: &Path) -> Option<bool> {
     (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(true)
 }
 
-#[cfg(not(unix))]
-pub(super) fn writer_active(_lock: &Path) -> Option<bool> {
+#[cfg(windows)]
+pub fn writer_active(lock: &Path) -> Option<bool> {
+    let file = crate::windows_platform::open_regular_file(lock).ok()?;
+    if !crate::windows_platform::is_private_file(&file)
+        || !crate::windows_platform::same_file(&file, lock).ok()?
+    {
+        return None;
+    }
+    if crate::windows_platform::try_lock_shared(&file).is_ok() {
+        let _ = crate::windows_platform::unlock(&file);
+        return Some(false);
+    }
+    let error = std::io::Error::last_os_error();
+    crate::windows_platform::is_lock_contention(&error).then_some(true)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn writer_active(_lock: &Path) -> Option<bool> {
     None
 }
 
@@ -306,6 +335,7 @@ pub fn journal_clear(store: &Path, entry: &Value) -> std::io::Result<()> {
     file.write_all(&line)?;
     durable(&file)?;
     // The directory entry of a new journal must survive too.
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
         durable(&File::open(parent)?)?;
     }
@@ -325,7 +355,7 @@ fn durable(file: &File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;

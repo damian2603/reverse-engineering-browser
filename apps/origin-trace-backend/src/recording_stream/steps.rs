@@ -426,7 +426,7 @@ impl StreamReader {
                     found.pop_front();
                 }
             }
-            found.extend(items.drain(..));
+            found.append(&mut items);
             items = found;
             while items.len() > want {
                 items.pop_front();

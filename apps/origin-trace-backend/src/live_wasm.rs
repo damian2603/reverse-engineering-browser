@@ -6,26 +6,32 @@
 //! not invent memory bytes, return values, or dispatch samples. See
 //! protocol/live-wasm-instance-v1.md.
 mod body;
+#[cfg(unix)]
 mod client;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod engine;
+#[cfg(unix)]
 mod peer;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(unix)]
+use crate::error::{Cause, Reason};
 use crate::{
-    error::{Cause, Code, Error, Reason, Result},
+    error::{Code, Error, Result},
     validation,
 };
+#[cfg(unix)]
 use client::{encode_action, exchange};
 pub use engine::{Attachment, Engine};
+#[cfg(unix)]
 pub use peer::Peer;
 use serde_json::{Value, json};
-use std::{
-    os::unix::{io::AsRawFd, net::UnixStream},
-    path::PathBuf,
-    sync::atomic::AtomicU64,
-    time::Duration,
-};
+#[cfg(unix)]
+use std::os::unix::{io::AsRawFd, net::UnixStream};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::{path::PathBuf, time::Duration};
 use wasmparser::ValType;
 
 /// Full samples per window, as `kNativeWasmDispatchSampleBudget`. Page script
@@ -48,18 +54,29 @@ const MAX_OPERATORS: usize = 256;
 const MAX_MEMORY_PAGES: u64 = 16;
 const MAX_NAME_BYTES: usize = 64;
 const MAX_ARGS: usize = 16;
+#[cfg(unix)]
 const MAX_PAYLOAD: usize = 8_192;
+#[cfg(unix)]
 const MEMORY_SLICE: u32 = 4_096;
 /// Newest dispatch rows kept on the attachment. Counters stay exact past this.
 const OBSERVATION_WINDOW: usize = 32;
+#[cfg(unix)]
 const REQUEST_HEADER: usize = 56;
+#[cfg(unix)]
 const RESPONSE_HEADER: usize = 32;
+#[cfg(unix)]
 const MAGIC: u32 = 0x3157_4C52;
+#[cfg(unix)]
 const VERSION: u16 = 1;
+#[cfg(unix)]
 const OP_LIST: u16 = 1;
+#[cfg(unix)]
 const OP_READ: u16 = 2;
+#[cfg(unix)]
 const OP_WRITE: u16 = 3;
+#[cfg(unix)]
 const OP_CALL_EXPORT: u16 = 4;
+#[cfg(unix)]
 const OP_CALL_FUNCTION: u16 = 5;
 
 pub const FIXTURE_INSTANCE: u64 = 7;
@@ -132,6 +149,7 @@ impl Val {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn num_name(ty: NumType) -> &'static str {
     match ty {
         NumType::I32 => "i32",
@@ -168,6 +186,7 @@ pub enum Status {
     Unsupported,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
@@ -226,6 +245,7 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     PageScript,
+    #[cfg_attr(not(unix), allow(dead_code))]
     LiveCall,
 }
 
@@ -242,6 +262,7 @@ fn dec(value: u64) -> String {
     value.to_string()
 }
 
+#[cfg(unix)]
 fn write_msg(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -274,6 +295,7 @@ fn write_msg(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn silence_sigpipe(stream: &UnixStream) {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
@@ -294,10 +316,12 @@ fn silence_sigpipe(stream: &UnixStream) {
     }
 }
 
+#[cfg(unix)]
 fn same_user(stream: &UnixStream) -> bool {
     peer_uid(stream).is_some_and(|uid| uid == unsafe { libc::geteuid() })
 }
 
+#[cfg(unix)]
 fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     let fd = stream.as_raw_fd();
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -340,6 +364,7 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     }
 }
 
+#[cfg(unix)]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -369,6 +394,7 @@ impl LiveWasm {
                 }),
             );
         };
+        #[cfg(unix)]
         match exchange(socket, OP_LIST, 0, 0, 0, 0, &[]) {
             Ok(value) => checked("LiveWasmState", value),
             Err(error) if error.status == 503 => checked(
@@ -387,6 +413,24 @@ impl LiveWasm {
             ),
             Err(error) => Err(error),
         }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            checked(
+                "LiveWasmState",
+                json!({
+                    "protocol_version": 1,
+                    "availability": "unsupported",
+                    "reason": "peer_unavailable",
+                    "budget": Value::Null,
+                    "dispatch_samples_used": Value::Null,
+                    "dispatch_gaps": Value::Null,
+                    "observations_truncated": false,
+                    "observations": [],
+                    "attachments": [],
+                }),
+            )
+        }
     }
 
     pub fn action(&self, value: &Value) -> Result<Value> {
@@ -404,15 +448,27 @@ impl LiveWasm {
             validation::canonical(&value["document_token_high"], 64, false, "Document token")?;
         let low = validation::canonical(&value["document_token_low"], 64, false, "Document token")?;
         let epoch = validation::canonical(&value["document_epoch"], 64, true, "Document epoch")?;
-        let (op, payload) = encode_action(action, value)?;
-        let result = exchange(socket, op, instance, high, low, epoch, &payload)?;
-        if result["action"] != action {
-            return Err(uncertain(
-                Cause::InvalidReply,
-                "The live Wasm command peer reply did not match the action. Whether the command ran is unknown.",
-            ));
+        #[cfg(not(unix))]
+        {
+            let _ = (socket, action, instance, high, low, epoch);
+            Err(Error::new(
+                503,
+                "Live Wasm command transport is not available on this platform. Nothing was sent.",
+            )
+            .with_code(Code::DependencyUnavailable))
         }
-        checked("LiveWasmResult", result)
+        #[cfg(unix)]
+        {
+            let (op, payload) = encode_action(action, value)?;
+            let result = exchange(socket, op, instance, high, low, epoch, &payload)?;
+            if result["action"] != action {
+                return Err(uncertain(
+                    Cause::InvalidReply,
+                    "The live Wasm command peer reply did not match the action. Whether the command ran is unknown.",
+                ));
+            }
+            checked("LiveWasmResult", result)
+        }
     }
 }
 
@@ -421,10 +477,12 @@ fn checked(name: &str, value: Value) -> Result<Value> {
     Ok(value)
 }
 
+#[cfg(unix)]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
+#[cfg(unix)]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504

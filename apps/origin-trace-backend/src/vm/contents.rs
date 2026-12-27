@@ -166,7 +166,7 @@ impl Contents {
         analyzed
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn read(&self) -> u64 {
         self.read
     }

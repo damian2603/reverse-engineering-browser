@@ -342,5 +342,6 @@ fn key_value(key: Key) -> Value {
     }
 }
 
-#[cfg(test)]
+// Calls export::source_event which uses Unix-only evidence::frozen.
+#[cfg(all(test, unix))]
 mod tests;

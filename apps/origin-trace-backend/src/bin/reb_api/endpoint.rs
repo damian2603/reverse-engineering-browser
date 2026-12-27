@@ -300,6 +300,7 @@ impl McpEndpointGuard {
     /// Moves the connection to a session it started itself. Only the exact
     /// instance the launch reported is accepted; any other change still
     /// retires the connection.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn rebind(&mut self, endpoint_file: PathBuf, instance_id: String) {
         self.endpoint_file = Some(endpoint_file);
         self.instance_id = Some(instance_id);

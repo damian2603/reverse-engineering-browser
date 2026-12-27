@@ -40,6 +40,11 @@ impl Drop for PublishedEndpoint {
     }
 }
 
+/// On Windows, byte-range locks are mandatory, so the publisher liveness byte
+/// sits far past EOF and never blocks readers from reading the endpoint URL.
+#[cfg(windows)]
+const LIVENESS_LOCK_OFFSET: u64 = 1u64 << 62;
+
 /// True unless `file`, an open endpoint file, is known to have no live
 /// publisher. A lock this probe obtains is released when `file` closes.
 pub fn has_live_publisher(file: &File) -> bool {
@@ -50,7 +55,16 @@ pub fn has_live_publisher(file: &File) -> bool {
         // without locks decides nothing.
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if crate::windows_platform::try_lock_shared_at(file, LIVENESS_LOCK_OFFSET).is_ok() {
+            let _ = crate::windows_platform::unlock_at(file, LIVENESS_LOCK_OFFSET);
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         true
@@ -64,17 +78,35 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Holds an exclusive lock on a directory while it publishes or retires.
-struct Serialized(File);
+struct Serialized(#[cfg_attr(not(unix), allow(dead_code))] File);
 impl Serialized {
     fn acquire(directory: &Path) -> io::Result<Self> {
-        let directory = File::open(directory)?;
         #[cfg(unix)]
-        {
+        let directory = {
             use std::os::fd::AsRawFd;
+            let directory = File::open(directory)?;
             if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-        }
+            directory
+        };
+        #[cfg(windows)]
+        let directory = {
+            // LockFileEx cannot lock a directory handle on Windows; serialize
+            // publish/retire through a private sidecar lock file instead.
+            let lock_path = directory.join(".reb-endpoint.lock");
+            let lock = match crate::windows_platform::create_new_private_file(&lock_path, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    crate::windows_platform::open_file_nofollow(&lock_path, true)?
+                }
+                Err(error) => return Err(error),
+            };
+            crate::windows_platform::lock_exclusive(&lock)?;
+            lock
+        };
+        #[cfg(not(any(unix, windows)))]
+        let directory = File::open(directory)?;
         Ok(Self(directory))
     }
 }
@@ -83,28 +115,63 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
     let directory = parent(path);
     std::fs::create_dir_all(directory)?;
     let serialized = Serialized::acquire(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        // Lock before the rename, so the file is never visible unowned.
-        if unsafe {
-            libc::flock(
-                temporary.as_file().as_raw_fd(),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
+    #[cfg(windows)]
+    let file = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let temp_path = directory.join(format!(
+            ".reb-endpoint-{}-{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = crate::windows_platform::create_new_private_replaceable_file(&temp_path)?;
+        let result = (|| {
+            // Keep `temp` open for its unique (volume, file_index). Take the
+            // publisher liveness lock past EOF so Windows mandatory locking
+            // never blocks readers, then use NTFS POSIX rename semantics so
+            // replacing a live endpoint keeps the old handle on its unlinked
+            // previous file object.
+            crate::windows_platform::try_lock_exclusive_at(&temp, LIVENESS_LOCK_OFFSET)?;
+            let mut writer = &temp;
+            writer.write_all(bytes)?;
+            temp.sync_all()?;
+            crate::windows_platform::replace_handle_posix(&temp, path)
+        })();
+        if let Err(error) = result {
+            drop(temp);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
         }
-    }
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    let file = temporary.persist(path).map_err(|e| e.error)?;
-    serialized.0.sync_all()?;
+        let _ = &serialized;
+        temp
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+            temporary
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            // Lock before the rename, so the file is never visible unowned.
+            if unsafe {
+                libc::flock(
+                    temporary.as_file().as_raw_fd(),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        temporary.write_all(bytes)?;
+        temporary.as_file().sync_all()?;
+        let file = temporary.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        serialized.0.sync_all()?;
+        file
+    };
     Ok(Published {
         path: path.to_owned(),
         file,
@@ -129,7 +196,21 @@ fn is_same_file(path: &Path, file: &File) -> bool {
         use std::os::unix::fs::MetadataExt;
         entry.dev() == own.dev() && entry.ino() == own.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (entry, own);
+        let Ok(candidate) = crate::windows_platform::open_file_nofollow(path, false) else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (
+            crate::windows_platform::handle_info(&candidate),
+            crate::windows_platform::handle_info(file),
+        ) else {
+            return false;
+        };
+        a.volume == b.volume && a.file_index == b.file_index
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         entry.len() == own.len() && entry.modified().ok() == own.modified().ok()
     }
@@ -137,7 +218,9 @@ fn is_same_file(path: &Path, file: &File) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PublishedEndpoint, has_live_publisher};
+    use super::PublishedEndpoint;
+    #[cfg(unix)]
+    use super::has_live_publisher;
 
     #[test]
     fn retiring_old_session_does_not_remove_replacement_endpoint() {

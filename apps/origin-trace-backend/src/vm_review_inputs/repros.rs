@@ -1,3 +1,4 @@
+#![cfg_attr(not(unix), allow(dead_code))]
 //! Generators for the large, repetitive review repro inputs and the shapes
 //! that drive the N-versus-4N classifier scaling test. Each reproduces a
 //! reviewer probe byte for byte.

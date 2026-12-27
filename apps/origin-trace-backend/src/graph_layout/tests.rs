@@ -27,8 +27,7 @@ pub(super) fn fault() {
     }
     match std::env::var(FAULT_VARIABLE).as_deref() {
         Ok("hang") => std::thread::sleep(Duration::from_secs(600)),
-        // SAFETY: abort ends the worker with SIGABRT, as a C++ crash would.
-        Ok("crash") => unsafe { libc::abort() },
+        Ok("crash") => std::process::abort(),
         Ok("memory") => {
             MEMORY.store(0, Relaxed);
             std::thread::sleep(Duration::from_secs(600));

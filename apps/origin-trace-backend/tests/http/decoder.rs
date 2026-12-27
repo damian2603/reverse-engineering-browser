@@ -4,7 +4,9 @@ use crate::support::{Server, assert_contract_response};
 use crate::support::{process_runs, program, worker_started, worker_stopped};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Command, time::Duration};
+#[cfg(unix)]
+use std::time::Duration;
+use std::{path::Path, process::Command};
 
 #[cfg(unix)]
 #[tokio::test]

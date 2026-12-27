@@ -199,7 +199,22 @@ pub(crate) fn fingerprint(path: &std::path::Path) -> Fingerprint {
         )
     })
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn fingerprint(path: &std::path::Path) -> Fingerprint {
+    let file = crate::windows_platform::open_file_nofollow(path, false).ok()?;
+    let info = crate::windows_platform::handle_info(&file).ok()?;
+    let (secs, nanos) = crate::windows_platform::file_change_time(&file)
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+    Some((
+        u64::from(info.volume),
+        info.file_index,
+        info.size,
+        secs,
+        nanos,
+    ))
+}
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn fingerprint(_: &std::path::Path) -> Fingerprint {
     None
 }

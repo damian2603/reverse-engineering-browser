@@ -13,10 +13,63 @@ use crate::session_completeness::recording::{REPORT_FILE, was_recorded};
 use serde_json::Value;
 use std::{
     fs::File,
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::FileExt;
+    // Win32 ReadFile with OVERLAPPED on a synchronous handle advances the
+    // handle's file pointer; restore it so positional reads match POSIX pread.
+    let mut cursor = file;
+    let saved = cursor.stream_position()?;
+    let mut result = Ok(());
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                result = Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+                break;
+            }
+            Ok(n) => {
+                offset = match offset.checked_add(n as u64) {
+                    Some(next) => next,
+                    None => {
+                        result = Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "file offset overflow",
+                        ));
+                        break;
+                    }
+                };
+                buf = &mut buf[n..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    let restored = cursor.seek(SeekFrom::Start(saved));
+    result.and(restored.map(drop))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "positioned read unsupported on this platform",
+    ))
+}
 
 pub const CHUNK_HEADER_BYTES: u64 = 64;
 /// Words in every chunk of a stream but its last (16 MiB).
@@ -210,12 +263,12 @@ impl Manifest {
             }
             streams.push(ManifestStream {
                 stream,
-                process_id: number(entry, "process_id", u32::MAX as u64).map_err(&fail)?,
-                thread_id: number(entry, "thread_id", u32::MAX as u64).map_err(&fail)?,
-                thread_kind: number(entry, "thread_kind", u32::MAX as u64).map_err(&fail)? as u32,
+                process_id: number(entry, "process_id", u32::MAX as u64).map_err(fail)?,
+                thread_id: number(entry, "thread_id", u32::MAX as u64).map_err(fail)?,
+                thread_kind: number(entry, "thread_kind", u32::MAX as u64).map_err(fail)? as u32,
                 state,
-                words: number(entry, "words", u64::MAX).map_err(&fail)?,
-                discarded_words: number(entry, "discarded_words", u64::MAX).map_err(&fail)?,
+                words: number(entry, "words", u64::MAX).map_err(fail)?,
+                discarded_words: number(entry, "discarded_words", u64::MAX).map_err(fail)?,
                 chunks,
             });
         }
@@ -290,7 +343,7 @@ pub fn parse_chunk(path: &Path, number: u64) -> std::io::Result<ChunkMeta> {
         return Ok(meta);
     }
     let mut header = [0u8; CHUNK_HEADER_BYTES as usize];
-    file.read_exact_at(&mut header, 0)?;
+    read_exact_at(&file, &mut header, 0)?;
     let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
     let half = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     if &header[..8] != CHUNK_MAGIC {
@@ -533,14 +586,9 @@ impl WordSource for StreamFiles {
             let n = ((chunk.words - within) as usize).min(out.len() - done);
             let mut bytes = vec![0u8; n * 8];
             let file = self.file(chunk)?;
-            file.read_exact_at(&mut bytes, CHUNK_HEADER_BYTES + within * 8)
-                .map_err(|error| {
-                    StreamError::at_word(
-                        Reason::Io,
-                        at,
-                        format!("{}: {error}", chunk.path.display()),
-                    )
-                })?;
+            read_exact_at(&file, &mut bytes, CHUNK_HEADER_BYTES + within * 8).map_err(|error| {
+                StreamError::at_word(Reason::Io, at, format!("{}: {error}", chunk.path.display()))
+            })?;
             for (slot, raw) in out[done..done + n].iter_mut().zip(bytes.as_chunks::<8>().0) {
                 *slot = u64::from_le_bytes(*raw);
             }
@@ -658,5 +706,43 @@ impl Recording {
         let files = StreamFiles::open(&self.dir.join("streams").join(stream.to_string()))?;
         files.set_state(self.manifest.as_ref(), stream);
         Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod positional_read_tests {
+    use super::read_exact_at;
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom},
+    };
+
+    #[test]
+    fn positional_reads_do_not_change_the_shared_file_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("words.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(path).unwrap();
+        file.seek(SeekFrom::Start(7)).unwrap();
+
+        let mut bytes = [0u8; 4];
+        read_exact_at(&file, &mut bytes, 2).unwrap();
+
+        assert_eq!(&bytes, b"2345");
+        let mut cursor_bytes = [0u8; 2];
+        file.read_exact(&mut cursor_bytes).unwrap();
+        assert_eq!(&cursor_bytes, b"78");
+    }
+
+    #[test]
+    fn positional_reads_report_short_files_as_unexpected_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("short.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = File::open(path).unwrap();
+        let mut bytes = [0u8; 4];
+
+        let error = read_exact_at(&file, &mut bytes, 0).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

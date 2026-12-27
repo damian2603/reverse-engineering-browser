@@ -1,11 +1,15 @@
 //! A script or module whose answer did not end with its last byte: every answer
 //! that names it or reads from it says so, and its bytes stay whole.
 use crate::request_har::{Store, archive, entries, reasons};
+#[cfg(unix)]
 use crate::support::evidence_packages::{
     EXPORT_PACKAGE_ROUTE, assert_untrusted_package_result, guard_stores, validate_package_http,
 };
+#[cfg(unix)]
+use crate::support::jsonl;
+#[cfg(unix)]
 use crate::support::vm::{assert_vm_document, vm_artifact};
-use crate::support::{Server, assert_contract_response, jsonl};
+use crate::support::{Server, assert_contract_response};
 use serde_json::{Value, json};
 
 async fn read(server: &Server, query: &str) -> Value {
@@ -139,38 +143,41 @@ async fn half_a_script_says_so_wherever_it_is_read() {
 
     // An evidence package takes the hash and the size of half a script, so it
     // says that it is one. The field only fits what the network can cut.
-    let chosen: Vec<Value> = made
-        .iter()
-        .map(|(id, ..)| json!({"session_id": "1", "artifact_id": id}))
-        .collect();
-    let selection = json!({"protocol_version": 1, "profile": "reb-metadata-only-v1",
-        "selection": {"events": [], "artifacts": chosen}});
-    guard_stores(&server);
-    let answer = server.action(EXPORT_PACKAGE_ROUTE, selection).await;
-    let bytes = assert_contract_response(answer, "post", EXPORT_PACKAGE_ROUTE, 200).await;
-    let mut package: Value = serde_json::from_slice(&bytes).unwrap();
-    for (id, _, bytes, completion) in &made {
-        let records = package["records"]["artifacts"].as_array().unwrap();
-        let record = records
+    #[cfg(unix)]
+    {
+        let chosen: Vec<Value> = made
             .iter()
-            .find(|item| item["key"]["artifact_id"] == *id);
-        let record = record.unwrap();
-        assert_eq!(record["byte_size"], bytes.len().to_string());
-        assert_eq!(
-            record.get("completion"),
-            completion.map(Value::from).as_ref()
-        );
+            .map(|(id, ..)| json!({"session_id": "1", "artifact_id": id}))
+            .collect();
+        let selection = json!({"protocol_version": 1, "profile": "reb-metadata-only-v1",
+            "selection": {"events": [], "artifacts": chosen}});
+        guard_stores(&server);
+        let answer = server.action(EXPORT_PACKAGE_ROUTE, selection).await;
+        let bytes = assert_contract_response(answer, "post", EXPORT_PACKAGE_ROUTE, 200).await;
+        let mut package: Value = serde_json::from_slice(&bytes).unwrap();
+        for (id, _, bytes, completion) in &made {
+            let records = package["records"]["artifacts"].as_array().unwrap();
+            let record = records
+                .iter()
+                .find(|item| item["key"]["artifact_id"] == *id);
+            let record = record.unwrap();
+            assert_eq!(record["byte_size"], bytes.len().to_string());
+            assert_eq!(
+                record.get("completion"),
+                completion.map(Value::from).as_ref()
+            );
+        }
+        let judged = validate_package_http(&server, &bytes, 200).await;
+        assert_untrusted_package_result(&judged, "valid");
+        package["records"]["artifacts"][0]["capture_origin"] = json!("compiled_script");
+        package["records"]["artifacts"][0]["execution_context_id"] = json!("5");
+        let id = origin_trace_backend::evidence_package::package_id(&package).unwrap();
+        package["package_id"] = json!(id);
+        let changed = serde_json::to_vec(&package).unwrap();
+        let judged = validate_package_http(&server, &changed, 200).await;
+        assert_untrusted_package_result(&judged, "invalid");
+        assert_eq!(judged["checks"]["metadata_profile"], "failed");
     }
-    let judged = validate_package_http(&server, &bytes, 200).await;
-    assert_untrusted_package_result(&judged, "valid");
-    package["records"]["artifacts"][0]["capture_origin"] = json!("compiled_script");
-    package["records"]["artifacts"][0]["execution_context_id"] = json!("5");
-    let id = origin_trace_backend::evidence_package::package_id(&package).unwrap();
-    package["package_id"] = json!(id);
-    let changed = serde_json::to_vec(&package).unwrap();
-    let judged = validate_package_http(&server, &changed, 200).await;
-    assert_untrusted_package_result(&judged, "invalid");
-    assert_eq!(judged["checks"]["metadata_profile"], "failed");
 
     // The module is read as far as it goes, and says why it stops.
     let route = format!("/api/wasm?artifact_id={}", made[5].0);
@@ -207,6 +214,8 @@ async fn half_a_script_says_so_wherever_it_is_read() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn an_analysis_of_half_a_script_is_partial() {
     let machine = "function run(code) { let pc=0, stack=[]; while (pc<code.length) { switch(code[pc++]) { case 1: stack.push(1); break; default: return; } } }";

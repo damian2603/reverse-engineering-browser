@@ -1,9 +1,9 @@
 //! Export of an explicitly selected package from the configured stopped
 //! stores: the request, the cooperative store reads and the finished package.
 #[cfg(unix)]
-use super::{AUDIO_OPERATIONS, signed, unsigned};
+use super::{AUDIO_OPERATIONS, Key, signed, unsigned};
 use super::{
-    Budget, CancellableWriter, EXCLUDED_SECTIONS, Key, REDACTION_PROFILE, SEMANTICS_PROFILE,
+    Budget, CancellableWriter, EXCLUDED_SECTIONS, REDACTION_PROFILE, SEMANTICS_PROFILE,
     SERIALIZATION_PROFILE, array, canonical, coverage_observations, digest, key, key_value,
     normalized,
     parse::{ParseError, parse},

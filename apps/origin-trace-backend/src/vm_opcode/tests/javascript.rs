@@ -3,6 +3,8 @@
 //! selector proofs.
 use super::*;
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn owned_effects_bind_exact_sources_and_keep_observed_rows_inferred() {
     for source in [
@@ -45,6 +47,8 @@ fn owned_effects_bind_exact_sources_and_keep_observed_rows_inferred() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn owned_byte_layout_characterizes_verified_snapshot_without_executing_source() {
     let source = include_str!("../../../../../tools/fixtures/vm-workspace-effects/stack.js");
@@ -60,6 +64,8 @@ fn owned_byte_layout_characterizes_verified_snapshot_without_executing_source() 
     assert_schema(&document);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn production_walk_retains_unknown_frontier_and_unreachable_bytes() {
     let source = include_str!("../../../../../tools/fixtures/vm-workspace-effects/stack.js");
@@ -86,6 +92,8 @@ fn production_walk_retains_unknown_frontier_and_unreachable_bytes() {
     assert_schema(&document);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn stack_and_register_fixtures_produce_bounded_workspaces() {
     let (_, stack_analysis, stack) = analyze(&fixture("stack-vm.js"), &[event(80)]);
@@ -154,6 +162,8 @@ fn stack_and_register_fixtures_produce_bounded_workspaces() {
     assert_schema(&register);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn javascript_dispatch_without_a_handler_table_stays_a_candidate() {
     let source = "function run(code, pc, stack, table) {\nwhile (pc < code.length) { const opcode = code[pc++]; table[opcode](stack); stack.push(1); }\n}";
@@ -198,6 +208,8 @@ fn javascript_dispatch_without_a_handler_table_stays_a_candidate() {
         .expect("handler-less JavaScript analysis");
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn packed_long_switch_does_not_create_a_workspace() {
     let (_, analysis, workspace) = analyze(&fixture("packed-non-vm.js"), &[]);
@@ -207,6 +219,8 @@ fn packed_long_switch_does_not_create_a_workspace() {
     assert_schema(&workspace);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn an_empty_document_says_what_it_could_not_read() {
     let (root, _, workspace) = analyze(&fixture("packed-non-vm.js"), &[]);
@@ -333,6 +347,8 @@ fn operand_guesses_are_bounded_adjacent_and_explicit_when_unknown() {
     }
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn position_and_saved_state_selectors_do_not_invent_opcodes() {
     for expression in [
@@ -402,6 +418,8 @@ fn every_distinct_opcode_candidate_is_kept() {
     assert_eq!(handlers.last().unwrap()["opcode"], 1499);
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 /// An interpreter with more cases, unreported opcodes, and observed claims
 /// than producers before 2.21.0 kept (1024 handlers, 256 unknowns, 256
 /// claims) is kept whole, and the schema and shipped viewer accept it.
@@ -450,6 +468,8 @@ fn large_javascript_interpreter_keeps_every_handler_unknown_and_claim() {
     assert_ui_accepts(root.path());
 }
 
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 #[test]
 fn mutable_and_late_selectors_stay_unknown_and_fallthrough_cites_shared_body() {
     for source in [

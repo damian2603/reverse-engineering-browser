@@ -33,10 +33,13 @@ fn session_dir_reads_only_its_own_endpoint_file() {
     let error = read_session_endpoint(&missing).unwrap_err().to_string();
     assert!(error.contains("research-ui.endpoint"), "{error}");
     assert!(error.contains("no newer session"), "{error}");
-    let link = root.path().join("linked");
-    std::os::unix::fs::symlink(&newer, &link).unwrap();
-    let error = read_session_endpoint(&link).unwrap_err().to_string();
-    assert!(error.contains("symlink"), "{error}");
+    #[cfg(unix)]
+    {
+        let link = root.path().join("linked");
+        std::os::unix::fs::symlink(&newer, &link).unwrap();
+        let error = read_session_endpoint(&link).unwrap_err().to_string();
+        assert!(error.contains("symlink"), "{error}");
+    }
     let handshake = root.path().join("handshake");
     std::fs::write(&handshake, "http://127.0.0.1:9/?native=1\n").unwrap();
     let error = read_endpoint_file(&handshake).unwrap_err().to_string();

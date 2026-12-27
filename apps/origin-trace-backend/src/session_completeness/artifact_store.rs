@@ -783,5 +783,6 @@ pub fn read(artifacts: &Path, verify: bool, deadline: Instant) -> Store {
     }
 }
 
-#[cfg(test)]
+// Uses POSIX symlinks, PermissionsExt, and geteuid.
+#[cfg(all(test, unix))]
 mod tests;

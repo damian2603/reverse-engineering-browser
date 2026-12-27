@@ -7,6 +7,8 @@ mod analyst;
 mod api_collection;
 mod artifacts;
 mod backend_map;
+// Uses Unix broker socket and shell program fixtures.
+#[cfg(unix)]
 mod browser_control;
 mod capture;
 mod cli;
@@ -21,7 +23,11 @@ mod deobfuscator_worker;
 mod error_codes;
 mod events;
 mod evidence_comparison;
+// Guarded evidence export uses Unix-only evidence::frozen.
+#[cfg(unix)]
 mod evidence_export;
+// Guarded evidence export uses Unix-only evidence::frozen.
+#[cfg(unix)]
 mod evidence_export_integrity;
 mod evidence_package;
 mod float32;
@@ -40,10 +46,16 @@ mod request_har;
 mod requests;
 mod retired_cdp;
 mod session;
+// Uses Unix flock / FileExt::write_all_at.
+#[cfg(unix)]
 mod session_completeness;
 mod session_summary;
+// Uses Unix shell worker fixtures.
+#[cfg(unix)]
 mod source_facts;
 mod source_format;
+// Uses std::os::unix::fs::FileExt::write_all_at.
+#[cfg(unix)]
 mod stored_files;
 mod support;
 mod transport;
@@ -59,6 +71,8 @@ mod wasm_names;
 mod wasm_runs;
 mod websockets;
 mod worker_answers;
+// Uses Unix flock/process workspace writer lease fixtures.
+#[cfg(unix)]
 mod workspace_lease;
 mod xrefs;
 

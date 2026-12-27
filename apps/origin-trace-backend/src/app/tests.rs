@@ -666,13 +666,24 @@ async fn app_with_requests(requests: u64) -> (tempfile::TempDir, Arc<App>) {
     options.socket = Some(root.path().join("absent.sock"));
     options.broker_pid = Some(i32::MAX);
     for store in ["events", "trace", "signals"] {
-        use std::os::unix::fs::OpenOptionsExt;
         let guard = root.path().join(format!("{store}.jsonl.reb-lock-v1"));
-        let mut private = std::fs::OpenOptions::new();
-        let mut file = private
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut private = std::fs::OpenOptions::new();
+            private
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(guard)
+                .unwrap()
+        };
+        #[cfg(windows)]
+        let mut file = crate::windows_platform::create_new_private_file(&guard, false).unwrap();
+        #[cfg(not(any(unix, windows)))]
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
             .open(guard)
             .unwrap();
         std::io::Write::write_all(&mut file, b"REB_EVIDENCE_GUARD_V1\n").unwrap();
@@ -760,6 +771,8 @@ async fn pages_and_bounded_maps_wait_for_an_export_place_and_archives_do_not() {
 }
 
 /// Nothing a map said of cleared evidence stays in memory.
+// Depends on evidence::clear_stores (fail-closed 503 on Windows until ported).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_clear_forgets_the_maps_that_were_kept() {
     let (_root, app) = app_with_requests(3).await;

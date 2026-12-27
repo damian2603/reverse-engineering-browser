@@ -1,10 +1,14 @@
 //! Tests of the reader against independent writers and executors.
 pub(crate) mod asm;
 mod cases;
+// Submodules below use Unix FileExt, getrusage, geteuid, PermissionsExt, or symlinks.
+#[cfg(unix)]
 mod changed;
 mod damage;
 mod decode;
+#[cfg(unix)]
 mod definitions;
+#[cfg(unix)]
 mod dispatch;
 pub(crate) mod dispatch_labels;
 mod dispatch_places;
@@ -21,11 +25,14 @@ mod inputs;
 mod inputs_more;
 mod inputs_rules;
 mod js_cases;
+#[cfg(unix)]
 mod js_folder;
+#[cfg(unix)]
 mod js_folder_cases;
 mod js_fuzz;
 mod js_ref;
 mod jspi;
+#[cfg(unix)]
 mod large;
 mod legacy_exceptions;
 pub(crate) mod light;
@@ -34,8 +41,10 @@ pub(crate) mod reader;
 mod recording_verdict;
 pub(crate) mod reference;
 mod refusals;
+#[cfg(unix)]
 mod repair;
 mod scripts;
+#[cfg(unix)]
 mod service;
 mod stale;
 mod verdicts;

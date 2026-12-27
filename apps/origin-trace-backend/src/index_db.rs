@@ -33,7 +33,8 @@ mod anchors;
 mod health;
 mod open;
 mod temporary;
-#[cfg(test)]
+// Uses POSIX PermissionsExt and symlinks to test read-only/hostile sidecars.
+#[cfg(all(test, unix))]
 mod tests;
 pub mod unreadable;
 

@@ -498,6 +498,8 @@ mod tests {
         assert!(!whitespace_only("ab", "a b c"));
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn contained_worker_formats_caches_and_refuses_broken_syntax() {
         let service = SourceFormat::default();
@@ -578,6 +580,8 @@ mod tests {
         }
     }
 
+    // Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn long_call_and_index_chains_are_laid_out_at_any_depth() {
         let service = SourceFormat::default();
