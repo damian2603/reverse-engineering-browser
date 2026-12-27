@@ -114,7 +114,10 @@ middle group so its last look reads the final events, and the launcher
 refuses to start without it.
 
 Not yet: native Console binding read and recorder restart while
-Brave runs.
+Brave runs. The remaining Windows parity queue (Brave artifact and
+acceptance, live Wasm instance entry, replay sandbox, signing and
+WebView2 decisions) is
+[`docs/development/windows-parity-audit.md`](../../docs/development/windows-parity-audit.md).
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`, the summary and

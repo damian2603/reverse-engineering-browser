@@ -50,9 +50,13 @@ an existing one, and non-ASCII session paths are supported end to end
 ## Known limits of the preview
 
 - Unsigned: SmartScreen warns on first run. Verify the manifest.
-- Shields filter-list installation/update is not ported; lists already
-  in the profile load, and the launcher reports `loaded` or
-  `not_confirmed` explicitly.
+- Shields filter lists install from a prepared folder
+  (`--brave-components DIR` or `REB_BRAVE_COMPONENTS`) before Brave
+  starts, fail-closed, with the installed version and SHA-256 in the
+  session's `capture-configuration-v1.json`; `--shields-lists` alone
+  loads lists already in the profile. Either way the launcher reports
+  `loaded` or `not_confirmed` explicitly. Installation against a real
+  Brave artifact is part of the acceptance gate below.
 - Brave is asked to close gracefully first (`WM_CLOSE` to its visible
   main window(s), bounded wait), with `CTRL_BREAK_EVENT`, termination
   and kill as logged fallbacks when no main window is found or Brave
@@ -63,4 +67,5 @@ an existing one, and non-ASCII session paths are supported end to end
 - The WebView2 runtime is not packaged (evergreen runtime, or a
   fixed-version one via the host's `--runtime-dir`).
 - Capture acceptance on a real Brave artifact is still the open gate;
-  see `windows-acceptance-runbook.md`.
+  see `windows-acceptance-runbook.md`. The full remaining-gap queue is
+  [`windows-parity-audit.md`](windows-parity-audit.md).
