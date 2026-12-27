@@ -4,7 +4,9 @@
 Starts the three helpers through the launcher's own logic (Session,
 Job Object, listening-line readiness, identical --socket strings),
 signals capture-stop through the named event, and asserts the broker
-exits cleanly and every log shows its listening line. The backend and
+exits cleanly and every log shows its listening line. Stopping drains
+the recorder last and verifies the recording, so the smoke also asserts
+the verdict line and both verification reports. The backend and
 Brave are deliberately out of scope: this proves the launcher can bring
 the helpers up and stop capture without a probe connect.
 
@@ -33,6 +35,8 @@ SMOKE_BINARIES = {
     "broker": "reb-event-broker.exe",
     "artifact-receiver": "reb-artifact-receiver.exe",
     "recorder": "reb-recorder.exe",
+    # Not started as a child: stop_all runs it to verify the recording.
+    "recording-verify": "reb-recording-verify.exe",
 }
 
 
@@ -84,8 +88,15 @@ def smoke_plan(build_dir: Path, session_dir: Path, session_id: int) -> dict:
             "recorder": launcher.recorder_command(binaries, paths, options),
         },
         "listening_lines": {
-            name: launcher.LISTENING_LINES[name] for name in SMOKE_BINARIES
+            name: launcher.LISTENING_LINES[name]
+            for name in ("broker", "artifact-receiver", "recorder")
         },
+        "recording_verify_command": launcher.recording_verify_command(
+            binaries, paths
+        ),
+        "recorder_recover_command": launcher.recorder_recover_command(
+            binaries, paths
+        ),
         "capture_stop_event": launcher.capture_stop_event_name(
             paths.broker_socket
         ),
@@ -127,7 +138,8 @@ def run_smoke(build_dir: Path, session_root: Path, timeout: float) -> None:
         launcher.create_user_only_directory(sub)
     check(not paths.token_file.exists(), "no stale token file")
 
-    session = launcher.Session(paths=paths, job=launcher.JobObject())
+    session = launcher.Session(paths=paths, job=launcher.JobObject(),
+                               binaries=binaries, options=options)
     children: dict[str, launcher.Child] = {}
     try:
         commands = {
@@ -167,6 +179,21 @@ def run_smoke(build_dir: Path, session_root: Path, timeout: float) -> None:
     finally:
         session.stop_all(grace_seconds=timeout)
 
+    # No page thread ever stored a stream, so the honest verdict is
+    # EMPTY, and both reports sit beside the recording.
+    check(
+        session.recording_summary.startswith("Recording EMPTY"),
+        f"recorder drained and verified: {session.recording_summary}",
+    )
+    check(
+        paths.recording_verification_text.is_file()
+        and paths.recording_verification_json.is_file(),
+        "recording-verification.txt/.json written",
+    )
+    check(
+        session.recorder_exit_status == 0,
+        f"recorder drained cleanly (exit {session.recorder_exit_status})",
+    )
     for name, child in children.items():
         check(
             child.process.poll() is not None,
