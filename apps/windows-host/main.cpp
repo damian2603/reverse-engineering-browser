@@ -46,6 +46,7 @@
 #include <wrl.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
