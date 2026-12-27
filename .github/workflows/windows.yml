@@ -75,6 +75,9 @@ jobs:
       - name: Run the broker and artifact receiver end to end
         run: python tests/windows_e2e.py build-windows/Release
 
+      - name: Run the Windows launcher unit tests
+        run: python scripts/windows/test_run_live_session.py
+
       - name: Run the Windows launcher smoke test
         run: python scripts/windows/test_launcher_smoke.py build-windows/Release
 
