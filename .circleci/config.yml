@@ -490,7 +490,7 @@ commands:
             $braveDir = Join-Path $root 'browser\worktree\src\brave'
             Push-Location $braveDir
             try {
-              corepack pnpm run build -- Component --target_os=win --target_arch=x64 --prepare_only
+              corepack pnpm run build Component --target_os=win --target_arch=x64 --prepare_only
               if ($LASTEXITCODE -ne 0) { throw "brave prepare failed with exit code $LASTEXITCODE" }
             } finally { Pop-Location }
             $src = Join-Path $root 'browser\worktree\src'
