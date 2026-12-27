@@ -81,7 +81,9 @@ fn the_native_debugger_tools_are_effectful_and_refuse_without_a_peer() {
         json!({"name": "native_debugger_action", "arguments": {"body": {
             "action": "select_document", "target_id": "22", "confirm_pause": true}}}),
     );
-    let expected = if cfg!(unix) {
+    // Windows speaks the same named-pipe transport as Unix now, so the
+    // no-peer refusal is the Unix one there too.
+    let expected = if cfg!(any(unix, windows)) {
         "no page paused, stepped or resumed"
     } else {
         "not available on this platform. Nothing was sent."
