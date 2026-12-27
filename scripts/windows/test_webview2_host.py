@@ -116,7 +116,12 @@ def main(argv: list[str]) -> int:
             f"--check finds the runtime (exit {checked.returncode}): "
             f"{checked.stdout.strip()} {checked.stderr.strip()}",
         )
-        with tempfile.TemporaryDirectory() as profile:
+        # ignore_cleanup_errors: the WebView2 browser process can hold
+        # profile files (Favicons) briefly after the host exits; the
+        # smoke verdict is the host's exit, not temp-dir deletion.
+        with tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True
+        ) as profile:
             smoked = run_host(
                 host,
                 "--url",
