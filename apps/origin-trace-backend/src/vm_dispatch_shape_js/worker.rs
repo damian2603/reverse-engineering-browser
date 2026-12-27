@@ -270,12 +270,10 @@ pub(crate) fn worker_command_for(
         vec![std::ffi::OsString::from(flag)]
     };
     #[cfg(test)]
-    if let Some(fault) = WORKER_FAULT.get() {
-        if fault != "capabilities" {
-            args.push(std::ffi::OsString::from(format!(
-                "--reb-js-test-fault={fault}"
-            )));
-        }
+    if let Some(fault) = WORKER_FAULT.get().filter(|fault| *fault != "capabilities") {
+        args.push(std::ffi::OsString::from(format!(
+            "--reb-js-test-fault={fault}"
+        )));
     }
     command.args(&args);
     Ok(crate::worker::WorkerLaunch {
