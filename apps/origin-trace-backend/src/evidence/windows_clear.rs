@@ -197,32 +197,36 @@ impl Store {
                 unavailable()
             }
         })?;
-        let store = (|| {
-            let mut marker = [0u8; GUARD_MARKER.len()];
-            guard
-                .seek(SeekFrom::Start(0))
-                .and_then(|_| guard.read_exact(&mut marker))
-                .map_err(|_| unavailable())?;
-            if marker != GUARD_MARKER
-                || !windows_platform::same_file(&guard, &guard_path).unwrap_or(false)
-            {
-                return Err(unavailable());
+        let mut marker = [0u8; GUARD_MARKER.len()];
+        let checked = guard
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| guard.read_exact(&mut marker))
+            .map_err(|_| unavailable())
+            .and_then(|_| {
+                if marker != GUARD_MARKER
+                    || !windows_platform::same_file(&guard, &guard_path).unwrap_or(false)
+                {
+                    Err(unavailable())
+                } else {
+                    PinnedFile::open(root_path.join(basename))
+                }
+            });
+        let file = match checked {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = windows_platform::unlock(&guard);
+                return Err(error);
             }
-            let file = PinnedFile::open(root_path.join(basename))?;
-            Ok(Self {
-                root,
-                root_path,
-                configured_root,
-                guard,
-                guard_stamp,
-                guard_path,
-                file,
-            })
-        })();
-        if store.is_err() {
-            let _ = windows_platform::unlock(&guard);
-        }
-        let store = store?;
+        };
+        let store = Self {
+            root,
+            root_path,
+            configured_root,
+            guard,
+            guard_stamp,
+            guard_path,
+            file,
+        };
         store.verify()?;
         Ok(store)
     }
@@ -245,7 +249,7 @@ impl Store {
             || !windows_platform::validate_handle_security(self.root.as_raw_handle(), false, true)
             || !windows_platform::same_file(&self.root, &self.root_path).unwrap_or(false)
             // A retargeted configured symlink or junction is a different root.
-            || self.configured_root.canonicalize().ok().as_deref() != Some(&self.root_path)
+            || self.configured_root.canonicalize().ok().as_deref() != Some(self.root_path.as_path())
         {
             return Err(changed());
         }
