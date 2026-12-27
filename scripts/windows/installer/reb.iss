@@ -107,8 +107,7 @@ begin
         'The Microsoft Edge WebView2 Runtime (version ' +
         IntToStr(WebView2MinimumMajor) + ' or newer) was not found on ' +
         'this PC. It is normally installed with Windows/Edge and ' +
-        'updates itself; this installer does not bundle it.' + #13#10 +
-        #13#10 +
+        'updates itself; this installer does not bundle it.' + #13#10 + #13#10 +
         'Without it the Origin Trace window (--webview-host) will ' +
         'refuse to open; everything else still works. Install the ' +
         'runtime from ' +
