@@ -63,7 +63,22 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 function Write-Log([string]$Message) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
   Write-Host $line
-  Add-Content -Path $script:LogFile -Value $line
+  # Share-safe append with retry: a human tailing the log (Get-Content
+  # -Wait) or a second bootstrap instance must never fail the build
+  # (2026-12-27: init died on 'bootstrap.log being used by another
+  # process' while reporting the real SSL error). Logging is
+  # best-effort; the console copy above always survives.
+  for ($i = 0; $i -lt 10; $i++) {
+    try {
+      $fs = [IO.File]::Open($script:LogFile, [IO.FileMode]::Append,
+        [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+      try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($line + "`r`n")
+        $fs.Write($bytes, 0, $bytes.Length)
+      } finally { $fs.Dispose() }
+      return
+    } catch { Start-Sleep -Milliseconds 200 }
+  }
 }
 
 function Get-FreeGiB { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
@@ -80,7 +95,10 @@ function Write-Status([string]$State, [string]$Detail = '') {
     "log: $script:LogFile",
     "artifact: $(Join-Path $WorkDir 'brave-windows-component.zip')"
   )
-  Set-Content -Path $script:StatusFile -Value $lines
+  for ($i = 0; $i -lt 10; $i++) {
+    try { Set-Content -Path $script:StatusFile -Value $lines; break }
+    catch { Start-Sleep -Milliseconds 200 }
+  }
 }
 
 function Get-State {
@@ -191,7 +209,50 @@ function Get-VsPath {
   return $null
 }
 
+function Set-SslCertEnv {
+  # depot_tools vpython ships a bare CPython with no certifi and no
+  # Windows-store integration, so install_extra_deps.py died with
+  # CERTIFICATE_VERIFY_FAILED (unable to get local issuer) on the
+  # fresh WS2025 image (2026-12-27). Export the Windows root store
+  # to a PEM bundle and point OpenSSL-based clients at it; the env
+  # is inherited by pnpm -> sync.ts -> vpython children. Also try
+  # certifi from the installed Python as a second source.
+  $pem = Join-Path $WorkDir 'windows-roots.pem'
+  try {
+    $certs = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction Stop
+    $sb = [Text.StringBuilder]::new()
+    foreach ($c in $certs) {
+      [void]$sb.AppendLine('-----BEGIN CERTIFICATE-----')
+      [void]$sb.AppendLine([Convert]::ToBase64String($c.RawData,
+        [Base64FormattingOptions]::InsertLineBreaks))
+      [void]$sb.AppendLine('-----END CERTIFICATE-----')
+    }
+    if ($certs.Count -gt 0) {
+      [IO.File]::WriteAllText($pem, $sb.ToString())
+    }
+  } catch { Write-Log "root store export failed: $_" }
+  if (-not (Test-Path $pem)) {
+    $py = 'C:\Python312\python.exe'
+    if (Test-Path $py) {
+      & $py -m pip install --quiet certifi 2>$null
+      $found = & $py -c "import certifi; print(certifi.where())" 2>$null
+      if ($found -and (Test-Path $found)) { $pem = $found }
+    }
+  }
+  if (Test-Path $pem) {
+    $env:SSL_CERT_FILE = $pem
+    $env:REQUESTS_CA_BUNDLE = $pem
+    [Environment]::SetEnvironmentVariable('SSL_CERT_FILE', $pem, 'Machine')
+    Write-Log "SSL_CERT_FILE=$pem"
+  } else {
+    Write-Log 'WARNING: no CA bundle available; HTTPS from vpython may fail'
+  }
+  # Refresh root certs from Windows Update as belt-and-braces.
+  try { & certutil.exe -generateSSTFromWU (Join-Path $WorkDir 'roots.sst') | Out-Null } catch { }
+}
+
 function Set-BuildEnv {
+  Set-SslCertEnv
   $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
   $env:DEPOT_TOOLS_UPDATE = '0'
   # 4 vCPU / 16 GiB: cap parallel clang/lld like CircleCI did; uncapped
