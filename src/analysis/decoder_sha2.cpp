@@ -49,11 +49,13 @@ class Sha256 final {
     const std::uint64_t bit_size = static_cast<std::uint64_t>(total_size_) * 8U;
     block_[block_size_++] = 0x80U;
     if (block_size_ > 56) {
-      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.end(), 0U);
+      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_),
+                block_.end(), std::uint8_t{0});
       Transform();
       block_size_ = 0;
     }
-    std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.begin() + 56, 0U);
+    std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_),
+              block_.begin() + 56, std::uint8_t{0});
     for (std::size_t index = 0; index < 8; ++index) {
       block_[63 - index] = static_cast<std::uint8_t>(bit_size >> (index * 8U));
     }
@@ -183,11 +185,13 @@ class Sha512 final {
     const std::uint64_t high_bits = static_cast<std::uint64_t>(total_size_) >> 61U;
     block_[block_size_++] = 0x80U;
     if (block_size_ > 112) {
-      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.end(), 0U);
+      std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_),
+                block_.end(), std::uint8_t{0});
       Transform();
       block_size_ = 0;
     }
-    std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_), block_.begin() + 112, 0U);
+    std::fill(block_.begin() + static_cast<std::ptrdiff_t>(block_size_),
+              block_.begin() + 112, std::uint8_t{0});
     for (std::size_t index = 0; index < 8; ++index) {
       block_[119 - index] = static_cast<std::uint8_t>(high_bits >> (index * 8U));
       block_[127 - index] = static_cast<std::uint8_t>(low_bits >> (index * 8U));
