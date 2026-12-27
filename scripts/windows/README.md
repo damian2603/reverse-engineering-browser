@@ -54,3 +54,26 @@ path filter in `.github/workflows/windows.yml`):
       - name: Run the Windows launcher smoke test
         run: python scripts/windows/test_launcher_smoke.py build-windows/Release
 ```
+
+## Release ZIP packaging
+
+`package_zip.py` assembles the unsigned Windows preview package from a Brave
+component build directory, the standalone services build directory, the
+Origin Trace backend executable and the launcher:
+
+```sh
+python scripts/windows/package_zip.py \
+  --brave-dir out/Component_x64 \
+  --services-dir build-windows/Release \
+  --backend target/release/origin-trace-backend.exe \
+  --version 0.1.0 --commit "$(git rev-parse --short HEAD)"
+python scripts/windows/package_zip.py --verify reb-windows-0.1.0.zip
+```
+
+Layout: `brave/` (component build, debug/link artifacts excluded), `bin/`
+(broker, artifact receiver, recorder, console, optional decoder, backend),
+`launcher/run_live_session.py`, generated `README-WINDOWS.md`, and
+`MANIFEST.json` with version, commit, `signed: false` and per-file SHA-256.
+A missing `brave.exe`, service, backend or launcher refuses the package.
+`--verify` re-checks every file against the manifest and flags unlisted
+files. Pure-logic tests: `test_package_zip.py`.

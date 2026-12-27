@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Assemble the Windows release ZIP: Brave component build + services + backend.
+
+Layout inside the archive (single top-level directory):
+
+    reb-windows-<version>/
+      brave/                  Brave component build (brave.exe + DLLs + data)
+      bin/                    reb-event-broker.exe, reb-artifact-receiver.exe,
+                              reb-recorder.exe, reb-console.exe,
+                              reb-decoder.exe (optional), origin-trace-backend.exe
+      launcher/               run_live_session.py
+      README-WINDOWS.md       generated run instructions
+      MANIFEST.json           provenance: version, commit, per-file SHA-256
+
+Fail-closed: a missing brave.exe, service, backend or launcher refuses the
+package instead of shipping a silently incomplete ZIP. Debug/link artifacts
+(*.pdb, *.lib, *.exp, *.obj, *.ilk) never enter the archive. The ZIP is
+deterministic: sorted entries, fixed timestamps.
+
+Verify an existing package against its manifest:
+
+    python scripts/windows/package_zip.py --verify reb-windows-0.1.0.zip
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+SERVICES = (
+    "reb-event-broker.exe",
+    "reb-artifact-receiver.exe",
+    "reb-recorder.exe",
+    "reb-console.exe",
+)
+OPTIONAL_SERVICES = ("reb-decoder.exe",)
+BACKEND_NAME = "origin-trace-backend.exe"
+EXCLUDED_SUFFIXES = {".pdb", ".lib", ".exp", ".obj", ".ilk", ".iobj", ".ipdb"}
+FIXED_DATE = (2026, 1, 1, 0, 0, 0)
+MANIFEST_NAME = "MANIFEST.json"
+README_NAME = "README-WINDOWS.md"
+
+
+class PackageError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Entry:
+    arcname: str
+    source: Path | None  # None for generated content
+    content: bytes | None = None
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def brave_entries(brave_dir: Path, root: str) -> list[Entry]:
+    if not (brave_dir / "brave.exe").is_file():
+        raise PackageError(f"brave.exe not found in {brave_dir}")
+    entries = []
+    for path in sorted(brave_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() in EXCLUDED_SUFFIXES:
+            continue
+        relative = path.relative_to(brave_dir).as_posix()
+        entries.append(Entry(f"{root}/brave/{relative}", path))
+    return entries
+
+
+def plan_entries(
+    brave_dir: Path,
+    services_dir: Path,
+    backend: Path,
+    launcher: Path,
+    version: str,
+) -> list[Entry]:
+    root = f"reb-windows-{version}"
+    entries = brave_entries(brave_dir, root)
+    for name in SERVICES:
+        source = services_dir / name
+        if not source.is_file():
+            raise PackageError(f"required service missing: {source}")
+        entries.append(Entry(f"{root}/bin/{name}", source))
+    for name in OPTIONAL_SERVICES:
+        source = services_dir / name
+        if source.is_file():
+            entries.append(Entry(f"{root}/bin/{name}", source))
+    if not backend.is_file():
+        raise PackageError(f"backend missing: {backend}")
+    entries.append(Entry(f"{root}/bin/{BACKEND_NAME}", backend))
+    if not launcher.is_file():
+        raise PackageError(f"launcher missing: {launcher}")
+    entries.append(Entry(f"{root}/launcher/run_live_session.py", launcher))
+    entries.append(
+        Entry(f"{root}/{README_NAME}", None, readme_text(version).encode())
+    )
+    return sorted(entries, key=lambda entry: entry.arcname)
+
+
+def readme_text(version: str) -> str:
+    return f"""# Reverse Engineering Browser — Windows {version}
+
+Unsigned preview build. Windows SmartScreen will warn on first run;
+only run packages whose MANIFEST.json SHA-256 entries you have verified:
+
+    python scripts\\windows\\package_zip.py --verify reb-windows-{version}.zip
+
+## Run a capture session
+
+Requires Python 3.11+ on PATH. From the extracted directory:
+
+    python launcher\\run_live_session.py --help
+
+Point the launcher at the packaged binaries: services and backend live in
+`bin\\`, Brave in `brave\\brave.exe`. Session data is created in a fresh
+user-only directory; the launcher refuses to reuse an existing one.
+
+## Contents
+
+- `brave/` — instrumented Brave component build (overlay probes included)
+- `bin/` — event broker, artifact receiver, recorder, native console,
+  Origin Trace backend
+- `launcher/` — live-session launcher
+- `MANIFEST.json` — provenance and per-file SHA-256
+"""
+
+
+def manifest_for(entries: list[Entry], version: str, commit: str) -> dict:
+    files = {}
+    for entry in entries:
+        if entry.content is not None:
+            files[entry.arcname] = {
+                "sha256": sha256_bytes(entry.content),
+                "size": len(entry.content),
+            }
+        else:
+            assert entry.source is not None
+            files[entry.arcname] = {
+                "sha256": sha256_file(entry.source),
+                "size": entry.source.stat().st_size,
+            }
+    return {
+        "format": "reb-windows-package-v1",
+        "version": version,
+        "commit": commit,
+        "signed": False,
+        "files": files,
+    }
+
+
+def build_package(
+    brave_dir: Path,
+    services_dir: Path,
+    backend: Path,
+    launcher: Path,
+    version: str,
+    commit: str,
+    output: Path,
+) -> dict:
+    entries = plan_entries(brave_dir, services_dir, backend, launcher, version)
+    manifest = manifest_for(entries, version, commit)
+    root = f"reb-windows-{version}"
+    manifest_entry = Entry(
+        f"{root}/{MANIFEST_NAME}",
+        None,
+        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
+    )
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for entry in [*entries, manifest_entry]:
+            info = zipfile.ZipInfo(entry.arcname, date_time=FIXED_DATE)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            data = entry.content if entry.content is not None else None
+            if data is None:
+                assert entry.source is not None
+                data = entry.source.read_bytes()
+            archive.writestr(info, data)
+    return manifest
+
+
+def verify_package(package: Path) -> list[str]:
+    """Return a list of problems; empty means the package matches its manifest."""
+    problems: list[str] = []
+    with zipfile.ZipFile(package) as archive:
+        names = archive.namelist()
+        manifests = [n for n in names if n.endswith("/" + MANIFEST_NAME)]
+        if len(manifests) != 1:
+            return [f"expected exactly one {MANIFEST_NAME}, found {len(manifests)}"]
+        manifest = json.loads(archive.read(manifests[0]))
+        listed = manifest.get("files", {})
+        for arcname, record in listed.items():
+            if arcname not in names:
+                problems.append(f"missing: {arcname}")
+                continue
+            data = archive.read(arcname)
+            if len(data) != record["size"]:
+                problems.append(f"size mismatch: {arcname}")
+            elif sha256_bytes(data) != record["sha256"]:
+                problems.append(f"sha256 mismatch: {arcname}")
+        for name in names:
+            if name != manifests[0] and name not in listed:
+                problems.append(f"unlisted file: {name}")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", type=Path, help="verify a package ZIP")
+    parser.add_argument("--brave-dir", type=Path)
+    parser.add_argument("--services-dir", type=Path)
+    parser.add_argument("--backend", type=Path)
+    default_launcher = Path(__file__).with_name("run_live_session.py")
+    parser.add_argument("--launcher", type=Path, default=default_launcher)
+    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--commit", default="unknown")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.verify is not None:
+            problems = verify_package(args.verify)
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            status = "OK" if not problems else f"{len(problems)} problem(s)"
+            print("verify: " + status)
+            return 0 if not problems else 1
+        missing = [
+            flag
+            for flag, value in (
+                ("--brave-dir", args.brave_dir),
+                ("--services-dir", args.services_dir),
+                ("--backend", args.backend),
+            )
+            if value is None
+        ]
+        if missing:
+            parser.error("required: " + ", ".join(missing))
+        output = args.output or Path(f"reb-windows-{args.version}.zip")
+        manifest = build_package(
+            args.brave_dir,
+            args.services_dir,
+            args.backend,
+            args.launcher,
+            args.version,
+            args.commit,
+            output,
+        )
+    except PackageError as error:
+        print(f"package refused: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"{output}: {len(manifest['files'])} files, "
+        f"sha256 {sha256_file(output)}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

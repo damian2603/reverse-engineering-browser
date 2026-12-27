@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Pure-logic tests for package_zip.py (run anywhere, no Windows needed)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import package_zip
+
+
+def make_tree(base: Path) -> dict[str, Path]:
+    brave = base / "brave"
+    (brave / "locales").mkdir(parents=True)
+    (brave / "brave.exe").write_bytes(b"brave")
+    (brave / "chrome.dll").write_bytes(b"dll")
+    (brave / "brave.exe.pdb").write_bytes(b"symbols")
+    (brave / "locales" / "en-US.pak").write_bytes(b"pak")
+    services = base / "services"
+    services.mkdir()
+    for name in package_zip.SERVICES:
+        (services / name).write_bytes(name.encode())
+    backend = base / "origin-trace-backend.exe"
+    backend.write_bytes(b"backend")
+    launcher = base / "run_live_session.py"
+    launcher.write_text("# launcher\n")
+    return {
+        "brave": brave,
+        "services": services,
+        "backend": backend,
+        "launcher": launcher,
+    }
+
+
+class PackageZipTest(unittest.TestCase):
+    def build(self, base: Path) -> Path:
+        tree = make_tree(base)
+        output = base / "reb-windows-0.1.0.zip"
+        package_zip.build_package(
+            tree["brave"],
+            tree["services"],
+            tree["backend"],
+            tree["launcher"],
+            "0.1.0",
+            "abc1234",
+            output,
+        )
+        return output
+
+    def test_layout_excludes_debug_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = self.build(Path(tmp))
+            with zipfile.ZipFile(output) as archive:
+                names = archive.namelist()
+            self.assertIn("reb-windows-0.1.0/brave/brave.exe", names)
+            self.assertIn("reb-windows-0.1.0/brave/locales/en-US.pak", names)
+            self.assertNotIn("reb-windows-0.1.0/brave/brave.exe.pdb", names)
+            self.assertIn("reb-windows-0.1.0/bin/reb-recorder.exe", names)
+            self.assertIn("reb-windows-0.1.0/bin/origin-trace-backend.exe", names)
+            self.assertIn(
+                "reb-windows-0.1.0/launcher/run_live_session.py", names
+            )
+            self.assertIn("reb-windows-0.1.0/README-WINDOWS.md", names)
+            self.assertIn("reb-windows-0.1.0/MANIFEST.json", names)
+
+    def test_manifest_provenance_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = self.build(Path(tmp))
+            with zipfile.ZipFile(output) as archive:
+                manifest = json.loads(
+                    archive.read("reb-windows-0.1.0/MANIFEST.json")
+                )
+            self.assertEqual(manifest["commit"], "abc1234")
+            self.assertFalse(manifest["signed"])
+            record = manifest["files"]["reb-windows-0.1.0/brave/brave.exe"]
+            self.assertEqual(record["size"], 5)
+            self.assertEqual(record["sha256"], package_zip.sha256_bytes(b"brave"))
+            self.assertEqual(package_zip.verify_package(output), [])
+
+    def test_verify_detects_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            output = self.build(base)
+            tampered = base / "tampered.zip"
+            with zipfile.ZipFile(output) as source, zipfile.ZipFile(
+                tampered, "w"
+            ) as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name.endswith("brave.exe"):
+                        data = b"evil!"
+                    target.writestr(name, data)
+            problems = package_zip.verify_package(tampered)
+            self.assertTrue(any("sha256 mismatch" in p for p in problems))
+
+    def test_missing_service_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "reb-recorder.exe").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_missing_brave_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["brave"] / "brave.exe").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
