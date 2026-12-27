@@ -34,6 +34,7 @@ on:
       - "services/event-broker/**"
       - "services/recorder/**"
       - "services/*.hpp"
+      - "src/analysis/**"
       - "src/capture/**"
       - "src/evidence/**"
       - "src/recording/**"
@@ -75,3 +76,9 @@ jobs:
 
       - name: Run the Windows launcher smoke test
         run: python scripts/windows/test_launcher_smoke.py build-windows/Release
+
+      - name: Run the Windows negative controls
+        run: python scripts/windows/test_negative_controls.py build-windows/Release
+
+      - name: Run the Windows packaging tests
+        run: python scripts/windows/test_package_zip.py
