@@ -629,8 +629,10 @@ function Invoke-Sync {
 function Invoke-Prepare {
   Set-BuildEnv
   $braveDir = Join-Path $Root 'browser\worktree\src\brave'
+  # No '--' separator: pnpm forwards it to build.ts on Azure's pnpm
+  # ("too many arguments: expected 1, got 4"); same form as build phase.
   Invoke-LoggedCommand -Name 'brave prepare' `
-    -CommandLine 'corepack pnpm run build -- Component --target_os=win --target_arch=x64 --prepare_only' `
+    -CommandLine 'corepack pnpm run build Component --target_os=win --target_arch=x64 --prepare_only' `
     -WorkingDirectory $braveDir -LogBase 'brave-prepare'
   # Pinned brave-core v1.99.57 --prepare_only returns after branding,
   # BEFORE gn gen: no out dir, no args.gn (CircleCI job 6). Pre-seed
