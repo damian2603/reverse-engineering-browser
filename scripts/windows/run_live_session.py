@@ -27,10 +27,19 @@ Contract, mirrored from scripts/run-live-session.sh + live-session/*.sh:
 Brave starts last, after the backend endpoint is ready, with the macOS
 switch contract (scripts/live-session/browser.sh): user-data-dir profile,
 background networking/sync/component-update off, and the --reb-* capture
-switches carrying the identical socket strings. Shields lists already in
-the profile stay loadable by pointing the component updater at an unused
-loopback port and waiting for the compiled adblock engines, exactly as on
-macOS; installing/updating the lists themselves is not ported yet.
+switches carrying the identical socket strings. Shields filter lists
+mirror scripts/live-session/shields-lists.sh: --brave-components DIR (or
+REB_BRAVE_COMPONENTS) names a prepared folder for this one session, the
+catalog and default list are validated, the VM analyzer checks that
+Shields would block by them in this profile, the lists an earlier
+session left (and every compiled adblock_cache) are removed, and the
+prepared components are staged, named in the profile marker, and moved
+in as their only version before Brave starts. Without a folder the
+session runs without lists, on a used profile too. The component
+updater is pointed at an unused loopback port and startup waits for
+the compiled adblock engines, exactly as on macOS. --shields-lists
+alone keeps its earlier Windows meaning: load whatever lists the
+profile already holds, uninstalled and unnamed.
 
 The start summary mirrors scripts/live-session/summary.sh for the switches
 this launcher owns, and stopping mirrors cleanup.sh: Brave first, then the
@@ -57,23 +66,32 @@ The VM analyzer (origin-trace-vm --follow) runs for the whole session
 like on macOS: started after the recorder, stopped with the middle
 group so its last look reads what the broker and receiver stored last.
 
-Not yet: Shields list installation, console binding read,
-recorder restart while Brave runs. Those stay with the slices that
-own them.
+The capture configuration (capture-configuration-v1.json) is written
+before the broker starts and rewritten once Brave answers about the
+lists, as on macOS; captures this launcher cannot switch on are false
+and their browser support unknown, never guessed.
+
+Not yet: console binding read, recorder restart while Brave runs.
+Those stay with the slices that own them.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import ntpath
 import os
 import re
 import secrets
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 OPEN_ENDED_DURATION_SECONDS = 3_155_760_000  # options.sh open_ended_duration_seconds
@@ -179,6 +197,12 @@ class SessionPaths:
     @property
     def endpoint_file(self) -> Path:
         return self.session_dir / "research-ui.endpoint"
+
+    @property
+    def capture_configuration(self) -> Path:
+        # Beside the event store, as configuration.sh writes it; the
+        # backend reads shields_lists from it (session_context.rs).
+        return self.session_dir / "capture-configuration-v1.json"
 
     @property
     def recording_verification_text(self) -> Path:
@@ -312,6 +336,11 @@ class Options:
     brave_profile: Path | None = None
     start_url: str | None = None
     shields_lists: bool = False
+    # A prepared folder of Brave's Shields filter lists for this one
+    # session (--brave-components, or REB_BRAVE_COMPONENTS as on macOS).
+    # Naming one turns the lists on: shields_lists follows in
+    # __post_init__, so no caller can install lists Brave then ignores.
+    brave_components: Path | None = None
     native_console: bool = False
     native_debugger: bool = False
     live_wasm: bool = False
@@ -319,6 +348,10 @@ class Options:
     # Fixed-version WebView2 runtime folder for the shell; None is the
     # evergreen default (docs/development/windows-webview2-runtime-decision.md).
     webview_runtime_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.brave_components is not None and not self.shields_lists:
+            object.__setattr__(self, "shields_lists", True)
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -351,6 +384,21 @@ class Options:
             raise LauncherError(
                 "--live-wasm needs --brave-binary: Brave serves "
                 "the live Wasm socket the backend is told about")
+        if self.brave_components is not None:
+            if not self.brave_components.is_absolute():
+                raise LauncherError(
+                    "REB_BRAVE_COMPONENTS/--brave-components must name an "
+                    "absolute folder of Brave's filter lists, and "
+                    f"{self.brave_components} is not one. Prepare it first "
+                    "(docs/development/brave-filter-lists.md), or leave "
+                    "the lists off.")
+            if self.brave_binary is None:
+                # The lists are installed into the profile Brave opens;
+                # without Brave nothing would load them, and a profile
+                # would be rewritten for a session that never runs.
+                raise LauncherError(
+                    "--brave-components needs --brave-binary: the lists "
+                    "are installed into the profile that Brave opens")
 
 
 def broker_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
@@ -578,15 +626,652 @@ def shields_engines_compiled(profile: Path) -> bool:
     )
 
 
+# --------------------------------------------------------------------------
+# Shields filter lists (scripts/live-session/shields-lists.sh)
+#
+# Brave's update server refuses a build without Brave's service key, so
+# the research browser has no lists of its own. A prepared folder names
+# them for one session; without it the session runs without lists, on a
+# used profile too (docs/development/brave-filter-lists.md).
+# --------------------------------------------------------------------------
+
+# Brave's default ad and tracker list. Without it Shields blocks next
+# to nothing.
+SHIELDS_DEFAULT_LIST = "iodkpdagapdfkphljnddpjlldadblomo"
+# The catalog that tells Brave which lists there are. Without it Brave
+# compiles none of them.
+SHIELDS_LIST_CATALOG = "gkboaolpopklhgplhaaiboijnklogmbc"
+# The marker in the profile naming the components a session installed,
+# one identifier per line, so the next session can forget exactly them.
+SHIELDS_LISTS_MARKER = "origin-trace-shields-lists"
+_COMPONENT_ID = re.compile(r"^[a-p]{32}$")
+_COMPONENT_VERSION = re.compile(r"^[0-9]+(\.[0-9]+){0,3}$")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+@dataclass(frozen=True)
+class ShieldsLists:
+    """What this session's Shields lists are, for summary and record.
+
+    state is off, or loading until Brave compiled the lists: loaded, or
+    not_confirmed. The version and digest name the one default list the
+    profile holds; both stay empty for the legacy --shields-lists mode,
+    whose lists nobody installed or named. custom_filters and
+    subscribed_lists count the profile's own filters that apply beside
+    the lists: only how many, because their text can name the sites a
+    person visits.
+    """
+
+    state: str = "off"
+    default_list_version: str = ""
+    default_list_sha256: str = ""
+    components: int = 0
+    custom_filters: int = 0
+    subscribed_lists: int = 0
+
+    def record(self) -> dict:
+        """The shields_lists object of capture-configuration-v1.json."""
+        return {
+            "state": self.state,
+            "default_list_version": self.default_list_version or None,
+            "default_list_sha256": self.default_list_sha256 or None,
+            "components": self.components,
+            "custom_filters": self.custom_filters,
+            "subscribed_lists": self.subscribed_lists,
+        }
+
+
+def brave_components_from(
+    flag_value: Path | None, environ: dict
+) -> Path | None:
+    """--brave-components, else REB_BRAVE_COMPONENTS as on macOS.
+
+    An empty setting is no folder, as in options.sh. The caller unsets
+    the variable after reading it, so children and later sessions do
+    not inherit a choice made for this one.
+    """
+    if flag_value is not None:
+        return flag_value
+    setting = environ.get("REB_BRAVE_COMPONENTS", "")
+    return Path(setting) if setting else None
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """A symlink, or a Windows reparse point (junction and kin).
+
+    Either one names a place outside the folder it sits in, and the
+    launcher removes and copies nothing through one. A missing path is
+    neither.
+    """
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _lexists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # there, but unreadable: removal must say so
+    return True
+
+
+def _is_nonempty_regular_file(path: Path) -> bool:
+    if _is_link_or_reparse(path):
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
+def prepared_component(
+    root: Path, identifier: str, filename: str
+) -> str | None:
+    """The one prepared version of a component, or None.
+
+    Exactly one version folder holding a non-empty filename beside a
+    non-empty manifest.json, as prepared_component in shields-lists.sh:
+    Brave reads the newest version it finds, which would not be the
+    one this session names. A link in place of the component, its
+    version or either file is not a prepared component.
+    """
+    folder = root / identifier
+    if _is_link_or_reparse(folder) or not folder.is_dir():
+        return None
+    try:
+        candidates = [
+            child for child in folder.iterdir()
+            if _lexists(child / filename)
+        ]
+    except OSError:
+        return None
+    if len(candidates) != 1:
+        return None
+    version_dir = candidates[0]
+    if not _COMPONENT_VERSION.match(version_dir.name):
+        return None
+    if _is_link_or_reparse(version_dir) or not version_dir.is_dir():
+        return None
+    if not _is_nonempty_regular_file(version_dir / filename):
+        return None
+    if not _is_nonempty_regular_file(version_dir / "manifest.json"):
+        return None
+    return version_dir.name
+
+
+def validate_brave_components(components: Path) -> str:
+    """The default list's prepared version, or a refusal by name."""
+    if not components.is_dir():
+        raise LauncherError(
+            "REB_BRAVE_COMPONENTS/--brave-components must name an "
+            "absolute folder of Brave's filter lists, and "
+            f"{components} is not one. Prepare it first "
+            "(docs/development/brave-filter-lists.md), or leave the "
+            "lists off.")
+    if prepared_component(
+            components, SHIELDS_LIST_CATALOG, "list_catalog.json") is None:
+        raise LauncherError(
+            f"REB_BRAVE_COMPONENTS/--brave-components {components} does "
+            "not hold Brave's catalog of filter lists "
+            f"({SHIELDS_LIST_CATALOG}/<version>/list_catalog.json beside "
+            "its manifest.json, one version), so Brave would load none "
+            "of them. Prepare the folder again, or leave the setting "
+            "out.")
+    version = prepared_component(
+        components, SHIELDS_DEFAULT_LIST, "list.txt")
+    if version is None:
+        raise LauncherError(
+            f"REB_BRAVE_COMPONENTS/--brave-components {components} does "
+            "not hold Brave's default filter list "
+            f"({SHIELDS_DEFAULT_LIST}/<version>/list.txt beside its "
+            "manifest.json, one version), so Shields would block "
+            "nothing with it. Prepare the folder again, or leave the "
+            "setting out.")
+    return version
+
+
+def filter_lists_check_command(
+    binaries: Binaries, components: Path, profile: Path
+) -> list[str]:
+    if binaries.vm_analyzer is None:
+        raise LauncherError(
+            "VM analyzer not configured: pass --vm-analyzer or place "
+            "origin-trace-vm.exe beside the backend")
+    return [
+        str(binaries.vm_analyzer),
+        "--check-filter-lists", str(components),
+        "--filter-profile", str(profile),
+    ]
+
+
+def check_filter_lists(
+    binaries: Binaries, components: Path, profile: Path,
+    runner=subprocess.run,
+) -> tuple[int, int]:
+    """Ask the VM analyzer whether Shields would block by these lists.
+
+    Brave says that it compiled lists, never which it left out, and
+    with its default list off or its blocking off it would still
+    report the others, so a refusal here ends the start with the
+    analyzer's cause. The answer counts the profile's own custom
+    filters and subscribed lists. Fail closed on any other answer.
+    """
+    command = filter_lists_check_command(binaries, components, profile)
+    try:
+        result = runner(
+            command, capture_output=True, text=True, timeout=120,
+            stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(
+            "could not check the filter lists with the VM analyzer "
+            f"({command[0]} --check-filter-lists): {error}") from error
+    if result.returncode != 0:
+        answer = " ".join(
+            f"{result.stdout} {result.stderr}".split())
+        raise LauncherError(
+            answer or "the VM analyzer refused the filter lists in "
+            f"{components} for the profile {profile} "
+            f"(exit {result.returncode})")
+    parts = result.stdout.split()
+    try:
+        custom_filters, subscribed_lists = (int(part) for part in parts)
+    except ValueError:
+        custom_filters = subscribed_lists = -1
+    if len(parts) != 2 or custom_filters < 0 or subscribed_lists < 0:
+        raise LauncherError(
+            "the VM analyzer answered the filter-list check with "
+            f"{result.stdout.strip()!r}, not the counts of the "
+            "profile's own filters, so whether Shields would block "
+            "is not known")
+    return custom_filters, subscribed_lists
+
+
+def _remove_leaf(path: Path, *, directory: bool) -> None:
+    """Unlink a file or link, or rmdir an empty folder or junction.
+
+    A read-only file refuses unlink on Windows; make it writable and
+    try once more, as remove_from_profile chmods and retries.
+    """
+    remove = os.rmdir if directory else os.unlink
+    try:
+        remove(path)
+    except PermissionError:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        remove(path)
+
+
+def _remove_from_profile(path: Path) -> None:
+    """Remove a file or folder of the profile, read-only ones too.
+
+    A link or junction is removed itself, never what it names: the
+    walk lstats every entry and descends only into real folders, so
+    nothing outside the profile is touched. Iterative, so a deep tree
+    a profile somehow holds cannot exhaust the stack.
+    """
+    stack = [(path, False)]
+    while stack:
+        current, expanded = stack.pop()
+        try:
+            info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if _is_link_or_reparse(current):
+            # The link itself only, never chmodded through to its
+            # target. A junction unlinks on some Windows versions
+            # and rmdirs on others; either removes the junction only.
+            try:
+                os.unlink(current)
+            except OSError:
+                os.rmdir(current)
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            _remove_leaf(current, directory=False)
+            continue
+        if not expanded:
+            stack.append((current, True))
+            for child in current.iterdir():
+                stack.append((child, False))
+        else:
+            _remove_leaf(current, directory=True)
+
+
+def clear_shields_lists(profile: Path) -> None:
+    """Forget every list an earlier session left in the profile.
+
+    Brave keeps compiled lists in <profile>/*/adblock_cache and loads
+    them at startup whatever its switches say, so a session without
+    lists would block by the last session's. The marker names the
+    components a session installed; only identifiers of a component's
+    shape are removed, and a marker that is not the file a session
+    wrote refuses the start, because then the lists in the profile
+    are not known.
+    """
+
+    def fail(problem: str) -> None:
+        raise LauncherError(
+            "Could not remove the filter lists of an earlier session "
+            "from the browser profile, so Shields could still block "
+            f"by them: {problem}, or start with a fresh profile "
+            "(leave out --brave-profile).")
+
+    if not _lexists(profile):
+        return
+    if not profile.is_dir():
+        fail(f"{profile} is not a folder")
+    try:
+        children = sorted(profile.iterdir(), key=lambda child: child.name)
+    except OSError:
+        fail(f"{profile} could not be read. Check its permissions")
+    for child in children:
+        cache = child / "adblock_cache"
+        if not _lexists(cache):
+            continue
+        if _is_link_or_reparse(child):
+            fail(f"{child} is a link, and the launcher removes nothing "
+                 f"outside the profile. Remove {cache} yourself")
+        try:
+            _remove_from_profile(cache)
+        except OSError:
+            fail(f"{cache} could not be removed. Check its permissions")
+    # What a stopped launch had copied so far. Brave never reads it,
+    # and a copy that outlived its launcher may still be writing into
+    # it, so a failure here stops nothing: the next launch removes
+    # what is left.
+    for child in children:
+        if not child.name.startswith(".origin-trace-lists."):
+            continue
+        try:
+            _remove_from_profile(child)
+        except OSError:
+            print(
+                f"Live session: {child} could not be removed yet. "
+                "Brave does not read it.",
+                file=sys.stderr)
+    marker = profile / SHIELDS_LISTS_MARKER
+    if not _lexists(marker):
+        return
+    if _is_link_or_reparse(marker) or not marker.is_file():
+        fail(f"{marker} is not the file a live session wrote, so the "
+             "lists in the profile are not known. Move it away")
+    try:
+        identifiers = marker.read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        fail(f"{marker} could not be read. Check its permissions")
+    for identifier in identifiers:
+        identifier = identifier.strip()
+        if not _COMPONENT_ID.match(identifier):
+            continue
+        try:
+            _remove_from_profile(profile / identifier)
+        except OSError:
+            fail(f"{profile / identifier} could not be removed. "
+                 "Check its permissions")
+    try:
+        marker.unlink()
+    except OSError:
+        fail(f"{marker} could not be removed. Check the permissions "
+             "of the profile")
+
+
+def _copy_component_tree(source: Path, destination: Path) -> None:
+    """Copy one component whole, refusing links and special files.
+
+    A link inside a prepared folder would have Brave compile lists
+    from outside the profile, where no later session removes them.
+    """
+    destination.mkdir()
+    for entry in sorted(source.iterdir(), key=lambda child: child.name):
+        target = destination / entry.name
+        if _is_link_or_reparse(entry):
+            raise LauncherError(
+                f"Could not copy the filter lists: {entry} is a link, "
+                "and the launcher copies nothing from outside the "
+                "prepared folder. Prepare the folder again, or start "
+                "without --brave-components.")
+        if entry.is_dir():
+            _copy_component_tree(entry, target)
+        elif entry.is_file():
+            shutil.copy2(entry, target)
+        else:
+            raise LauncherError(
+                f"Could not copy the filter lists: {entry} is not a "
+                "file or folder a prepared component holds. Prepare "
+                "the folder again, or start without "
+                "--brave-components.")
+
+
+def _make_writable(tree: Path) -> None:
+    """A prepared folder may be read-only; its copy has to move and
+    be removed (chmod -R u+rwX in shields-lists.sh)."""
+    for folder, subfolders, files in os.walk(tree):
+        os.chmod(folder, stat.S_IRWXU)
+        for name in files:
+            os.chmod(Path(folder) / name, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def install_shields_lists(components: Path, profile: Path) -> ShieldsLists:
+    """Put the prepared lists in the profile, as its only version of
+    each: Brave reads the newest it finds, which would not be the one
+    this session names. They are copied whole into a staging folder
+    before the first is moved into place, and the marker naming them
+    is written before that move, so a stopped launch leaves nothing
+    unnamed for the next session to forget.
+    """
+
+    def fail(cause: str = "") -> None:
+        raise LauncherError(
+            f"Could not copy the filter lists in {components} into "
+            f"the browser profile {profile}. Check free disk space "
+            "and that its Default folder is not a link, or start "
+            f"without REB_BRAVE_COMPONENTS.{cause}")
+
+    # Brave would compile the lists outside the profile, where no
+    # later session removes them.
+    if _is_link_or_reparse(profile / "Default"):
+        fail(f" {profile / 'Default'} is a link.")
+    identifiers = []
+    try:
+        entries = sorted(components.iterdir(), key=lambda e: e.name)
+    except OSError as error:
+        fail(f" ({error})")
+    for entry in entries:
+        if not _COMPONENT_ID.match(entry.name):
+            continue
+        if _is_link_or_reparse(entry):
+            fail(f" {entry} is a link.")
+        if not entry.is_dir():
+            continue
+        try:
+            manifests = [
+                version / "manifest.json"
+                for version in entry.iterdir()
+                if not _is_link_or_reparse(version) and version.is_dir()
+            ]
+        except OSError as error:
+            fail(f" ({error})")
+        if any(manifest.is_file() for manifest in manifests):
+            identifiers.append(entry.name)
+    if not identifiers:
+        fail()
+    # A new folder each time, whatever an earlier launch left.
+    try:
+        staged = Path(tempfile.mkdtemp(
+            prefix=".origin-trace-lists.", dir=profile))
+    except OSError as error:
+        fail(f" ({error})")
+    count = 0
+    try:
+        for identifier in identifiers:
+            _copy_component_tree(components / identifier,
+                                 staged / identifier)
+        _make_writable(staged)
+        # Written before the first move, whole or not at all.
+        marker = profile / SHIELDS_LISTS_MARKER
+        temporary = profile / f".{SHIELDS_LISTS_MARKER}.tmp.{os.getpid()}"
+        try:
+            with open(temporary, "w", encoding="utf-8",
+                      newline="\n") as stream:
+                for identifier in identifiers:
+                    stream.write(f"{identifier}\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, marker)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
+        for identifier in identifiers:
+            destination = profile / identifier
+            if _lexists(destination):
+                _remove_from_profile(destination)
+            os.rename(staged / identifier, destination)
+            count += 1
+        staged.rmdir()
+    except LauncherError:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    except (OSError, RecursionError) as error:
+        # The marker, if written, still names what moved; the staged
+        # remainder is this launch's to drop, and a later launch
+        # clears whatever a stopped one left.
+        try:
+            _remove_from_profile(staged)
+        except OSError:
+            pass
+        fail(f" ({error})")
+    version = prepared_component(profile, SHIELDS_DEFAULT_LIST, "list.txt")
+    if version is None:
+        fail()
+    try:
+        digest = _sha256_file(
+            profile / SHIELDS_DEFAULT_LIST / version / "list.txt")
+    except OSError as error:
+        fail(f" ({error})")
+    return ShieldsLists(
+        state="loading", default_list_version=version,
+        default_list_sha256=digest, components=count)
+
+
+def shields_preflight(
+    binaries: Binaries, options: Options, profile: Path,
+    runner=subprocess.run,
+) -> tuple[int, int]:
+    """Validate the folder and ask the analyzer, before anything in
+    the profile or the session folder is touched. Returns the counts
+    of the profile's own filters, (0, 0) without a folder."""
+    if options.brave_components is None:
+        return 0, 0
+    validate_brave_components(options.brave_components)
+    return check_filter_lists(
+        binaries, options.brave_components, profile, runner=runner)
+
+
+def apply_shields_lists(
+    options: Options, profile: Path,
+    own_filters: tuple[int, int] = (0, 0),
+) -> ShieldsLists:
+    """Clear the earlier session's lists, then install this one's.
+
+    Without a folder and without --shields-lists the clear still runs:
+    a session without lists must not block by the last session's.
+    --shields-lists alone is the legacy Windows mode and keeps the
+    profile's lists as they are, unnamed.
+    """
+    if options.brave_components is not None:
+        clear_shields_lists(profile)
+        installed = install_shields_lists(options.brave_components, profile)
+        return replace(
+            installed, custom_filters=own_filters[0],
+            subscribed_lists=own_filters[1])
+    if options.shields_lists:
+        return ShieldsLists(state="loading")
+    clear_shields_lists(profile)
+    return ShieldsLists(state="off")
+
+
+def prepare_shields_lists(
+    binaries: Binaries, options: Options, profile: Path,
+    runner=subprocess.run,
+) -> ShieldsLists:
+    """Preflight and apply in shields-lists.sh order."""
+    own_filters = shields_preflight(
+        binaries, options, profile, runner=runner)
+    return apply_shields_lists(options, profile, own_filters)
+
+
+def capture_configuration_record(
+    options: Options, shields: ShieldsLists
+) -> dict:
+    """capture-configuration-v1.json, as configuration.sh writes it.
+
+    Booleans, numbers and the lists' provenance, never a path, a
+    socket, a token or a secret. Captures this launcher cannot switch
+    on are false; their browser support was not probed, so it is
+    unknown rather than guessed, and the browser version is null
+    until this launcher reads it from Brave itself.
+    """
+    duration_limited = (
+        options.duration_seconds != OPEN_ENDED_DURATION_SECONDS)
+    return {
+        "schema": "reb-capture-configuration-v1",
+        "browser_version": None,
+        "complete_recording": options.recording_mode == "complete",
+        "light_recording": options.recording_mode == "light",
+        "artifact_receiver": bool(options.category_mask & (512 | 1024)),
+        "category_mask": options.category_mask,
+        "category_mask_complete": options.category_mask == 4095,
+        "duration_limited": duration_limited,
+        "duration_seconds": (
+            options.duration_seconds if duration_limited else None),
+        "shields_lists": shields.record(),
+        "captures": {
+            "request_content": False,
+            "canvas_images": False,
+            "wasm_dispatch": False,
+            "wasm_call_indirect": False,
+            "wasm_every_record": False,
+            "request_stacks": False,
+            "promise_stacks": False,
+            "js_invocation_sites": False,
+            "browser_internal": False,
+            "extension_traffic": False,
+        },
+        "support": {
+            "request_content": "unknown",
+            "canvas_images": "unknown",
+            "wasm_dispatch": "off",
+            "wasm_call_indirect": "off",
+            "request_stacks": "unknown",
+            "promise_stacks": "unknown",
+            "js_invocation": "unknown",
+        },
+        "limits": {
+            "wasm_samples_per_function": None,
+            "wasm_samples_per_indirect_site": None,
+            "wasm_function_allow": None,
+            "wasm_function_deny": None,
+            "wasm_module_allowlist_sha256": None,
+            "js_invocation_sites_sha256": None,
+            "artifact_disk_reserve_mib": options.disk_reserve_mib,
+        },
+    }
+
+
+def write_capture_configuration(
+    paths: SessionPaths, options: Options, shields: ShieldsLists
+) -> None:
+    """The configuration whole or not at all: temporary file and
+    rename, before the broker starts and once Brave has answered
+    about the lists (record_shields_lists_state)."""
+    temporary = paths.session_dir / (
+        f".capture-configuration-v1.json.tmp.{os.getpid()}")
+    try:
+        with open(temporary, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps(
+                capture_configuration_record(options, shields), indent=2))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, paths.capture_configuration)
+    except OSError as error:
+        temporary.unlink(missing_ok=True)
+        raise LauncherError(
+            "could not write the capture configuration "
+            f"{paths.capture_configuration}: {error}") from error
+
+
 def session_summary_lines(
-    paths: SessionPaths, options: Options, shields_lists_state: str
+    paths: SessionPaths, options: Options,
+    shields: ShieldsLists | str,
 ) -> list[str]:
     """Start summary, mirroring summary.sh for the switches owned here.
 
     Only claims this launcher can back: no canvas/request-content switch
-    lines, because those options do not exist on Windows yet, and
-    the Shields line says lists already in the profile, never installed.
+    lines, because those options do not exist on Windows yet. The
+    Shields line names the installed default list and the profile's
+    own filters when a folder was given, and says lists already in
+    the profile for the legacy --shields-lists mode, whose lists
+    nobody named. A bare state string is that legacy mode.
     """
+    if isinstance(shields, str):
+        shields = ShieldsLists(state=shields)
     lines = [
         f"Origin Trace live session {paths.session_id}",
         f"Evidence store: {paths.store}",
@@ -629,13 +1314,35 @@ def session_summary_lines(
             "Browser profile: a fresh profile for this session only, "
             f"{paths.brave_profile}"
         )
-    if shields_lists_state == "loaded":
+    own_filters = ""
+    if shields.custom_filters > 0 or shields.subscribed_lists > 0:
+        own_filters = (
+            " and the profile's own "
+            f"(custom filters: {shields.custom_filters}, "
+            f"subscribed lists: {shields.subscribed_lists})")
+    if shields.state == "loaded" and shields.default_list_version:
+        lines.append(
+            "Shields filter lists: on, default list "
+            f"{shields.default_list_version}{own_filters}; blocked "
+            "scripts do not run, and Brave changes pages and runs "
+            "scripts of its own in them "
+            "(docs/development/brave-filter-lists.md)"
+        )
+    elif shields.state == "loaded":
         lines.append(
             "Shields filter lists: on, the lists already in the profile; "
             "blocked scripts do not run, and Brave changes pages and runs "
             "scripts of its own in them"
         )
-    elif shields_lists_state == "not_confirmed":
+    elif shields.state in ("not_confirmed", "loading") and (
+            shields.default_list_version):
+        lines.append(
+            "Shields filter lists: not confirmed; Brave was given "
+            f"default list {shields.default_list_version}{own_filters} "
+            "and had not compiled every list when the start went on, "
+            "so whether Shields blocks is not known"
+        )
+    elif shields.state in ("not_confirmed", "loading"):
         lines.append(
             "Shields filter lists: not confirmed; Brave had not compiled "
             "every list in the profile when the start went on, so whether "
@@ -643,7 +1350,9 @@ def session_summary_lines(
         )
     else:
         lines.append(
-            "Shields filter lists: off; pass --shields-lists to load the "
+            "Shields filter lists: off; pass --brave-components DIR "
+            "(or set REB_BRAVE_COMPONENTS) to install a prepared folder "
+            "of them for this session, or --shields-lists to load the "
             "lists already in the profile"
         )
     if options.allow_sensitive_artifacts:
@@ -1180,7 +1889,9 @@ class Session:
     # Tests inject a fake so the close order runs on any platform.
     win32: object | None = None
     children: list[Child] = field(default_factory=list)
-    shields_lists_state: str = "off"  # off | loaded | not_confirmed
+    # Installed before Brave starts (apply_shields_lists); its state
+    # becomes loaded or not_confirmed in wait_brave_started.
+    shields: ShieldsLists = field(default_factory=ShieldsLists)
     # Set by launch(); the smoke test sets them too so its stop drains and
     # verifies the (empty) recording. Without them finish_recording can
     # only drain, and says so instead of claiming a verdict.
@@ -1190,6 +1901,10 @@ class Session:
     recorder_restarts: int = 0
     recording_finished: bool = False
     recording_summary: str = ""
+
+    @property
+    def shields_lists_state(self) -> str:
+        return self.shields.state
 
     def start(self, name: str, command: list[str]) -> Child:
         log_path = self.paths.log(name)
@@ -1255,13 +1970,18 @@ class Session:
                 f"{child.process.returncode}). See: {child.log_path}"
             )
         if not options.shields_lists:
-            self.shields_lists_state = "off"
+            self.shields = replace(self.shields, state="off")
             return
+        # The launcher removed the compiled lists of earlier sessions
+        # before installing this session's, so the engines appear only
+        # when Brave has compiled the ones it was given. The legacy
+        # --shields-lists mode cleared nothing, so there they may
+        # already be the profile's own.
         profile = brave_profile_dir(self.paths, options)
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if shields_engines_compiled(profile):
-                self.shields_lists_state = "loaded"
+                self.shields = replace(self.shields, state="loaded")
                 return
             if child.process.poll() is not None:
                 raise LauncherError(
@@ -1269,7 +1989,7 @@ class Session:
                     f"See: {child.log_path}"
                 )
             time.sleep(0.1)
-        self.shields_lists_state = "not_confirmed"
+        self.shields = replace(self.shields, state="not_confirmed")
 
     def child(self, name: str) -> Child | None:
         return next((c for c in self.children if c.name == name), None)
@@ -1599,6 +2319,16 @@ def launch(
     resolved_id = session_id or new_session_id()
     paths = SessionPaths(session_root / str(resolved_id), resolved_id)
 
+    # The lists are validated and checked against the profile before
+    # the session folder exists or the profile is touched, so a folder
+    # Brave would load nothing from refuses the start whole
+    # (shields-lists.sh validates, then claims the profile, then
+    # checks; this launcher has no profile claim yet).
+    own_filters = (0, 0)
+    if options.brave_binary is not None:
+        own_filters = shields_preflight(
+            binaries, options, brave_profile_dir(paths, options))
+
     session_root.mkdir(parents=True, exist_ok=True)
     create_user_only_directory(paths.session_dir)
     for sub in (paths.artifact_store, paths.native_console_dir):
@@ -1612,6 +2342,22 @@ def launch(
     session = Session(paths=paths, job=JobObject(),
                       binaries=binaries, options=options)
     try:
+        if options.brave_binary is not None:
+            profile = brave_profile_dir(paths, options)
+            if not _lexists(profile):
+                # Session-local profile inherits the user-only DACL
+                # rule; an explicit shared profile is the operator's,
+                # left as is once it exists.
+                create_user_only_directory(profile)
+            elif not profile.is_dir():
+                raise LauncherError(
+                    f"Brave profile is not a directory: {profile}")
+            # Before the broker and Brave, as on macOS: the earlier
+            # session's lists go, this session's are installed, and
+            # the configuration naming them is stored.
+            session.shields = apply_shields_lists(
+                options, profile, own_filters)
+        write_capture_configuration(paths, options, session.shields)
         broker = session.start("broker", broker_command(binaries, paths, options))
         session.wait_listening(broker)
         if not paths.token_file.is_file() or not validate_token_text(
@@ -1694,17 +2440,13 @@ def launch(
                 )
 
         if options.brave_binary is not None:
-            profile = brave_profile_dir(paths, options)
-            if not profile.exists():
-                # Session-local profile inherits the user-only DACL rule;
-                # an explicit shared profile is the operator's, left as is.
-                create_user_only_directory(profile)
-            elif not profile.is_dir():
-                raise LauncherError(f"Brave profile is not a directory: {profile}")
             brave = session.start(
                 "brave", brave_command(binaries, paths, options)
             )
             session.wait_brave_started(brave, options)
+            # Brave's answer about the lists replaces "loading" in the
+            # stored configuration (record_shields_lists_state).
+            write_capture_configuration(paths, options, session.shields)
             provenance = paths.artifact_store / "capture-provenance-v1.json"
             provenance.write_text(
                 '{"contract_version":1,"sessions":[{"session_id":"%s",'
@@ -1737,6 +2479,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start-url")
     parser.add_argument("--shields-lists", action="store_true",
                         help="load Shields lists already in the profile")
+    parser.add_argument(
+        "--brave-components", type=Path,
+        help="prepared folder of Brave's Shields filter lists to "
+             "install into the profile for this session (default: "
+             "REB_BRAVE_COMPONENTS); implies --shields-lists and "
+             "needs --brave-binary")
     parser.add_argument("--native-console", action="store_true")
     parser.add_argument(
         "--webview-host", action="store_true",
@@ -1763,6 +2511,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--capture-stop-socket",
                         help="signal capture-stop for this socket string and exit")
     args = parser.parse_args(argv)
+    brave_components = brave_components_from(
+        args.brave_components, os.environ)
+    # The setting ends with the session it was given for (options.sh):
+    # children and later sessions must not inherit it.
+    os.environ.pop("REB_BRAVE_COMPONENTS", None)
 
     try:
         if args.capture_stop_socket:
@@ -1782,6 +2535,7 @@ def main(argv: list[str] | None = None) -> int:
                 brave_profile=args.brave_profile,
                 start_url=args.start_url,
                 shields_lists=args.shields_lists,
+                brave_components=brave_components,
                 native_console=args.native_console,
                 native_debugger=args.native_debugger,
                 live_wasm=args.live_wasm,
@@ -1794,7 +2548,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     for line in session_summary_lines(
-        session.paths, session.options, session.shields_lists_state
+        session.paths, session.options, session.shields
     ):
         print(line)
     print(f"Session folder: {session.paths.session_dir}")

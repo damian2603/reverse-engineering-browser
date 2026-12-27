@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "components/reverse_engineering_browser/common/native_live_wasm.h"
+#include "components/reverse_engineering_browser/common/native_live_wasm_access.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_entry.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 
@@ -756,6 +757,40 @@ void ModuleEntry() {
   refused(exports_module(129), "129 exports refuse, never truncated to 128");
 }
 
+void AccessPlans() {
+  reb::NativeLiveWasmEntry entry;
+  entry.attachment = {7, 1, 2, 1};
+  entry.memories = {{"memory", 65536, false}};
+  entry.exports = {{"memory", true, {}, {}}, {"add", false, {1, 1}, {1}}};
+  entry.functions = {{0, {1, 1}, {1}, std::string("add")}};
+  reb::NativeLiveWasmCommand read;
+  read.name = "memory"; read.offset = 65532; read.length = 4;
+  Expect(reb::PlanNativeLiveWasmAccess(entry, reb::NativeLiveWasmOperation::kReadMemory, read).ok(),
+         "read at the exact end plans ok");
+  read.length = 5;
+  Expect(reb::PlanNativeLiveWasmAccess(entry, reb::NativeLiveWasmOperation::kReadMemory, read).status ==
+             reb::NativeLiveWasmStatus::kOutOfBounds,
+         "read past the end refuses out_of_bounds");
+  read.name = "nope"; read.length = 1;
+  Expect(reb::PlanNativeLiveWasmAccess(entry, reb::NativeLiveWasmOperation::kReadMemory, read).status ==
+             reb::NativeLiveWasmStatus::kUnknownMemory,
+         "unknown memory judged before bounds");
+  reb::NativeLiveWasmCommand call;
+  call.name = "add"; call.arguments = {{1, 2}, {1, 3}};
+  const auto plan = reb::PlanNativeLiveWasmAccess(
+      entry, reb::NativeLiveWasmOperation::kCallExport, call);
+  Expect(plan.ok() && plan.function_index == 0 && plan.result_types.size() == 1,
+         "call export plans with index and results");
+  call.arguments = {{1, 0x100000000ULL}, {1, 3}};
+  Expect(reb::PlanNativeLiveWasmAccess(entry, reb::NativeLiveWasmOperation::kCallExport, call).status ==
+             reb::NativeLiveWasmStatus::kSignatureMismatch,
+         "i32 argument past its width refuses, never truncated");
+  call.name = "memory"; call.arguments = {};
+  Expect(reb::PlanNativeLiveWasmAccess(entry, reb::NativeLiveWasmOperation::kCallExport, call).status ==
+             reb::NativeLiveWasmStatus::kSignatureMismatch,
+         "calling a memory export refuses");
+}
+
 }  // namespace
 
 int main() {
@@ -765,6 +800,7 @@ int main() {
   ReplyBytes();
   Registry();
   ModuleEntry();
+  AccessPlans();
   if (failures != 0) {
     std::cerr << failures << " live wasm wire checks failed\n";
     return 1;

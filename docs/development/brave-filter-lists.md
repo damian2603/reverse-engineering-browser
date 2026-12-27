@@ -12,6 +12,7 @@ A session gets those lists only when whoever starts it says so:
 | **New Live Session…** | **Shields filter lists** under Advanced options. A choice for this app run, not saved. | `~/.config/origin-trace/shields-lists/default` |
 | `start_live_session`, `reb-api session start` | `shields_lists` (`--shields-lists NAME`), the name of a folder. | `~/.config/origin-trace/shields-lists/<name>` |
 | `make live` | `REB_BRAVE_COMPONENTS="$HOME/brave-lists" make live` | Any folder. |
+| Windows launcher | `run_live_session.py --brave-components DIR` (or `REB_BRAVE_COMPONENTS`) | Any folder. |
 
 The app and an agent name no path: the lists decide what Brave blocks and which
 of its scripts run in pages, so only a folder the researcher put under

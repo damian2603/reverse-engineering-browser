@@ -26,10 +26,32 @@ backend `--native-debugger-socket` with the identical absolute string
 inside the session directory, so both derive the same named pipe; it
 refuses to start without `--brave-binary`, and off by default neither
 side is told anything), and `--start-url` opens one page.
-`--shields-lists` loads lists already in the profile: the component
-updater is pointed at an unused loopback port and startup waits up to 30s
-for both compiled adblock engines, reporting `loaded` or explicitly
-`not_confirmed`. Installing/updating Shields lists is not ported yet.
+Shields filter lists mirror `scripts/live-session/shields-lists.sh`:
+`--brave-components DIR` (or `REB_BRAVE_COMPONENTS`, unset after it is
+read, as on macOS) names a prepared folder for this one session and
+implies `--shields-lists`. The folder must hold exactly one version of
+Brave's catalog (`gkboaolpopklhgplhaaiboijnklogmbc/<version>/list_catalog.json`
+beside its `manifest.json`) and of the default list
+(`iodkpdagapdfkphljnddpjlldadblomo/<version>/list.txt` beside its
+manifest), the VM analyzer is asked `--check-filter-lists DIR
+--filter-profile PROFILE` and a refusal ends the start with its cause,
+the lists an earlier session installed (named in the profile's
+`origin-trace-shields-lists` marker) and every `*/adblock_cache` are
+removed — nothing through a symlink or junction — and the prepared
+components are staged in the profile, named in the marker, then moved
+in as their only version, all before the broker and Brave start.
+Without a folder the session runs without lists, on a used profile
+too: the clear still runs. The component updater is pointed at an
+unused loopback port and startup waits up to 30s for both compiled
+adblock engines, reporting `loaded` or explicitly `not_confirmed`;
+the default list's version and SHA-256, the component count and the
+profile's own custom/subscribed filter counts are stored as
+`shields_lists` in `capture-configuration-v1.json` (written before
+the broker starts, rewritten with Brave's answer) and named in the
+start summary. `--shields-lists` alone keeps its earlier meaning:
+load whatever lists the profile already holds, uninstalled and
+unnamed. There is no profile claim yet, so two launchers on one
+shared profile are not kept apart the way macOS keeps them.
 
 The start summary mirrors `scripts/live-session/summary.sh` for the
 switches this launcher owns: session id, the four stores, Brave and its
@@ -85,19 +107,23 @@ session like on macOS (`--follow <launcher pid>`); it stops with the
 middle group so its last look reads the final events, and the launcher
 refuses to start without it.
 
-Not yet: Shields list installation, native Console binding
-read, recorder restart while Brave runs.
+Not yet: native Console binding read, recorder restart while Brave
+runs, and the macOS profile claim.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`, the summary and
 verdict lines, `finish_recording` against fake recorder/verifier
 processes (drain signal, recover-only after a bad exit, reports written),
-and the Brave `WM_CLOSE` close order against an injected fake Win32
+the Brave `WM_CLOSE` close order against an injected fake Win32
 layer (all main windows posted, no-window/timeout fallbacks logged,
-bounded waits). The Win32 layer (DACL, Job Object, event,
-`CTRL_BREAK_EVENT` drain, real `WM_CLOSE` against Brave) is
-unexercised until it runs on Windows CI or a Windows machine; do not claim
-otherwise. In particular the smoke test's new assertions — recorder exits
+bounded waits), and Shields list installation against synthetic
+prepared folders (catalog/default validation, the analyzer check
+through an injected runner, clearing prior lists and compiled caches,
+marker-before-move, link refusals, read-only sources, the stored
+configuration). The Win32 layer (DACL, Job Object, event,
+`CTRL_BREAK_EVENT` drain, real `WM_CLOSE` against Brave, junction
+handling in the profile) is unexercised until it runs on Windows CI
+or a Windows machine; do not claim otherwise. In particular the smoke test's new assertions — recorder exits
 0 on the drain signal and the empty recording verifies as `EMPTY` — are
 written for Windows CI and have not run there yet.
 

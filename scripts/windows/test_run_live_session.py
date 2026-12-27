@@ -5,11 +5,15 @@ or python3 scripts/windows/test_run_live_session.py
 """
 
 import contextlib
+import hashlib
 import io
+import json
+import os
 import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -350,7 +354,8 @@ class SessionSummaryTest(unittest.TestCase):
             self.paths, launcher.Options(duration_seconds=60), "off")
         text = "\n".join(lines)
         self.assertIn("capture stops after 60 seconds", text)
-        self.assertIn("Shields filter lists: off; pass --shields-lists", text)
+        self.assertIn(
+            "Shields filter lists: off; pass --brave-components DIR", text)
         self.assertIn("Brave: not started by this launcher", text)
         self.assertNotIn("Recording files:", text)
         self.assertNotIn("Close Brave", text)
@@ -874,6 +879,416 @@ class FinishRecordingFakeHelpersTest(unittest.TestCase):
             self.assertEqual(session.recorder_exit_status, 7)
             self.assertTrue(marker.is_file())
             self.assertIn("Recording EMPTY", summary)
+
+
+class ShieldsListsInstallTest(unittest.TestCase):
+    """--brave-components parity with shields-lists.sh: validate the
+    catalog and default list, ask the VM analyzer, clear the earlier
+    session's lists, stage, name in the marker, move in."""
+
+    EXTRA = "abcdefghijklmnop" * 2
+    PRIOR = "p" * 32
+
+    def setUp(self):
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def _component(self, root, identifier, version, filename, text):
+        folder = root / identifier / version
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            '{"name": "list", "version": "%s"}\n' % version)
+        (folder / filename).write_text(text)
+        return folder
+
+    def _prepared(self, root):
+        components = root / "components"
+        self._component(
+            components, launcher.SHIELDS_LIST_CATALOG, "1.0.1",
+            "list_catalog.json", "[]\n")
+        self._component(
+            components, launcher.SHIELDS_DEFAULT_LIST, "1.0.24557",
+            "list.txt", "||ads.example^\n")
+        self._component(
+            components, self.EXTRA, "2.0", "list.txt", "||extra.example^\n")
+        return components
+
+    def _profile_with_prior(self, root):
+        profile = root / "profile"
+        for name in ("Default", "Profile 1"):
+            cache = profile / name / "adblock_cache"
+            cache.mkdir(parents=True)
+            (cache / "engine0.dat").write_text("compiled")
+        (profile / "Default" / "Preferences").write_text("{}")
+        prior = profile / self.PRIOR / "9.9"
+        prior.mkdir(parents=True)
+        (prior / "list.txt").write_text("old")
+        (profile / launcher.SHIELDS_LISTS_MARKER).write_text(
+            f"{self.PRIOR}\nnot-an-id\n")
+        (profile / "not-an-id").mkdir()
+        staged = profile / ".origin-trace-lists.abc123"
+        staged.mkdir()
+        (staged / "partial").write_text("half copied")
+        return profile
+
+    def _runner(self, calls, stdout="3 1\n", returncode=0, stderr=""):
+        def run(command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(
+                command, returncode, stdout=stdout, stderr=stderr)
+        return run
+
+    def _symlink(self, target, link):
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as error:
+            self.skipTest(f"cannot make a symlink here: {error}")
+
+    def test_components_imply_shields_lists_and_need_brave(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            brave_components=Path("/lists"))
+        self.assertTrue(options.shields_lists)
+        paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        command = launcher.brave_command(self.binaries, paths, options)
+        self.assertIn(
+            "--component-updater=url-source=http://127.0.0.1:9/", command)
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(
+                brave_components=Path("/lists")).validate()
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(
+                brave_binary=Path("/brave/brave.exe"),
+                brave_components=Path("relative")).validate()
+
+    def test_components_from_flag_then_environment(self):
+        env = {"REB_BRAVE_COMPONENTS": "/from/env"}
+        self.assertEqual(
+            launcher.brave_components_from(Path("/flag"), env),
+            Path("/flag"))
+        self.assertEqual(
+            launcher.brave_components_from(None, env), Path("/from/env"))
+        self.assertIsNone(launcher.brave_components_from(
+            None, {"REB_BRAVE_COMPONENTS": ""}))
+        self.assertIsNone(launcher.brave_components_from(None, {}))
+
+    def test_prepared_component_needs_exactly_one_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = self._prepared(root)
+            self.assertEqual(
+                launcher.prepared_component(
+                    components, launcher.SHIELDS_DEFAULT_LIST, "list.txt"),
+                "1.0.24557")
+            self._component(
+                components, launcher.SHIELDS_DEFAULT_LIST, "1.0.24558",
+                "list.txt", "newer\n")
+            self.assertIsNone(launcher.prepared_component(
+                components, launcher.SHIELDS_DEFAULT_LIST, "list.txt"))
+            with self.assertRaises(launcher.LauncherError) as raised:
+                launcher.validate_brave_components(components)
+            self.assertIn(launcher.SHIELDS_DEFAULT_LIST, str(raised.exception))
+
+    def test_validate_refuses_missing_catalog_and_empty_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = root / "components"
+            self._component(
+                components, launcher.SHIELDS_DEFAULT_LIST, "1.0",
+                "list.txt", "||ads.example^\n")
+            with self.assertRaises(launcher.LauncherError) as raised:
+                launcher.validate_brave_components(components)
+            self.assertIn(
+                launcher.SHIELDS_LIST_CATALOG, str(raised.exception))
+            catalog = self._component(
+                components, launcher.SHIELDS_LIST_CATALOG, "1.0",
+                "list_catalog.json", "")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.validate_brave_components(components)
+            (catalog / "list_catalog.json").write_text("[]\n")
+            (catalog / "manifest.json").write_text("")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.validate_brave_components(components)
+            (catalog / "manifest.json").write_text("{}\n")
+            self.assertEqual(
+                launcher.validate_brave_components(components), "1.0")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.validate_brave_components(root / "absent")
+
+    def test_analyzer_check_counts_and_refusals(self):
+        components, profile = Path("/lists"), Path("/profile")
+        calls = []
+        self.assertEqual(
+            launcher.check_filter_lists(
+                self.binaries, components, profile,
+                runner=self._runner(calls)),
+            (3, 1))
+        self.assertEqual(calls, [[
+            str(self.binaries.vm_analyzer),
+            "--check-filter-lists", "/lists",
+            "--filter-profile", "/profile"]])
+        with self.assertRaises(launcher.LauncherError) as raised:
+            launcher.check_filter_lists(
+                self.binaries, components, profile,
+                runner=self._runner(
+                    [], stdout="", returncode=1,
+                    stderr="Shields blocking is off\n"))
+        self.assertIn("Shields blocking is off", str(raised.exception))
+        with self.assertRaises(launcher.LauncherError):
+            launcher.check_filter_lists(
+                self.binaries, components, profile,
+                runner=self._runner([], stdout="many\n"))
+        def broken(command, **kwargs):
+            raise OSError("no such file")
+        with self.assertRaises(launcher.LauncherError):
+            launcher.check_filter_lists(
+                self.binaries, components, profile, runner=broken)
+
+    def test_clear_forgets_prior_lists_and_compiled_caches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = self._profile_with_prior(Path(directory))
+            launcher.clear_shields_lists(profile)
+            self.assertFalse((profile / self.PRIOR).exists())
+            self.assertFalse(
+                (profile / "Default" / "adblock_cache").exists())
+            self.assertFalse(
+                (profile / "Profile 1" / "adblock_cache").exists())
+            self.assertFalse(
+                (profile / launcher.SHIELDS_LISTS_MARKER).exists())
+            self.assertFalse(
+                (profile / ".origin-trace-lists.abc123").exists())
+            # Only what a session installed goes: the profile's own
+            # files and a folder the marker did not name as an id stay.
+            self.assertTrue((profile / "Default" / "Preferences").is_file())
+            self.assertTrue((profile / "not-an-id").is_dir())
+
+    def test_clear_refuses_a_marker_that_is_not_a_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "profile"
+            (profile / launcher.SHIELDS_LISTS_MARKER).mkdir(parents=True)
+            with self.assertRaises(launcher.LauncherError):
+                launcher.clear_shields_lists(profile)
+
+    def test_clear_refuses_compiled_lists_behind_a_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            cache = outside / "adblock_cache"
+            cache.mkdir(parents=True)
+            (cache / "engine0.dat").write_text("compiled")
+            profile = root / "profile"
+            profile.mkdir()
+            self._symlink(outside, profile / "Default")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.clear_shields_lists(profile)
+            self.assertTrue((cache / "engine0.dat").is_file())
+
+    def test_link_or_reparse_detection(self):
+        junction = types.SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400)
+        plain = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+        with mock.patch.object(launcher.os, "lstat", return_value=junction):
+            self.assertTrue(launcher._is_link_or_reparse(Path("/x")))
+        with mock.patch.object(launcher.os, "lstat", return_value=plain):
+            self.assertFalse(launcher._is_link_or_reparse(Path("/x")))
+
+    def test_prepare_installs_as_the_only_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = self._prepared(root)
+            profile = self._profile_with_prior(root)
+            # An older default list Brave already holds goes too.
+            self._component(
+                profile, launcher.SHIELDS_DEFAULT_LIST, "0.9",
+                "list.txt", "older\n")
+            calls = []
+            options = launcher.Options(
+                brave_binary=Path("/brave/brave.exe"),
+                brave_components=components)
+            shields = launcher.prepare_shields_lists(
+                self.binaries, options, profile,
+                runner=self._runner(calls))
+            self.assertEqual(calls[0][1:], [
+                "--check-filter-lists", str(components),
+                "--filter-profile", str(profile)])
+            self.assertEqual(shields.state, "loading")
+            self.assertEqual(shields.default_list_version, "1.0.24557")
+            self.assertEqual(
+                shields.default_list_sha256,
+                hashlib.sha256(b"||ads.example^\n").hexdigest())
+            self.assertEqual(shields.components, 3)
+            self.assertEqual(
+                (shields.custom_filters, shields.subscribed_lists), (3, 1))
+            installed = sorted(
+                path.name for path in
+                (profile / launcher.SHIELDS_DEFAULT_LIST).iterdir())
+            self.assertEqual(installed, ["1.0.24557"])
+            self.assertFalse((profile / self.PRIOR).exists())
+            self.assertFalse(
+                (profile / "Default" / "adblock_cache").exists())
+            self.assertTrue((profile / "Default" / "Preferences").is_file())
+            marker = (profile / launcher.SHIELDS_LISTS_MARKER).read_text()
+            self.assertEqual(marker.splitlines(), sorted([
+                launcher.SHIELDS_LIST_CATALOG,
+                launcher.SHIELDS_DEFAULT_LIST, self.EXTRA]))
+            self.assertEqual(
+                [p.name for p in profile.iterdir()
+                 if p.name.startswith(".origin-trace-lists.")], [])
+
+    def test_marker_is_written_before_the_first_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = self._prepared(root)
+            profile = root / "profile"
+            profile.mkdir()
+            with mock.patch.object(
+                    launcher.os, "rename",
+                    side_effect=OSError("stopped")):
+                with self.assertRaises(launcher.LauncherError):
+                    launcher.install_shields_lists(components, profile)
+            marker = (profile / launcher.SHIELDS_LISTS_MARKER).read_text()
+            self.assertEqual(marker.splitlines(), sorted([
+                launcher.SHIELDS_LIST_CATALOG,
+                launcher.SHIELDS_DEFAULT_LIST, self.EXTRA]))
+            self.assertFalse(
+                (profile / launcher.SHIELDS_DEFAULT_LIST).exists())
+
+    def test_install_refuses_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = self._prepared(root)
+            profile = root / "profile"
+            profile.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            self._symlink(outside, profile / "Default")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.install_shields_lists(components, profile)
+            (profile / "Default").unlink()
+            # A link inside a prepared component is not copied either,
+            # and nothing is moved or named.
+            self._symlink(
+                outside, components / self.EXTRA / "2.0" / "linked")
+            with self.assertRaises(launcher.LauncherError):
+                launcher.install_shields_lists(components, profile)
+            self.assertFalse(
+                (profile / launcher.SHIELDS_LISTS_MARKER).exists())
+            self.assertFalse(
+                (profile / launcher.SHIELDS_DEFAULT_LIST).exists())
+
+    def test_read_only_prepared_files_install_writable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components = self._prepared(root)
+            source = (components / launcher.SHIELDS_DEFAULT_LIST
+                      / "1.0.24557" / "list.txt")
+            source.chmod(0o444)
+            profile = root / "profile"
+            profile.mkdir()
+            try:
+                launcher.install_shields_lists(components, profile)
+                installed = (profile / launcher.SHIELDS_DEFAULT_LIST
+                             / "1.0.24557" / "list.txt")
+                self.assertTrue(
+                    installed.stat().st_mode & stat.S_IWRITE)
+                launcher.clear_shields_lists(profile)
+                self.assertFalse(
+                    (profile / launcher.SHIELDS_DEFAULT_LIST).exists())
+            finally:
+                source.chmod(0o644)
+
+    def test_without_a_folder_the_session_clears_and_runs_without(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = self._profile_with_prior(Path(directory))
+            def forbidden(command, **kwargs):
+                raise AssertionError("analyzer must not run")
+            shields = launcher.prepare_shields_lists(
+                self.binaries,
+                launcher.Options(brave_binary=Path("/brave/brave.exe")),
+                profile, runner=forbidden)
+            self.assertEqual(shields, launcher.ShieldsLists(state="off"))
+            self.assertFalse((profile / self.PRIOR).exists())
+            self.assertFalse(
+                (profile / "Default" / "adblock_cache").exists())
+
+    def test_legacy_shields_lists_keeps_the_profiles_lists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = self._profile_with_prior(Path(directory))
+            shields = launcher.apply_shields_lists(
+                launcher.Options(
+                    brave_binary=Path("/brave/brave.exe"),
+                    shields_lists=True),
+                profile)
+            self.assertEqual(shields.state, "loading")
+            self.assertEqual(shields.default_list_version, "")
+            self.assertTrue((profile / self.PRIOR).is_dir())
+            self.assertTrue(
+                (profile / "Default" / "adblock_cache").is_dir())
+
+    def test_summary_names_the_installed_list_and_own_filters(self):
+        paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            brave_components=Path("/lists"))
+        shields = launcher.ShieldsLists(
+            state="loaded", default_list_version="1.0.24557",
+            default_list_sha256="a" * 64, components=3,
+            custom_filters=3, subscribed_lists=1)
+        text = "\n".join(
+            launcher.session_summary_lines(paths, options, shields))
+        self.assertIn(
+            "Shields filter lists: on, default list 1.0.24557 and the "
+            "profile's own (custom filters: 3, subscribed lists: 1)",
+            text)
+        shields = launcher.ShieldsLists(
+            state="not_confirmed", default_list_version="1.0.24557",
+            default_list_sha256="a" * 64, components=3)
+        text = "\n".join(
+            launcher.session_summary_lines(paths, options, shields))
+        self.assertIn(
+            "Shields filter lists: not confirmed; Brave was given "
+            "default list 1.0.24557", text)
+
+    def test_capture_configuration_records_the_lists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = launcher.SessionPaths(Path(directory), 42)
+            options = launcher.Options(
+                category_mask=512 | 1024, recording_mode="light",
+                disk_reserve_mib=64,
+                brave_binary=Path("/brave/brave.exe"),
+                brave_components=Path("/lists"))
+            shields = launcher.ShieldsLists(
+                state="loading", default_list_version="1.0.24557",
+                default_list_sha256="a" * 64, components=3,
+                custom_filters=3, subscribed_lists=1)
+            launcher.write_capture_configuration(paths, options, shields)
+            record = json.loads(
+                paths.capture_configuration.read_text())
+            self.assertEqual(
+                record["schema"], "reb-capture-configuration-v1")
+            self.assertTrue(record["light_recording"])
+            self.assertTrue(record["artifact_receiver"])
+            self.assertEqual(record["limits"]["artifact_disk_reserve_mib"], 64)
+            self.assertEqual(record["shields_lists"], {
+                "state": "loading",
+                "default_list_version": "1.0.24557",
+                "default_list_sha256": "a" * 64,
+                "components": 3,
+                "custom_filters": 3,
+                "subscribed_lists": 1,
+            })
+            # Brave's answer replaces loading, whole or not at all.
+            launcher.write_capture_configuration(
+                paths, options,
+                launcher.ShieldsLists(
+                    state="loaded", default_list_version="1.0.24557",
+                    default_list_sha256="a" * 64, components=3,
+                    custom_filters=3, subscribed_lists=1))
+            record = json.loads(paths.capture_configuration.read_text())
+            self.assertEqual(record["shields_lists"]["state"], "loaded")
+            self.assertEqual(
+                [p.name for p in Path(directory).iterdir()
+                 if ".tmp." in p.name], [])
 
 
 if __name__ == "__main__":
