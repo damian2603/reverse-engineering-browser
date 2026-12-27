@@ -36,6 +36,16 @@ named run_brave_probe”, mimo deklaracji zgodnej z dokumentacją 2.1.)
    w repo (**Use existing config** / „I already have a config.yml”),
    bo `.circleci/config.yml` jest już na branchu `windows-port-jaga`.
    Nie wybieraj generowania przykładowego configa — nadpisałby nasz.
+   **Nigdy nie wybieraj „Use an existing GitHub Actions workflow”**,
+   nawet ze ścieżką `.circleci/config.yml`: projekt wejdzie w tryb
+   zgodności z GitHub Actions (workflow nazwie się `gha`), który działa
+   tylko na Linuksie i nasz natywny config Windows wykona jako puste
+   kroki (probe „Success” w 3 s na Machine/Large). Jeśli projekt już
+   tak powstał: **Project Settings → Project Setup → ołówek przy
+   pipeline'ie → odznacz checkbox „GitHub Actions workflow file”**,
+   ścieżka `.circleci/config.yml`, **Save**, potem Trigger Pipeline
+   od nowa. Prawidłowy probe pokazuje executor Windows
+   (`windows.medium`) i krok **Environment report** z dyskiem C:.
 5. Jeśli zapyta o branch do pierwszego pipeline'a, wybierz
    **`windows-port-jaga`**.
 6. Trigger projektu ustaw na **Tag pushes**, żeby zwykłe pushe nie
