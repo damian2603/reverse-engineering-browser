@@ -21,8 +21,9 @@ use tokio::signal::windows::ctrl_break;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Analyzes the stores now and after each change of the artifacts, until it is
-/// told to stop (SIGTERM, CTRL_BREAK on Windows) or `owner`, the process that started this one, has
-/// ended. Then it looks a last time, also at events stored since. What fails is
+/// told to stop (SIGTERM, CTRL_BREAK on Windows) or `owner`, the process that
+/// started this one, has ended. Then it looks a last time, also at events
+/// stored since. What fails is
 /// said on standard error and tried again with the next change.
 pub fn follow(root: &Path, event_store: &Path, owner: i32) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -78,7 +79,11 @@ impl WindowsOwner {
         let handle = if owner > 0 {
             // SAFETY: a plain pid lookup; the handle is closed in Drop.
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, owner as u32) };
-            if handle.is_null() { None } else { Some(handle) }
+            if handle.is_null() {
+                None
+            } else {
+                Some(handle)
+            }
         } else {
             None
         };
