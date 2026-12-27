@@ -1,15 +1,21 @@
 //! The live endpoint: the wrapper's session selection, the canonical
 //! alias, reconnecting without retargeting, and the backend instance
 //! precondition.
-use crate::support::{Mcp, Server, closed_loopback, publish, repo_path, tool_text};
+use crate::support::{Mcp, Server, tool_text};
+#[cfg(unix)]
+use crate::support::{closed_loopback, publish, repo_path};
 use serde_json::{Value, json};
+use std::process::Command;
+#[cfg(unix)]
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
+// Executes POSIX shell scripts (tools/check-reb-api-mcp.sh and scripts/reb-api-mcp.sh).
+#[cfg(unix)]
 #[test]
 fn reb_api_mcp_wrapper_selects_one_session_and_can_pass_effects() {
     let check = repo_path("tools/check-reb-api-mcp.sh");
@@ -80,6 +86,7 @@ fn reb_api_mcp_wrapper_selects_one_session_and_can_pass_effects() {
     );
 }
 
+#[cfg(unix)]
 struct LiveApi {
     url: String,
     addr: std::net::SocketAddr,
@@ -89,6 +96,7 @@ struct LiveApi {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl LiveApi {
     fn start() -> Self {
         use std::sync::{
@@ -136,6 +144,7 @@ impl LiveApi {
     }
 }
 
+#[cfg(unix)]
 fn serve_live_request(
     stream: &mut std::net::TcpStream,
     health: &std::sync::Mutex<Value>,
@@ -177,6 +186,7 @@ fn serve_live_request(
     stream.write_all(&bytes)
 }
 
+#[cfg(unix)]
 fn fixture_session_context(health: &Value) -> Value {
     let capture = health["capture_mode"].as_str().unwrap_or("unknown");
     let broker = health["broker_connected"].as_bool() == Some(true);
@@ -219,6 +229,7 @@ fn fixture_session_context(health: &Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 impl Drop for LiveApi {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -233,6 +244,8 @@ impl Drop for LiveApi {
     }
 }
 
+// Executes the POSIX shell script scripts/reb-api-mcp.sh.
+#[cfg(unix)]
 #[test]
 fn canonical_wrapper_reconnects_without_retargeting_pending_tools() {
     let first = LiveApi::start();

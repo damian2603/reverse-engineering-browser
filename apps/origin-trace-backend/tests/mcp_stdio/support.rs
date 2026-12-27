@@ -74,6 +74,8 @@ impl Server {
                 .arg("--socket")
                 .arg(root.path().join("owned-disconnected-broker.sock"));
         }
+        let stderr_path = root.path().join("backend-stderr.log");
+        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         let mut child = command
             .args(["--port", &port.to_string(), "--endpoint-file"])
             .arg(&endpoint)
@@ -92,7 +94,7 @@ impl Server {
             .args(["--js-invocation-site-store"])
             .arg(root.path().join("js-invocation-sites.json"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -109,10 +111,10 @@ impl Server {
                     break url;
                 }
             }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "backend exited during startup"
-            );
+            if let Some(status) = child.try_wait().unwrap() {
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("backend exited during startup ({status}): {stderr}");
+            }
             assert!(Instant::now() < deadline, "backend endpoint timeout");
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -285,12 +287,25 @@ impl Mcp {
 
     /// The memory the server holds in RAM now, in megabytes.
     pub(crate) fn resident_megabytes(&self) -> u64 {
-        let output = Command::new("ps")
-            .args(["-o", "rss=", "-p", &self.child.id().to_string()])
-            .output()
-            .unwrap();
-        let kilobytes = String::from_utf8(output.stdout).unwrap();
-        kilobytes.trim().parse::<u64>().unwrap() / 1024
+        #[cfg(unix)]
+        {
+            let output = Command::new("ps")
+                .args(["-o", "rss=", "-p", &self.child.id().to_string()])
+                .output()
+                .unwrap();
+            let kilobytes = String::from_utf8(output.stdout).unwrap();
+            kilobytes.trim().parse::<u64>().unwrap() / 1024
+        }
+        #[cfg(windows)]
+        {
+            let command = format!("(Get-Process -Id {}).WorkingSet64", self.child.id());
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &command])
+                .output()
+                .unwrap();
+            let bytes = String::from_utf8(output.stdout).unwrap();
+            bytes.trim().parse::<u64>().unwrap() / (1024 * 1024)
+        }
     }
 
     /// Waits for the server to exit on its own, with stdin still open.

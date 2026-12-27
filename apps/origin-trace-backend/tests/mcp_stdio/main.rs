@@ -8,6 +8,8 @@ mod agent_sessions;
 mod annotations_at_scale;
 mod calls_in_flight;
 mod content_boundary;
+// Requires Windows AppContainer/WFP network sandbox; js_worker_alloc::contain() intentionally fails closed on Windows.
+#[cfg(unix)]
 mod cookbook;
 mod debugger_observations;
 // Uses a POSIX /bin/sh worker script with mode 0700.

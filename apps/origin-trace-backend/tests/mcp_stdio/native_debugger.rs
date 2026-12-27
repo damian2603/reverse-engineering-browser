@@ -81,10 +81,12 @@ fn the_native_debugger_tools_are_effectful_and_refuse_without_a_peer() {
         json!({"name": "native_debugger_action", "arguments": {"body": {
             "action": "select_document", "target_id": "22", "confirm_pause": true}}}),
     );
-    assert!(
-        tool_text(&refused).contains("no page paused, stepped or resumed"),
-        "{refused}"
-    );
+    let expected = if cfg!(unix) {
+        "no page paused, stepped or resumed"
+    } else {
+        "not available on this platform. Nothing was sent."
+    };
+    assert!(tool_text(&refused).contains(expected), "{refused}");
 
     // An unconfirmed selection never reaches the socket layer at all, and the
     // refusal names every action this contract defines.
