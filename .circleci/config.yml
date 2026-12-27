@@ -478,16 +478,23 @@ jobs:
             python scripts/brave_sync.py --apply --receipt build\circleci-brave-sync-receipt.json
             if ($LASTEXITCODE -ne 0) { throw 'brave_sync --apply failed; a rerun resumes from the applied patch prefix' }
 
-      # Brave's own prepare stage creates the component GN args
-      # (args_generated.gni importing brave_defaults, is_debug=false,
-      # branding/policy copies into the Chromium tree) - the same stage
-      # scripts/build-integrated-brave.sh runs on macOS before compiling.
-      # A hand-rolled `gn gen --args=is_component_build=true ...` would
-      # silently produce an is_debug=true build without Brave defaults:
-      # far more disk, DCHECKs on, wrong channel. After prepare, append
-      # the symbol_level=0 overrides fast-browser-builds.md prescribes to
-      # the user-editable args.gn (Brave regenerates args_generated.gni
-      # on build but preserves args.gn overrides).
+      # Brave's prepare stage (touch chromium_src overrides, branding
+      # copies) - but note pinned brave-core v1.99.57 build.ts returns
+      # right after branding when --prepare_only is set, BEFORE gn gen,
+      # so it creates no out/ dir and no args.gn (job 6, 2026-12-27:
+      # prepare exit 0, then this step failed looking for args.gn).
+      # args_generated.gni + args.gn are only written by the build
+      # step's gn gen (util.writeGnBuildArgs), which preserves an
+      # existing args.gn iff it already contains the args_generated.gni
+      # import line. So pre-seed out/Component/args.gn with that exact
+      # import plus the symbol_level=0 overrides after it (later GN
+      # assignments win over the import), and also pass the same
+      # overrides as --gn args to the build command below so the
+      # generated args carry them too. Output dir is out/Component:
+      # config.outputDir adds an arch suffix only for non-x64 and an OS
+      # prefix only when target_os != host_os. Component means
+      # is_debug=false in pinned buildArgs (isDebug() is Debug-only),
+      # so no debug-build guard is needed here.
       - run:
           name: Brave prepare (component GN args) + symbol_level=0
           no_output_timeout: 60m
@@ -503,36 +510,25 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "brave prepare failed with exit code $LASTEXITCODE" }
             } finally { Pop-Location }
             $src = Join-Path $root 'browser\worktree\src'
-            $outDir = @('out\Component_x64', 'out\Component') |
-              Where-Object { Test-Path (Join-Path $src "$_\args.gn") } |
-              Select-Object -First 1
-            if (-not $outDir) {
-              Get-ChildItem (Join-Path $src 'out') -ErrorAction SilentlyContinue |
-                ForEach-Object { Write-Host "out candidate: $($_.Name)" }
-              throw 'prepare did not create out/Component_x64/args.gn (or out/Component)'
+            $outDir = 'out\Component'
+            $outPath = Join-Path $src $outDir
+            New-Item -ItemType Directory -Force -Path $outPath | Out-Null
+            $argsGn = Join-Path $outPath 'args.gn'
+            if (Test-Path $argsGn) {
+              throw "args.gn already exists before gn gen: $argsGn"
             }
+            @(
+              '# Pre-seeded by CircleCI: import must stay, overrides after it.',
+              'import("//out/Component/args_generated.gni")',
+              'symbol_level = 0',
+              'blink_symbol_level = 0',
+              'v8_symbol_level = 0'
+            ) | Set-Content -Path $argsGn
             Write-Host "Brave output directory: $outDir"
+            Write-Host "== args.gn (pre-seeded) =="
+            Get-Content $argsGn | ForEach-Object { Write-Host $_ }
             New-Item -ItemType Directory -Force -Path build | Out-Null
             Set-Content -Path build\out-dir.txt -Value $outDir
-            $generated = Join-Path $src "$outDir\args_generated.gni"
-            if (Test-Path $generated) {
-              Write-Host "== args_generated.gni =="
-              Get-Content $generated | ForEach-Object { Write-Host $_ }
-              if ((Get-Content $generated -Raw) -match 'is_debug\s*=\s*true') {
-                throw 'generated args say is_debug=true; refusing a debug build (disk/time)'
-              }
-            } else { Write-Host "WARNING: no args_generated.gni in $outDir" }
-            $argsGn = Join-Path $src "$outDir\args.gn"
-            $argsText = Get-Content $argsGn -Raw
-            foreach ($override in @('symbol_level = 0', 'blink_symbol_level = 0', 'v8_symbol_level = 0')) {
-              $key = $override.Split(' ')[0]
-              if ($argsText -notmatch "(?m)^$key\s*=") {
-                Add-Content -Path $argsGn -Value $override
-                Write-Host "args.gn override: $override"
-              }
-            }
-            Write-Host "== args.gn =="
-            Get-Content $argsGn | ForEach-Object { Write-Host $_ }
 
       # Full component build through Brave's own build command (apply
       # patches check, gn gen with the prepared args, autoninja with the
@@ -556,7 +552,7 @@ jobs:
               # corepack is a .cmd shim; Start-Process cannot exec it
               # directly, so launch through cmd.exe (same as init).
               $build = Start-Process -FilePath $env:ComSpec `
-                -ArgumentList @('/c', 'corepack pnpm run build -- Component --target_os=win --target_arch=x64') `
+                -ArgumentList @('/c', 'corepack pnpm run build -- Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
               # Cache the handle so ExitCode is populated (same
               # Start-Process -NoNewWindow bug as the init step).
