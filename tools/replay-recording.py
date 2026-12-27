@@ -864,8 +864,11 @@ class _WindowsSandbox:
 
     def _environment(self, local_app_data):
         """Nothing of this process: the four variables Windows itself sets
-        for an AppContainer, with the temporary folders and, where Windows
-        allows it, LOCALAPPDATA in the run's own folder."""
+        for an AppContainer. They are pointed at the run's own folder, but
+        Windows replaces LOCALAPPDATA, TEMP and TMP with the profile folder
+        for an AppContainer whatever the block says (observed on
+        windows-latest), so that folder is the one other place the program
+        can write, and it is deleted with the profile."""
         values = [("LOCALAPPDATA", str(local_app_data)),
                   ("SystemRoot", os.environ.get("SystemRoot") or r"C:\Windows"),
                   ("TEMP", str(self.out)), ("TMP", str(self.out))]
@@ -930,9 +933,9 @@ class _WindowsSandbox:
             startup.startup.stderr = log_handle
             startup.attributes = listing
             # An explicit environment without LOCALAPPDATA is refused for an
-            # AppContainer (ERROR_ENVVAR_NOT_FOUND). It is pointed at the
-            # run's folder first; only that refusal moves it to the profile
-            # folder Windows keeps, which is deleted with the profile.
+            # AppContainer (ERROR_ENVVAR_NOT_FOUND), so it is always present:
+            # pointed at the run's folder first, and only that refusal moves
+            # it to the profile folder Windows keeps in any case.
             for local_app_data in (folder, None):
                 line = ctypes.create_unicode_buffer(" ".join(_quoted_argument(part) for part in self.command))
                 environment = ctypes.create_unicode_buffer(

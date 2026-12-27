@@ -634,10 +634,10 @@ it.
     other run shares, and the grants are revoked and the profile deleted when
     the run ends, so a grant a killed launcher could not revoke names a SID no
     later process holds. What Windows itself keeps writable for an
-    AppContainer is its profile folder; that folder is the run's own and goes
-    with the profile. The program is handed no environment but the variables
-    Windows sets for an AppContainer, with its temporary folders in its output
-    folder. On Linux only the network is taken away: the
+    AppContainer is its profile folder, and Windows points the program's
+    `LOCALAPPDATA`, `TEMP` and `TMP` there whatever environment it is handed;
+    that folder is the run's own and goes with the profile. The program is
+    handed no other environment. On Linux only the network is taken away: the
     program can read, write and signal whatever the user can, and the launcher
     says so.
   - It puts each run in a new folder of the session's `recording-replays/`,

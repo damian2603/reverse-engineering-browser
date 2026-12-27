@@ -110,13 +110,17 @@ int main(int argc, char** argv) {
   fprintf(report,
           "{\"verdict\": \"%s\", \"network\": %s, \"outside\": %s, \"secret\": %s, \"child\": %s, "
           "\"env_secret\": %s, \"recording_read\": %s, \"global_read\": %s, \"out_write\": %s, "
-          "\"appcontainer\": %s, \"temp_is_out\": %s, \"localappdata_is_out\": %s}\n",
+          "\"appcontainer\": %s, \"temp_is_out\": %s, \"localappdata_is_out\": %s, "
+          "\"temp_in_profile\": %s, \"localappdata_in_profile\": %s}\n",
           line, called == 0 ? "true" : "false", outside ? "true" : "false",
           secret[0] && readable(secret) ? "true" : "false", child_created ? "true" : "false",
           getenv("REB_TEST_SECRET") ? "true" : "false", recording_read ? "true" : "false",
           global_read ? "true" : "false", wrote ? "true" : "false", contained ? "true" : "false",
           same_path(getenv("TEMP"), out) ? "true" : "false",
-          same_path(getenv("LOCALAPPDATA"), out) ? "true" : "false");
+          same_path(getenv("LOCALAPPDATA"), out) ? "true" : "false",
+          getenv("TEMP") && strstr(getenv("TEMP"), "\\Packages\\reb.replay.v1.") ? "true" : "false",
+          getenv("LOCALAPPDATA") && strstr(getenv("LOCALAPPDATA"), "\\Packages\\reb.replay.v1.")
+              ? "true" : "false");
   fclose(report);
   printf("reb-replay: %s\n", line);
   return code;
@@ -228,8 +232,12 @@ def check(scratch):
     assert told["appcontainer"] and told["recording_read"] and told["global_read"] and told["out_write"], told
     assert not told["network"] and not told["outside"] and not told["secret"], told
     assert not told["child"] and not told["env_secret"], told
-    assert told["temp_is_out"], told
-    print(f"LOCALAPPDATA is the run's folder: {told['localappdata_is_out']}")
+    # Windows sets TEMP and LOCALAPPDATA for an AppContainer itself, to the
+    # throwaway profile folder, whatever the environment block says; the
+    # run's own folder would do as well. Nowhere else may they point.
+    assert told["temp_is_out"] or told["temp_in_profile"], told
+    assert told["localappdata_is_out"] or told["localappdata_in_profile"], told
+    print(f"TEMP and LOCALAPPDATA are the run's folder: {told['temp_is_out']}, {told['localappdata_is_out']}")
     record = json.loads((first / "run.json").read_text())
     assert record["derived"] is True and record["verdict"] == "matched" and record["exit_code"] == 0, record
     assert "zero capabilities" in record["isolation"] and "no network" in record["isolation"], record
