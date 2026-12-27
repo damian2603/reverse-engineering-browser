@@ -34,15 +34,14 @@ use windows_sys::Win32::{
             GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW,
         },
         Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+        DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsWellKnownSid,
-        FreeSid,
         Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
         SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
-        TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
-        TokenCapabilities,
-        TokenIsAppContainer, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
+        TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
@@ -70,15 +69,15 @@ use windows_sys::Win32::{
         Pipes::CreatePipe,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT,
             GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
             InitializeProcThreadAttributeList, OpenEventW, OpenProcess, OpenProcessToken,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-            CreateProcessW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         },
         WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
     },
@@ -962,7 +961,6 @@ impl JobObject {
         Ok(())
     }
 
-
     /// Job for a contained JS worker: kill-on-close, at most one active
     /// process, all UI restrictions, and optional process-memory / job
     /// CPU-time backstops. The memory backstop must stay more generous
@@ -1207,8 +1205,7 @@ fn ensure_exe_acl_grant(exe: &Path, sid: PSID) -> io::Result<()> {
         // profile SID. Nothing is removed or widened for anyone else.
         // SAFETY: `sid` is a valid SID from the profile APIs.
         let sid_len = unsafe { GetLengthSid(sid) } as usize;
-        let acl_bytes = info.AclBytesInUse as usize
-            + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+        let acl_bytes = info.AclBytesInUse as usize + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
             - std::mem::size_of::<u32>()
             + sid_len;
         let mut acl = vec![0u64; acl_bytes.div_ceil(8)];
@@ -1590,7 +1587,9 @@ pub(crate) fn spawn_contained_worker(
                 | CREATE_NO_WINDOW
                 | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
-            cwd_wide.as_ref().map_or(std::ptr::null(), |cwd| cwd.as_ptr()),
+            cwd_wide
+                .as_ref()
+                .map_or(std::ptr::null(), |cwd| cwd.as_ptr()),
             (&startup as *const STARTUPINFOEXW).cast(),
             &mut process_info,
         ) != FALSE
