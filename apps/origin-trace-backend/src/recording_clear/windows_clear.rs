@@ -232,12 +232,14 @@ pub(super) fn clear(directory: &Path) -> Result<Option<Removed>> {
             ))
         })
     };
-    for entry in &entries {
-        delete(entry)?;
+    // Closing a survey handle is what takes its entry out of the folder,
+    // so each entry is dropped right after its disposition: children leave
+    // before their folder is dispositioned, and all of them before the
+    // lock file and the folder itself.
+    for entry in entries {
+        delete(&entry)?;
+        drop(entry);
     }
-    // Closing the survey handles is what takes the entries out of their
-    // folders, so they all go before the lock file and the folder itself.
-    drop(entries);
     if let Some(file) = &lock {
         delete_pinned(file).map_err(|error| {
             Error::storage(format!(
