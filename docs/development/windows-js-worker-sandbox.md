@@ -17,11 +17,19 @@ graph exchange streaming over the contained pipes) with the same
 deadline, cancel-by-drop and exit-code contract as Unix. The worker mode
 travels in argv (flag, or the exact `__reb_javascript_worker_*` libtest
 entry in a harness), never in the environment. Test un-gating (section
-8.4) proceeds in module batches as each passes Windows Rust CI; the
-Unix-only fault-injection tests (`timeout`/`crash`/`protocol`/
-`capabilities`, graph faults) stay gated until they have Windows
-equivalents. Mitigation policies, LPAC and job memory/CPU backstops
-remain slice-3 hardening, still unmeasured.
+8.4) is done: every test gated only because `contain()` failed closed
+now runs on Windows (lib 1453 -> 1553 passed, Windows Rust run
+52074156309 green), including the graph layout tests. Still gated are
+the Unix-only fault-injection tests (`timeout`/`crash`/`protocol`/
+`capabilities`, graph faults), whose fault travels in the environment a
+contained worker does not inherit; they need Windows equivalents.
+Mitigation policies, LPAC and job memory/CPU backstops remain slice-3
+hardening, still unmeasured. Two operational notes from the un-gating:
+fixture sources named by digest need `eol=lf` pinned in
+`.gitattributes` or a Windows checkout rewrites them CRLF, and contained
+spawns under parallel load race on profile creation / the exe ACL
+grant, so both are ensured once per process and a failed spawn retries
+once before failing closed.
 
 ## 1. The gap
 
