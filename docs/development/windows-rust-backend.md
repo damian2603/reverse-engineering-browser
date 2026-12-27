@@ -93,13 +93,62 @@ implemented and aligned with the C++ services:
 | --- | --- | --- |
 | `js_worker_alloc::contain` (`src/js_worker_alloc.rs`) | Verifies the worker token is the `reb.js-worker.v1` AppContainer with zero capabilities; refuses otherwise | Sandbox slice 1 (design: `windows-js-worker-sandbox.md`): `windows_platform::spawn_contained_worker` creates/derives the profile, grants the profile SID RX on the exe file (verified, idempotent), spawns via `CreateProcessW` + `STARTUPINFOEX` (zero capabilities, 3-pipe handle list, child-process policy restricted, empty environment, suspended) and assigns a fail-closed Job Object (kill-on-close, 1 active process, UI restrictions, optional memory/CPU backstops) before resume. `contain()` on Windows is token verification (`TokenIsAppContainer`, 0 capabilities, profile SID), so an uncontained worker still refuses (70/74 → HTTP 503). **Not yet wired into `worker::run`**, so production classify/format/graph workers still refuse on Windows and the 94 `#[cfg(unix)]` sandbox tests stay gated until the wiring + un-gating slices. Covered by `windows_platform::tests::contained_worker_passes_verification_and_capabilities_proof` (env empty, loopback TCP denied, user-profile file denied, child process denied) and `js_worker_alloc::tests::contain_fails_closed_outside_the_appcontainer_on_windows`. |
 | `graph_layout::worker_main` (`src/graph_layout.rs`, `src/graph_layout/worker.rs`, `src/graph_layout/exchange.rs`) | Still exits with code `70` via `js_worker_alloc::contain()` | Windows `SetErrorMode`, CRT stdout duplication (`_dup`/`_dup2`/`_get_osfhandle`/`DuplicateHandle`), `GetProcessMemoryInfo` memory watchdog (`TerminateProcess`), and NT exception exit code mapping (`0xC000_0000..=0xCFFF_FFFF`) are adapted from `windows-port` `f9f4723a` and compiled on Windows. Execution remains fail-closed at exit `70` until `worker::run` spawns through `spawn_contained_worker` (sandbox slice 1 landed the contained spawn + token verification; wiring is the next slice). |
-| `live_wasm` (`src/live_wasm.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Transport uses Unix domain sockets with `SO_PEERCRED`/`getpeereid`. Brave Windows transport is not ported yet. |
-| `native_debugger_pause` (`src/native_debugger_pause.rs`) | `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"`; `action()` returns HTTP 503 `DependencyUnavailable` | Same Unix domain socket boundary; Brave Windows debugger transport is not ported yet. |
+| `live_wasm` (`src/live_wasm.rs`) | Named-pipe transport implemented (`src/local_pipe.rs`); with no verified peer `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"` and `action()` returns HTTP 503 `DependencyUnavailable` | See "Live Wasm / debugger named-pipe transport" below. The Brave (server) half is overlay scope; until it serves the pipe, the fail-closed 503 is the behavior. |
+| `native_debugger_pause` (`src/native_debugger_pause.rs`) | Same named-pipe transport as `live_wasm`; same fail-closed 503/`peer_unavailable` with no verified peer | Same as above. |
 | `native_console` live bridge (`src/native_console/live.rs`) | `wait_for_socket` returns `false` on Windows | Named pipes do not create a socket file on disk; needs named-pipe readiness handshake once the Console bridge C++ helper is ported to Windows. |
 | `origin-trace-vm --lock-descriptor` (`src/bin/origin-trace-vm.rs`) | Prints error to stderr and exits `1` | Helper exists only for macOS 13 (missing `lockf(1)`). |
 | `origin-trace-vm --follow` (`src/vm.rs`) | Not enabled on Windows | Uses `SIGTERM` and `libc::getppid()`. |
 | `session_launch` (`src/lib.rs`) | Module gated `#[cfg(unix)]` | Launcher shell scripts and macOS bundle lifecycle are macOS/Unix only. |
 | `vm_replay` launcher (`src/vm_replay/launch.rs`) | `Running::over/interrupt/end` use `Child::try_wait`/`kill`/`wait` instead of `waitid`/`killpg` | Safe replay isolation (`tools/replay-recording.py`) does not yet have a Windows sandbox. |
+
+## Live Wasm / debugger named-pipe transport (slice 3)
+
+`src/local_pipe.rs` is the one Windows transport for `live_wasm` and
+`native_debugger_pause`, mirroring `src/transport/local_ipc.cpp`
+(GEMINI-ANSWERS Q3/Q4):
+
+- **Name:** `PipeNameForPath(--socket)`. A literal `\\.\pipe\NAME`
+  argument (prefix matched ASCII case-insensitively) is used as given,
+  never hashed or absolutized; `//./pipe/NAME` is not a pipe path. Any
+  other path is absolutized and named
+  `\\.\pipe\reb-<sanitized base>-<fnv1a64(canonical absolute)>`, the
+  same canonical hash as the capture-stop event. Vectors pinned in
+  `local_pipe::tests`: `C:\Sessions\Run1\broker.sock` hashes to
+  `93a6570f7eef5766`, `\\.\pipe\Reb-Test` to `4cb000c6f1edef59`.
+  Contract: both sides receive the identical absolute `--socket` string;
+  aliases that absolutize differently fail closed (missing pipe).
+- **Server instance:** `FILE_FLAG_FIRST_PIPE_INSTANCE`, protected
+  user-only DACL, `PIPE_REJECT_REMOTE_CLIENTS`, byte mode. A squatter
+  holding the name makes the real server refuse to start.
+- **No token, no hello, nothing before verification.** These protocols
+  carry no token and none was added: a token sent to an unverified peer
+  leaks to a squatter. The client writes zero bytes until the peer is
+  verified — pipe owner is the current user, the DACL grants no content
+  access outside `{current user, SYSTEM, Administrators}`, and the
+  server process's token user SID equals the current user's SID
+  (`GetNamedPipeServerProcessId` + `OpenProcessToken`). The server
+  proves the client symmetrically by client-process token SID, which
+  needs no client write first (impersonation would, and would also hand
+  a squatter an impersonation token; the client therefore connects with
+  identification-level SQOS). Same-user parity is the bound, like the
+  Unix `0600` socket in a `0700` directory. Adding a token later is a
+  coordinated protocol change with overlay/launcher, not a unilateral
+  one.
+- **No probe-connect.** Readiness is launcher ordering (or a ready
+  file/event); the client connects only to issue a real command, with
+  the same 2 s per-operation bound as Unix (overlapped I/O), and a
+  missing/unverified peer is the existing fail-closed 503 with nothing
+  sent.
+- **Tests:** hash/pipe-name vectors (all platforms); on Windows,
+  verified echo exchange, peer-SID proof (own PID accepted, SYSTEM
+  rejected), squatter first-instance refusal, missing pipe, and a
+  wide-DACL (Everyone) squatter that is refused at verification and
+  receives zero bytes.
+- **Still open:** the Brave server half (overlay scope) must create the
+  pipe with the same name/DACL/first-instance discipline and prove the
+  client SID before acting on a command; the contract `Peer` fixtures
+  remain Unix-only. `native_console` still needs its own readiness
+  handshake on this transport.
 
 ## Capture-stop contract (Windows named event)
 
