@@ -2,11 +2,14 @@
 
 `reb-windows-host.exe` is slice 2 of the WebView2 host scope in
 [`docs/development/windows-acceptance-plan.md`](../../docs/development/windows-acceptance-plan.md):
-a window pinned to the backend's loopback UI, and nothing else. It is
-not the macOS host (`apps/research-ui/macos/`) and does not pretend to
-be: no settings panes, no session panel, no HAR save dialog, no agent
-bridge, no stored-evidence offline mode. Those are slice 3, each with
-its own acceptance check. Until then "Origin Trace on Windows" is
+a window pinned to the backend's loopback UI. Slice 3 adds the native
+menu (Session info, Settings zoom/remember-size persisted in the
+profile, About) and the HAR save dialog: the only download allowed is
+the backend's `/api/requests/har` export on the pinned origin, to a
+destination picked in the native save dialog, with a warning when the
+export includes credential values. It is still not the macOS host
+(`apps/research-ui/macos/`): no agent bridge, no stored-evidence
+offline mode, no full settings panes. "Origin Trace on Windows" is
 launcher + backend + this shell (or the loopback UI in a browser, slice
 1), and release notes must say exactly that.
 
@@ -60,8 +63,8 @@ and every other port are refused at startup. After that, in the shell:
 - subresources outside the origin are answered 403 before they leave
   the machine; same-origin `ws:` and UI-minted `blob:`/`data:` loads
   still work;
-- downloads are cancelled (HAR save is a slice-3 dialog, not a silent
-  write), every permission request is denied, and a basic-auth
+- downloads are cancelled except the backend HAR export above, which
+  writes only where the native save dialog says, every permission request is denied, and a basic-auth
   challenge is cancelled rather than prompting for a password the
   backend never asks for;
 - host objects and web messages are disabled, DevTools are disabled,

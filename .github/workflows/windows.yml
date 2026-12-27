@@ -88,5 +88,11 @@ jobs:
       - name: Run the Windows packaging tests
         run: python scripts/windows/test_package_zip.py
 
+      - name: Install Inno Setup for the installer compile check
+        run: choco install innosetup -y --no-progress
+
+      - name: Compile-check the per-user installer
+        run: python scripts/windows/test_installer.py
+
       - name: Run the WebView2 host smoke test
         run: python scripts/windows/test_webview2_host.py build-windows/Release

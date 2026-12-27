@@ -197,6 +197,33 @@ inline bool IsAllowedSubresource(const LoopbackOrigin& origin,
   return false;
 }
 
+// HAR save (slice 3): the only download the shell ever lets through is
+// the backend's own HAR export on the pinned origin, exact path, with a
+// query naming the rows. The page chooses rows; the native save dialog
+// chooses the destination. credential_values=1 is reported so the shell
+// can warn before writing credential values to disk.
+inline bool IsAllowedHarDownload(const LoopbackOrigin& origin,
+                                 std::string_view url,
+                                 bool* credential_values = nullptr) {
+  if (credential_values != nullptr)
+    *credential_values = false;
+  if (!IsAllowedNavigation(origin, url))
+    return false;
+  const std::string prefix = origin.Serialize() + "/api/requests/har?";
+  if (!url.starts_with(prefix))
+    return false;
+  const std::string_view query = url.substr(prefix.size());
+  if (query.empty())
+    return false;
+  if (credential_values != nullptr &&
+      (query == "credential_values=1" ||
+       query.starts_with("credential_values=1&") ||
+       query.find("&credential_values=1&") != std::string_view::npos ||
+       query.ends_with("&credential_values=1")))
+    *credential_values = true;
+  return true;
+}
+
 }  // namespace reb::windows_host
 
 #endif  // REB_WINDOWS_HOST_URL_POLICY_HPP_

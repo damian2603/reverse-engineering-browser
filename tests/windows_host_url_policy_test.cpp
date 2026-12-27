@@ -22,6 +22,7 @@ void Check(bool condition, std::string_view message) {
 }
 
 using reb::windows_host::IsAllowedNavigation;
+using reb::windows_host::IsAllowedHarDownload;
 using reb::windows_host::IsAllowedSubresource;
 using reb::windows_host::LoopbackOrigin;
 using reb::windows_host::ParseLoopbackUrl;
@@ -129,6 +130,13 @@ int main() {
           std::string("subresource refused: ") + std::string(url));
   }
 
+  bool credentials = false;
+  Check(IsAllowedHarDownload(origin, "http://127.0.0.1:8123/api/requests/har?rows=1", &credentials) && !credentials, "HAR export allowed");
+  Check(IsAllowedHarDownload(origin, "http://127.0.0.1:8123/api/requests/har?rows=1&credential_values=1", &credentials) && credentials, "HAR credential flag");
+  Check(!IsAllowedHarDownload(origin, "http://127.0.0.1:8123/api/requests/har"), "HAR needs query");
+  Check(!IsAllowedHarDownload(origin, "http://127.0.0.1:9999/api/requests/har?rows=1"), "HAR other port refused");
+  Check(!IsAllowedHarDownload(origin, "https://example.com/api/requests/har?rows=1"), "HAR external refused");
+  Check(!IsAllowedHarDownload(origin, "http://127.0.0.1:8123/api/requests/har2?rows=1"), "HAR exact path");
   if (failures != 0) {
     std::cerr << failures << " windows_host_url_policy failures\n";
     return 1;

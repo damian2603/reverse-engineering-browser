@@ -40,6 +40,7 @@
 #include <windows.h>
 
 #include <knownfolders.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wrl.h>
@@ -58,6 +59,7 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using reb::windows_host::IsAllowedHarDownload;
 using reb::windows_host::IsAllowedNavigation;
 using reb::windows_host::IsAllowedSubresource;
 using reb::windows_host::LoopbackOrigin;
@@ -73,6 +75,13 @@ constexpr int kExitProcessFailed = 6;
 constexpr wchar_t kWindowClass[] = L"RebWindowsHostWindow";
 constexpr UINT_PTR kSmokeTimeoutTimer = 1;
 constexpr UINT_PTR kSmokeGraceTimer = 2;
+constexpr UINT kMenuSessionInfo = 1001;
+constexpr UINT kMenuClose = 1002;
+constexpr UINT kMenuZoomIn = 1003;
+constexpr UINT kMenuZoomOut = 1004;
+constexpr UINT kMenuZoomReset = 1005;
+constexpr UINT kMenuRememberSize = 1006;
+constexpr UINT kMenuAbout = 1007;
 
 struct Options {
   std::wstring url;
@@ -80,6 +89,12 @@ struct Options {
   std::wstring user_data_dir;
   std::wstring runtime_dir;
   bool check = false;
+  LoadSettings(options);
+  std::string runtime_version;
+  double zoom = 1.0;
+  int width = 1280;
+  int height = 800;
+  bool remember_size = true;
   bool smoke_test = false;
 };
 
@@ -305,6 +320,49 @@ bool EnsureDirectory(const std::wstring& dir, std::string& error) {
   return true;
 }
 
+
+std::wstring SettingsPath(const std::wstring& user_data_dir) {
+  return user_data_dir + L"\\host-settings.txt";
+}
+void LoadSettings(Options& options) {
+  HANDLE file = CreateFileW(SettingsPath(options.user_data_dir).c_str(),
+      GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  char buffer[1024]; DWORD read = 0;
+  const BOOL ok = ReadFile(file, buffer, sizeof(buffer)-1, &read, nullptr);
+  CloseHandle(file);
+  if (!ok) return;
+  std::string text(buffer, read);
+  auto number = [&](const char* key, double fallback) {
+    const std::string prefix = std::string(key) + "=";
+    const std::size_t at = text.find(prefix);
+    if (at == std::string::npos) return fallback;
+    return std::strtod(text.c_str() + at + prefix.size(), nullptr);
+  };
+  options.zoom = number("zoom", 1.0);
+  if (options.zoom < 0.5 || options.zoom > 3.0) options.zoom = 1.0;
+  options.width = static_cast<int>(number("width", 1280));
+  options.height = static_cast<int>(number("height", 800));
+  if (options.width < 640 || options.width > 7680) options.width = 1280;
+  if (options.height < 480 || options.height > 4320) options.height = 800;
+  options.remember_size = number("remember_size", 1) != 0;
+}
+void SaveSettings(const Options& options) {
+  char buffer[256];
+  const int size = std::snprintf(buffer, sizeof(buffer),
+      "zoom=%.3f\nwidth=%d\nheight=%d\nremember_size=%d\n",
+      options.zoom, options.width, options.height,
+      options.remember_size ? 1 : 0);
+  HANDLE file = CreateFileW(SettingsPath(options.user_data_dir).c_str(),
+      GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, buffer, static_cast<DWORD>(size), &written, nullptr);
+  CloseHandle(file);
+}
+
 bool RuntimeVersion(const Options& options, std::string& version,
                     std::string& error) {
   if (!options.runtime_dir.empty()) {
@@ -389,8 +447,9 @@ class Host final
       return false;
     window_ = CreateWindowExW(0, kWindowClass, L"Origin Trace",
                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                              CW_USEDEFAULT, 1280, 800, nullptr, nullptr,
+                              CW_USEDEFAULT, options_.width, options_.height, nullptr, nullptr,
                               instance, this);
+    if (window_ != nullptr && !options_.smoke_test) AttachMenu();
     return window_ != nullptr;
   }
 
@@ -399,6 +458,68 @@ class Host final
     UpdateWindow(window_);
   }
 
+
+  void AttachMenu() {
+    HMENU session = CreatePopupMenu();
+    AppendMenuW(session, MF_STRING, kMenuSessionInfo, L"Session info...");
+    AppendMenuW(session, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(session, MF_STRING, kMenuClose, L"Close session");
+    HMENU settings = CreatePopupMenu();
+    AppendMenuW(settings, MF_STRING, kMenuZoomIn, L"Zoom in\tCtrl++");
+    AppendMenuW(settings, MF_STRING, kMenuZoomOut, L"Zoom out\tCtrl+-");
+    AppendMenuW(settings, MF_STRING, kMenuZoomReset, L"Reset zoom\tCtrl+0");
+    AppendMenuW(settings, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(settings, MF_STRING | (options_.remember_size ? MF_CHECKED : MF_UNCHECKED),
+                kMenuRememberSize, L"Remember window size");
+    HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, kMenuAbout, L"About Origin Trace");
+    HMENU bar = CreateMenu();
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(session), L"Session");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(settings), L"Settings");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"Help");
+    SetMenu(window_, bar);
+  }
+  void ApplyZoom() {
+    if (controller_) controller_->put_ZoomFactor(options_.zoom);
+    SaveSettings(options_);
+  }
+  void OnCommand(UINT id) {
+    switch (id) {
+      case kMenuClose: CloseWindow(); break;
+      case kMenuZoomIn:
+        options_.zoom = options_.zoom >= 3.0 ? 3.0 : options_.zoom * 1.1;
+        ApplyZoom(); break;
+      case kMenuZoomOut:
+        options_.zoom = options_.zoom <= 0.5 ? 0.5 : options_.zoom / 1.1;
+        ApplyZoom(); break;
+      case kMenuZoomReset: options_.zoom = 1.0; ApplyZoom(); break;
+      case kMenuRememberSize:
+        options_.remember_size = !options_.remember_size;
+        CheckMenuItem(GetMenu(window_), kMenuRememberSize,
+            MF_BYCOMMAND | (options_.remember_size ? MF_CHECKED : MF_UNCHECKED));
+        SaveSettings(options_); break;
+      case kMenuSessionInfo: {
+        const std::string text =
+            "Origin: " + origin_.Serialize() + "\nURL: " + url_ +
+            "\nWebView2 runtime: " + options_.runtime_version +
+            "\nProfile: " + Narrow(options_.user_data_dir) +
+            "\nBlocked outward attempts: " + std::to_string(blocked_) +
+            "\n\nClosing this window ends the session. HAR export is "
+            "available from the Traffic view; the save dialog is native "
+            "and the destination is yours to choose.";
+        MessageBoxW(window_, Widen(text).c_str(), L"Session", MB_OK | MB_ICONINFORMATION);
+        break;
+      }
+      case kMenuAbout:
+        MessageBoxW(window_,
+            L"Origin Trace — Windows WebView2 host.\nPinned to the "
+            L"backend loopback origin; no bridge from page content to "
+            L"this process.",
+            L"About", MB_OK | MB_ICONINFORMATION);
+        break;
+      default: break;
+    }
+  }
   int exit_code() const { return exit_code_; }
 
   // Environment creation is asynchronous; the completed handler chains
@@ -472,6 +593,7 @@ class Host final
                          "navigation boundary (" +
                          HResultText(result) + ")");
     ResizeToWindow();
+    controller_->put_ZoomFactor(options_.zoom);
     controller_->put_IsVisible(TRUE);
     result = webview_->Navigate(Widen(url_).c_str());
     if (FAILED(result))
@@ -611,9 +733,51 @@ class Host final
   HRESULT STDMETHODCALLTYPE Invoke(
       ICoreWebView2* /*sender*/,
       ICoreWebView2DownloadStartingEventArgs* args) override {
-    ++blocked_;
-    args->put_Cancel(TRUE);
+    // Slice 3 HAR parity: only the backend HAR export on the pinned
+    // origin may download, and only to a destination the user picks in
+    // the native save dialog. Everything else stays cancelled.
+    ComPtr<ICoreWebView2DownloadOperation> operation;
+    LPWSTR uri = nullptr;
+    bool credentials = false;
+    std::string url;
+    if (SUCCEEDED(args->get_DownloadOperation(&operation)) && operation &&
+        SUCCEEDED(operation->get_Uri(&uri)) && uri != nullptr) {
+      url = Narrow(uri);
+      CoTaskMemFree(uri);
+    }
+    if (!IsAllowedHarDownload(origin_, url, &credentials) ||
+        options_.smoke_test) {
+      ++blocked_;
+      args->put_Cancel(TRUE);
+      args->put_Handled(TRUE);
+      return S_OK;
+    }
+    if (credentials &&
+        MessageBoxW(window_,
+            L"This HAR export includes credential values. Save it only "
+            L"to a location you control. Continue?",
+            L"Save HAR", MB_YESNO | MB_ICONWARNING) != IDYES) {
+      args->put_Cancel(TRUE);
+      args->put_Handled(TRUE);
+      return S_OK;
+    }
+    wchar_t path[MAX_PATH] = L"requests.har";
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window_;
+    dialog.lpstrFilter = L"HAR archive (*.har)\0*.har\0All files (*.*)\0*.*\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrDefExt = L"har";
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&dialog)) {
+      args->put_Cancel(TRUE);
+      args->put_Handled(TRUE);
+      return S_OK;
+    }
+    args->put_ResultFilePath(path);
     args->put_Handled(TRUE);
+    PrintLine("REB_WINDOWS_HOST_HAR_SAVE path=" + Narrow(path));
     return S_OK;
   }
 
@@ -732,6 +896,14 @@ class Host final
   }
 
   void OnDestroy() {
+    if (options_.remember_size && window_ != nullptr) {
+      RECT rect = {};
+      if (GetWindowRect(window_, &rect)) {
+        options_.width = rect.right - rect.left;
+        options_.height = rect.bottom - rect.top;
+      }
+    }
+    SaveSettings(options_);
     if (controller_) {
       controller_->Close();
       controller_.Reset();
@@ -756,6 +928,9 @@ class Host final
     if (host == nullptr)
       return DefWindowProcW(window, message, w_param, l_param);
     switch (message) {
+      case WM_COMMAND:
+        host->OnCommand(LOWORD(w_param));
+        return 0;
       case WM_SIZE:
         host->ResizeToWindow();
         return 0;
@@ -837,11 +1012,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
     ShowError(error);
     return kExitRefused;
   }
+  LoadSettings(options);
   std::string runtime_version;
   if (!RuntimeVersion(options, runtime_version, error)) {
     ShowError(error);
     return kExitNoRuntime;
   }
+  options.runtime_version = runtime_version;
   if (options.check) {
     PrintLine("REB_WINDOWS_HOST_CHECK_OK runtime=" + runtime_version +
               " origin=" + origin.Serialize() +

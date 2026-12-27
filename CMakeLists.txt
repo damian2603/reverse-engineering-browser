@@ -223,7 +223,7 @@ if(REB_BUILD_WINDOWS_HOST)
   target_include_directories(reb-windows-host SYSTEM PRIVATE
     "${reb_webview2_include}")
   target_link_libraries(reb-windows-host PRIVATE
-    "${reb_webview2_loader}" ole32 shell32 advapi32 version)
+    "${reb_webview2_loader}" ole32 shell32 advapi32 version comdlg32)
   reb_compile_options(reb-windows-host)
   # The release ZIP must carry the WebView2 license and notice beside
   # the statically linked loader; package_zip.py refuses a services
