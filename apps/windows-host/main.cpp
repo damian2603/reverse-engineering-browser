@@ -90,7 +90,6 @@ struct Options {
   std::wstring user_data_dir;
   std::wstring runtime_dir;
   bool check = false;
-  LoadSettings(options);
   std::string runtime_version;
   double zoom = 1.0;
   int width = 1280;
@@ -1013,6 +1012,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
     ShowError(error);
     return kExitRefused;
   }
+  LoadSettings(options);
   LoadSettings(options);
   std::string runtime_version;
   if (!RuntimeVersion(options, runtime_version, error)) {
