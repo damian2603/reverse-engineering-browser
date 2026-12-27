@@ -5,9 +5,10 @@
 # native Windows implementation today: the event/evidence/artifact core,
 # local IPC (Unix-domain sockets on POSIX, named pipes on Windows), the
 # event broker, the artifact receiver and their producers, and the
-# recorder with its verifier and the native console helper (ring files
+# recorder with its verifier, the native console helper (ring files
 # are file mappings on Windows,
-# granted as handles duplicated into the client process). The Rust
+# granted as handles duplicated into the client process) and the
+# decoder, whose zlib is fetched pinned and static on Windows. The Rust
 # backend, the Origin Trace host, the launcher and the Brave overlay
 # transport are not part of it yet;
 # docs/development/windows-linux-build.md says exactly where that
@@ -25,7 +26,8 @@
 # client batches records on every platform.
 
 cmake_minimum_required(VERSION 3.24)
-project(reverse-engineering-browser CXX)
+# C is enabled for the fetched zlib below; the project itself is C++.
+project(reverse-engineering-browser C CXX)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 20)
@@ -40,12 +42,20 @@ if(MSVC)
 endif()
 
 option(REB_BUILD_TESTS "Build the C++ tests" ON)
+# The launcher refuses to start without reb-decoder.exe and the backend
+# shells out to it, so the decoder is part of the Windows build, not an
+# extra. It needs zlib, which a stock Windows toolchain does not ship:
+# there the pinned static zlib below is fetched at configure time, so the
+# executable stays standalone (no zlib DLL to package beside it, matching
+# the static MSVC runtime above). POSIX keeps using the system zlib.
+# -DREB_FETCH_ZLIB=OFF with CMAKE_PREFIX_PATH pointing at a zlib install
+# is the offline / bring-your-own route; either way a decoder build with
+# no zlib fails at configure time instead of silently dropping the tool.
+option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
 if(WIN32)
-  # The decoder needs zlib, which a stock Windows toolchain does not ship.
-  # Point CMake at a zlib (CMAKE_PREFIX_PATH) and turn this on to build it.
-  option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" OFF)
+  option(REB_FETCH_ZLIB "Fetch the pinned static zlib for reb-decoder" ON)
 else()
-  option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
+  option(REB_FETCH_ZLIB "Fetch the pinned static zlib for reb-decoder" OFF)
 endif()
 
 function(reb_compile_options target)
@@ -150,7 +160,52 @@ target_link_libraries(reb-console PRIVATE reb_core)
 reb_compile_options(reb-console)
 
 if(REB_BUILD_DECODER)
-  find_package(ZLIB REQUIRED)
+  if(REB_FETCH_ZLIB)
+    include(FetchContent)
+    # Pinned by version and SHA-256: a changed or truncated download
+    # fails the configure. The GitHub release asset is used rather than
+    # zlib.net, which moves superseded releases under fossils/ and would
+    # break this URL on the next zlib release. Bump both lines together.
+    set(REB_ZLIB_VERSION "1.4")
+    set(REB_ZLIB_SHA256
+      "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584")
+    # Static only, no examples, no install rules: the decoder links zlib
+    # in and the release ZIP carries no zlib DLL. These are plain
+    # variables, so zlib's option() calls keep them without writing the
+    # cache. CMAKE_MSVC_RUNTIME_LIBRARY above applies to the fetched
+    # target too (CMP0091), keeping the runtime consistent.
+    set(ZLIB_BUILD_SHARED OFF)
+    set(ZLIB_BUILD_STATIC ON)
+    set(ZLIB_BUILD_TESTING OFF)
+    set(ZLIB_INSTALL OFF)
+    FetchContent_Declare(reb_zlib
+      URL "https://github.com/madler/zlib/releases/download/v${REB_ZLIB_VERSION}/zlib-${REB_ZLIB_VERSION}.tar.gz"
+      URL_HASH "SHA256=${REB_ZLIB_SHA256}"
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(reb_zlib)
+    if(TARGET ZLIB::ZLIBSTATIC)
+      set(reb_zlib_target ZLIB::ZLIBSTATIC)
+    elseif(TARGET zlibstatic)
+      set(reb_zlib_target zlibstatic)
+    else()
+      message(FATAL_ERROR
+        "Fetched zlib ${REB_ZLIB_VERSION} provided no static target "
+        "(ZLIB::ZLIBSTATIC/zlibstatic); refusing to build reb-decoder "
+        "against an unexpected zlib shape. Point CMake at a zlib with "
+        "CMAKE_PREFIX_PATH and -DREB_FETCH_ZLIB=OFF instead.")
+    endif()
+    get_target_property(reb_zlib_type ${reb_zlib_target} TYPE)
+    if(NOT reb_zlib_type STREQUAL "STATIC_LIBRARY")
+      message(FATAL_ERROR
+        "Fetched zlib target ${reb_zlib_target} is a ${reb_zlib_type}, "
+        "not a static library; reb-decoder must not gain a zlib DLL "
+        "dependency the Windows package does not carry.")
+    endif()
+  else()
+    # Fail-closed: no system zlib, no decoder, no silent skip.
+    find_package(ZLIB REQUIRED)
+    set(reb_zlib_target ZLIB::ZLIB)
+  endif()
   add_library(reb_decoder STATIC
     src/analysis/decoder.cpp
     src/analysis/decoder_codecs.cpp
@@ -159,11 +214,22 @@ if(REB_BUILD_DECODER)
     src/analysis/decoder_jwt.cpp
     src/analysis/decoder_sha2.cpp)
   target_include_directories(reb_decoder PUBLIC include)
-  target_link_libraries(reb_decoder PUBLIC ZLIB::ZLIB)
+  target_link_libraries(reb_decoder PUBLIC ${reb_zlib_target})
   reb_compile_options(reb_decoder)
   add_executable(reb-decoder apps/reb-decoder/main.cpp)
   target_link_libraries(reb-decoder PRIVATE reb_decoder)
   reb_compile_options(reb-decoder)
+  if(REB_FETCH_ZLIB)
+    # The release ZIP must carry the zlib license beside the statically
+    # linked decoder; package_zip.py refuses a services directory
+    # without it. Put it next to the executable so the packaging step
+    # finds it in the same directory it already reads.
+    add_custom_command(TARGET reb-decoder POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${reb_zlib_SOURCE_DIR}/LICENSE"
+        "$<TARGET_FILE_DIR:reb-decoder>/zlib-LICENSE.txt"
+      COMMENT "Copying the zlib license beside reb-decoder")
+  endif()
 endif()
 
 if(REB_BUILD_TESTS)
@@ -207,4 +273,15 @@ if(REB_BUILD_TESTS)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(${test} PROPERTIES TIMEOUT 120)
   endforeach()
+  if(REB_BUILD_DECODER)
+    # Exercises the zlib-backed transforms through reb_decoder, so the
+    # Windows build proves the fetched static zlib actually links and
+    # round-trips, not merely that it configured.
+    add_executable(decoder_test tests/decoder_test.cpp)
+    target_link_libraries(decoder_test PRIVATE reb_decoder)
+    reb_compile_options(decoder_test)
+    add_test(NAME decoder_test COMMAND decoder_test
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(decoder_test PROPERTIES TIMEOUT 120)
+  endif()
 endif()
