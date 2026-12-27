@@ -336,15 +336,7 @@ mod tests {
         let outside = root.path().join("outside");
         private_dir(&outside);
         private_file(&outside.join("keep.txt"), 7);
-        // A junction needs no privilege and is the reparse point a recording
-        // folder could plausibly acquire.
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(directory.join("streams/1/linked"))
-            .arg(&outside)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J");
+        std::os::windows::fs::symlink_dir(&outside, directory.join("streams/1/linked")).unwrap();
         let error = clear(&directory).unwrap_err();
         assert_eq!(error.status, 409);
         assert!(directory.join("manifest.json").exists());
@@ -397,13 +389,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let target = recording(root.path());
         let link = root.path().join("linked");
-        let status = std::process::Command::new("cmd")
+        let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(clear(&link).unwrap_err().status, 409);
         assert!(target.join("manifest.json").exists());
         // A folder anyone may read is not a private recording folder.
