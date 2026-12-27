@@ -449,9 +449,9 @@ function Invoke-Clone {
     Where-Object { [IO.File]::ReadAllText($_.FullName).Contains("`r`n") })
   if ($crlf.Count -gt 0) { throw "patch files contain CRLF: $($crlf[0].FullName)" }
   Write-Log 'patch stack is LF-clean'
-  & $script:Python (Join-Path $Root 'scripts\brave_sync.py') --pins |
-    ForEach-Object { Write-Log $_ }
-  if ($LASTEXITCODE -ne 0) { throw 'brave_sync.py --pins failed' }
+  Invoke-LoggedCommand -Name 'brave_sync.py --pins' `
+    -CommandLine "`"$script:Python`" scripts\brave_sync.py --pins" `
+    -WorkingDirectory $Root -LogBase 'brave-sync-pins'
 }
 
 # ----------------------------------------------------------------- init
@@ -557,18 +557,21 @@ function Invoke-BraveInit {
 # ----------------------------------------------------------------- sync
 function Invoke-Sync {
   Set-BuildEnv
-  Push-Location $Root
-  try {
-    & $script:Python scripts\brave_sync.py 2>&1 | ForEach-Object { Write-Log $_ }
-    if ($LASTEXITCODE -ne 0) { throw 'brave_sync dry-run refused the checkout' }
-    New-Item -ItemType Directory -Force -Path (Join-Path $Root 'build') | Out-Null
-    & $script:Python scripts\brave_sync.py --apply `
-      --receipt (Join-Path $WorkDir 'brave-sync-receipt.json') 2>&1 |
-      ForEach-Object { Write-Log $_ }
-    if ($LASTEXITCODE -ne 0) {
-      throw 'brave_sync --apply failed; a rerun resumes from the applied patch prefix'
-    }
-  } finally { Pop-Location }
+  # Never pipe a native command's stderr through PowerShell here:
+  # PS 5.1 wraps each stderr line in an ErrorRecord and, with
+  # $ErrorActionPreference='Stop', the FIRST traceback line becomes a
+  # terminating error - the real failure is truncated to
+  # 'Traceback (most recent call last):' and stderr is lost
+  # (Azure sync, 2026-12-27). Invoke-LoggedCommand redirects to
+  # brave-sync.log / brave-sync.err.log and logs both tails.
+  Invoke-LoggedCommand -Name 'brave_sync dry-run' `
+    -CommandLine "`"$script:Python`" scripts\brave_sync.py" `
+    -WorkingDirectory $Root -LogBase 'brave-sync-dry'
+  New-Item -ItemType Directory -Force -Path (Join-Path $Root 'build') | Out-Null
+  $receipt = Join-Path $WorkDir 'brave-sync-receipt.json'
+  Invoke-LoggedCommand -Name 'brave_sync --apply' `
+    -CommandLine "`"$script:Python`" scripts\brave_sync.py --apply --receipt `"$receipt`"" `
+    -WorkingDirectory $Root -LogBase 'brave-sync'
 }
 
 # -------------------------------------------------------------- prepare
