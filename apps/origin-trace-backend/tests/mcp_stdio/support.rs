@@ -188,7 +188,7 @@ impl Mcp {
     }
 
     pub(crate) fn from_command(command: &mut Command) -> Self {
-        let child = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut mcp = Self {
