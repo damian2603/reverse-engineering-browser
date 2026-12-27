@@ -241,6 +241,34 @@ function Get-InstalledSdkVersions {
     Where-Object { Test-SdkVersion $_.Name } |
     ForEach-Object { $_.Name } | Sort-Object -Descending)
 }
+function Get-DbgHelpPath {
+  return "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\dbghelp.dll"
+}
+function Ensure-DebuggingTools {
+  # vs_toolchain.py _CopyDebugger requires dbghelp.dll from the
+  # "Debugging Tools for Windows" SDK feature; the VS SDK component
+  # does not install it, so build died after prepare on Azure
+  # (2026-12-27). Install only that feature from the standalone
+  # SDK 10.0.28000 winsdksetup and fail fast if still missing.
+  $dbghelp = Get-DbgHelpPath
+  if (Test-Path $dbghelp) {
+    Write-Log "Debugging Tools present: $dbghelp"
+    return
+  }
+  $setup = Join-Path $WorkDir 'winsdksetup-28000.exe'
+  if (-not (Test-Path $setup)) {
+    Invoke-Download 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' $setup
+  }
+  Write-Log "dbghelp.dll missing; installing Debugging Tools for Windows (SDK 10.0.28000)"
+  Invoke-LoggedCommand -Name 'winsdksetup Debugging Tools' `
+    -CommandLine "`"$setup`" /features OptionId.WindowsDesktopDebuggers /quiet /norestart /ceip off" `
+    -WorkingDirectory $WorkDir -LogBase 'winsdk-debuggers' `
+    -AllowedExitCodes @(0, 3010, 1641)
+  if (-not (Test-Path $dbghelp)) {
+    throw "dbghelp.dll still missing at $dbghelp after winsdksetup; refusing prepare/build"
+  }
+  Write-Log "Debugging Tools installed: $dbghelp"
+}
 function Ensure-WindowsSdk {
   # Chromium 157 setup_toolchain expects SDK 10.0.28000.0 (proven on
   # CircleCI); VS --includeRecommended on Azure installed VS without
@@ -251,6 +279,7 @@ function Ensure-WindowsSdk {
   if (Test-SdkVersion $preferred) {
     $script:SdkVersion = $preferred
     Write-Log "Windows SDK $preferred present: $(Get-SdkIncludeDir $preferred)"
+    Ensure-DebuggingTools
     return $preferred
   }
   $vs = Get-VsPath
@@ -284,6 +313,7 @@ function Ensure-WindowsSdk {
   if ($script:SdkVersion -ne $preferred) {
     Write-Log "WARNING: SDK $preferred unavailable; pinning windows_sdk_version=$script:SdkVersion in gn args"
   }
+  Ensure-DebuggingTools
   return $script:SdkVersion
 }
 
