@@ -970,10 +970,11 @@ function Invoke-Build {
       }
     }
   }
-  $receipt = Join-Path $WorkDir 'brave-sync-receipt.json'
-  Invoke-LoggedCommand -Name 'brave_sync --apply (build resume)' `
-    -CommandLine "`"$script:Python`" scripts\brave_sync.py --apply --receipt `"$receipt`"" `
-    -WorkingDirectory $Root -LogBase 'brave-sync-resume'
+  # No brave_sync resync on resume: the repo stack may have gained new
+  # patches (0034/0035 live-wasm) that are not in this tree, and sync
+  # refuses a non-prefix stack. Textual fixups above are the only
+  # worktree change; ninja resumes against the tree as synced.
+  Write-Log 'skipping brave_sync resync on build resume (stack may have grown); fixups only'
   if ((Get-FreeGiB) -lt 40) {
     throw "only $(Get-FreeGiB) GiB free before build; component out needs ~30-50 GiB"
   }
