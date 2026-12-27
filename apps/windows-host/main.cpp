@@ -245,7 +245,7 @@ bool ReadEndpointFile(const std::wstring& path, std::string& url,
           ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr);
       CloseHandle(file);
       if (ok && read > 0) {
-        std::string text(buffer, read);
+        std::string text(buffer, static_cast<std::size_t>(read));
         while (!text.empty() &&
                (text.back() == '\n' || text.back() == '\r' ||
                 text.back() == ' ' || text.back() == '\t'))
@@ -331,10 +331,10 @@ void LoadSettings(Options& options) {
       FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) return;
   char buffer[1024]; DWORD read = 0;
-  const BOOL ok = ReadFile(file, buffer, sizeof(buffer)-1, &read, nullptr);
+  const BOOL ok = ReadFile(file, buffer, static_cast<DWORD>(sizeof(buffer) - 1), &read, nullptr);
   CloseHandle(file);
   if (!ok) return;
-  std::string text(buffer, read);
+  std::string text(buffer, static_cast<std::size_t>(read));
   auto number = [&](const char* key, double fallback) {
     const std::string prefix = std::string(key) + "=";
     const std::size_t at = text.find(prefix);
