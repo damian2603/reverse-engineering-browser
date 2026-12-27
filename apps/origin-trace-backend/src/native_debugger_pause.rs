@@ -20,16 +20,16 @@ use crate::error::{Code, Error, Result};
 #[cfg(any(unix, windows))]
 use crate::{error::Reason, validation};
 use serde_json::{Value, json};
-use std::path::PathBuf;
-#[cfg(any(unix, windows))]
-use std::sync::atomic::AtomicU64;
-#[cfg(any(unix, windows))]
-use std::{io::Read, path::Path, sync::atomic::Ordering, time::Duration};
 #[cfg(unix)]
 use std::os::unix::{
     fs::{FileTypeExt, MetadataExt, PermissionsExt},
     net::UnixStream,
 };
+use std::path::PathBuf;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicU64;
+#[cfg(any(unix, windows))]
+use std::{io::Read, path::Path, sync::atomic::Ordering, time::Duration};
 
 mod engine;
 #[cfg(unix)]
@@ -44,13 +44,13 @@ pub use engine::{
 #[cfg(unix)]
 pub use peer::Peer;
 
+#[cfg(unix)]
+use wire::silence_sigpipe;
 #[cfg(any(unix, windows))]
 use wire::{
     MAGIC, MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, OP_STATE, REQUEST_HEADER, RESPONSE_HEADER,
     Status, VERSION, operation, write_all,
 };
-#[cfg(unix)]
-use wire::silence_sigpipe;
 
 pub const LEASE_LIMIT_MS: u64 = 60_000;
 /// The request-stack bound, so one reader fits a pause stack and a request
