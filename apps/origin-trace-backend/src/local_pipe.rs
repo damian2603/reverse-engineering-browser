@@ -453,15 +453,19 @@ mod windows {
         // elevated token, which the C++ server also produces); the strict
         // DACL and the server-process SID are the proof. An untrusted
         // owner, a wider DACL, or another user's server all refuse.
-        let verified = pid_known
-            && validate_handle_security(handle, true, true)
-            && process_is_current_user(server_pid);
-        if !verified {
+        let refusal = if !pid_known {
+            Some("named pipe peer process is unknown; nothing was sent")
+        } else if !validate_handle_security(handle, true, true) {
+            Some("named pipe owner or DACL is not trusted; nothing was sent")
+        } else if !process_is_current_user(server_pid) {
+            Some("named pipe peer is not a verified current-user process; nothing was sent")
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
             // SAFETY: `handle` is owned here and not yet wrapped.
             unsafe { CloseHandle(handle) };
-            return Err(permission_denied(
-                "named pipe peer is not a verified current-user process; nothing was sent",
-            ));
+            return Err(permission_denied(message));
         }
         PipeStream::new(handle, timeout)
     }
