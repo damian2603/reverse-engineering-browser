@@ -145,8 +145,7 @@ mod windows {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE,
-            HANDLE, INVALID_HANDLE_VALUE, TRUE,
+            CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE,
         },
         Security::{
             EqualSid, GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -268,9 +267,7 @@ mod windows {
     impl PipeStream {
         fn new(handle: HANDLE, timeout: Duration) -> io::Result<Self> {
             // SAFETY: anonymous manual-reset event, initially unsignaled.
-            let event = unsafe {
-                CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null())
-            };
+            let event = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
             if event.is_null() {
                 let error = io::Error::last_os_error();
                 // SAFETY: `handle` is owned by the caller on this path.
@@ -349,9 +346,8 @@ mod windows {
             }
             let mut transferred = 0u32;
             // SAFETY: the operation completed; `transferred` is an out pointer.
-            if unsafe {
-                GetOverlappedResult(self.handle(), &overlapped, &mut transferred, FALSE)
-            } == FALSE
+            if unsafe { GetOverlappedResult(self.handle(), &overlapped, &mut transferred, FALSE) }
+                == FALSE
             {
                 let error = io::Error::last_os_error();
                 if !write && error.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
@@ -442,8 +438,7 @@ mod windows {
         // the handle with zero bytes written.
         let mut server_pid = 0u32;
         // SAFETY: `handle` is a connected pipe client handle.
-        let pid_known =
-            unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } != FALSE;
+        let pid_known = unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } != FALSE;
         let verified = pid_known
             && validate_handle_security(handle, true, false)
             && process_is_current_user(server_pid);
@@ -512,10 +507,7 @@ mod windows {
                 CreateNamedPipeW(
                     name.as_ptr(),
                     open_mode,
-                    PIPE_TYPE_BYTE
-                        | PIPE_READMODE_BYTE
-                        | PIPE_WAIT
-                        | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     1024 * 1024,
                     1024 * 1024,
@@ -527,8 +519,7 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: anonymous manual-reset event, initially unsignaled.
-            let event =
-                unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+            let event = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
             if event.is_null() {
                 let error = io::Error::last_os_error();
                 // SAFETY: `handle` is owned here on this path.
@@ -560,12 +551,9 @@ mod windows {
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
                     Some(ERROR_IO_PENDING) => {
-                        let wait_ms =
-                            u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+                        let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
                         // SAFETY: `event` signals on connect completion.
-                        if unsafe { WaitForSingleObject(self.event, wait_ms) }
-                            != WAIT_OBJECT_0
-                        {
+                        if unsafe { WaitForSingleObject(self.event, wait_ms) } != WAIT_OBJECT_0 {
                             // SAFETY: cancel and reap before returning.
                             unsafe {
                                 CancelIoEx(self.handle, &overlapped);
@@ -591,8 +579,7 @@ mod windows {
             let mut client_pid = 0u32;
             // SAFETY: `handle` is a connected pipe server instance.
             let pid_known =
-                unsafe { GetNamedPipeClientProcessId(self.handle, &mut client_pid) }
-                    != FALSE;
+                unsafe { GetNamedPipeClientProcessId(self.handle, &mut client_pid) } != FALSE;
             if !pid_known || !process_is_current_user(client_pid) {
                 // SAFETY: disconnect the unverified client; the instance
                 // stays owned by the listener.
@@ -644,7 +631,10 @@ mod tests {
         // GEMINI-ANSWERS Q4 vectors, pinned to the C++ broker tests: the
         // same hash names the capture-stop event and the pipe.
         assert_eq!(
-            format!("{:016x}", canonical_hash(&units(r"C:\Sessions\Run1\broker.sock"))),
+            format!(
+                "{:016x}",
+                canonical_hash(&units(r"C:\Sessions\Run1\broker.sock"))
+            ),
             "93a6570f7eef5766"
         );
         assert_eq!(
@@ -668,7 +658,10 @@ mod tests {
         // A literal pipe path is used as given: not hashed, case kept.
         let literal = units(r"\\.\pipe\Reb-Test");
         assert_eq!(
-            text(&pipe_name_from_units(&literal, &units(r"C:\elsewhere\x.sock"))),
+            text(&pipe_name_from_units(
+                &literal,
+                &units(r"C:\elsewhere\x.sock")
+            )),
             r"\\.\pipe\Reb-Test"
         );
         // The prefix match is case-insensitive, as C++ `IsPipePath`.
@@ -760,9 +753,9 @@ mod tests {
             use windows_sys::Win32::{
                 Foundation::{FALSE, GENERIC_ALL, TRUE},
                 Security::{
-                    ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
-                    InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
-                    SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, WinWorldSid,
+                    ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, InitializeAcl,
+                    InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+                    SetSecurityDescriptorDacl, WinWorldSid,
                 },
                 Storage::FileSystem::FILE_FLAG_OVERLAPPED,
                 System::Pipes::CreateNamedPipeW,
@@ -819,8 +812,7 @@ mod tests {
                     FALSE
                 );
             }
-            let mut descriptor =
-                Box::new(unsafe { std::mem::zeroed::<SECURITY_DESCRIPTOR>() });
+            let mut descriptor = Box::new(unsafe { std::mem::zeroed::<SECURITY_DESCRIPTOR>() });
             let sd_ptr = (&mut *descriptor as *mut SECURITY_DESCRIPTOR).cast();
             // SAFETY: `descriptor` is boxed; `acl_ptr` outlives the call.
             unsafe {
@@ -867,10 +859,7 @@ mod tests {
             // and prove zero bytes were ever written to it.
             // SAFETY: `handle` is the squatter's server instance.
             let connected = unsafe {
-                windows_sys::Win32::System::Pipes::ConnectNamedPipe(
-                    handle,
-                    std::ptr::null_mut(),
-                )
+                windows_sys::Win32::System::Pipes::ConnectNamedPipe(handle, std::ptr::null_mut())
             };
             let _ = connected;
             let mut buffer = [0u8; 64];
