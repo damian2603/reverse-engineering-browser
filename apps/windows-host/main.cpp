@@ -1013,7 +1013,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*previous*/,
     return kExitRefused;
   }
   LoadSettings(options);
-  LoadSettings(options);
   std::string runtime_version;
   if (!RuntimeVersion(options, runtime_version, error)) {
     ShowError(error);
