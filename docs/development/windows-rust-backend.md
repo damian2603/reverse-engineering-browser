@@ -123,8 +123,10 @@ implemented and aligned with the C++ services:
 - **No token, no hello, nothing before verification.** These protocols
   carry no token and none was added: a token sent to an unverified peer
   leaks to a squatter. The client writes zero bytes until the peer is
-  verified — pipe owner is the current user, the DACL grants no content
-  access outside `{current user, SYSTEM, Administrators}`, and the
+  verified — pipe owner is the current user or a trusted system
+  principal (an elevated token's default owner is Administrators), the
+  DACL grants no content access outside
+  `{current user, SYSTEM, Administrators}`, and the
   server process's token user SID equals the current user's SID
   (`GetNamedPipeServerProcessId` + `OpenProcessToken`). The server
   proves the client symmetrically by client-process token SID, which
