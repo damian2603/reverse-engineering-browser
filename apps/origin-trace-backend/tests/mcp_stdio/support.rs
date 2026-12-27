@@ -76,6 +76,9 @@ impl Server {
         }
         let stderr_path = root.path().join("backend-stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+        if active_endpoint.is_some() {
+            command.env("REB_DEBUG_ENDPOINT", "1");
+        }
         let child = command
             .args(["--port", &port.to_string(), "--endpoint-file"])
             .arg(&endpoint)
@@ -129,10 +132,18 @@ impl Server {
             if Instant::now() >= deadline {
                 let endpoint_state = std::fs::read_to_string(&endpoint);
                 let active_state = active_endpoint.map(std::fs::read_to_string);
+                let endpoint_dir: Vec<_> = std::fs::read_dir(root.path())
+                    .map(|it| it.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default();
+                let active_dir = active_endpoint.and_then(|p| p.parent()).map(|dir| {
+                    std::fs::read_dir(dir)
+                        .map(|it| it.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                });
                 drop(guard);
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 panic!(
-                    "backend endpoint timeout\nendpoint ({}): {endpoint_state:?}\nactive ({active_endpoint:?}): {active_state:?}\nstderr:\n{stderr}",
+                    "backend endpoint timeout\nendpoint ({}): {endpoint_state:?}\nendpoint_dir: {endpoint_dir:?}\nactive ({active_endpoint:?}): {active_state:?}\nactive_dir: {active_dir:?}\nstderr:\n{stderr}",
                     endpoint.display()
                 );
             }

@@ -112,9 +112,19 @@ impl Serialized {
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
+    let debug = std::env::var_os("REB_DEBUG_ENDPOINT").is_some();
+    if debug {
+        eprintln!("[endpoint] start {}", path.display());
+    }
     let directory = parent(path);
     std::fs::create_dir_all(directory)?;
+    if debug {
+        eprintln!("[endpoint] dir ok {}", directory.display());
+    }
     let serialized = Serialized::acquire(directory)?;
+    if debug {
+        eprintln!("[endpoint] lock ok {}", directory.display());
+    }
     #[cfg(windows)]
     let file = {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +135,9 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         let temp = crate::windows_platform::create_new_private_replaceable_file(&temp_path)?;
+        if debug {
+            eprintln!("[endpoint] temp ok {}", temp_path.display());
+        }
         let result = (|| {
             // Keep `temp` open for its unique (volume, file_index). Take the
             // publisher liveness lock past EOF so Windows mandatory locking
@@ -132,10 +145,20 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<Published> {
             // replacing a live endpoint keeps the old handle on its unlinked
             // previous file object.
             crate::windows_platform::try_lock_exclusive_at(&temp, LIVENESS_LOCK_OFFSET)?;
+            if debug {
+                eprintln!("[endpoint] liveness lock ok");
+            }
             let mut writer = &temp;
             writer.write_all(bytes)?;
             temp.sync_all()?;
-            crate::windows_platform::replace_handle_posix(&temp, path)
+            if debug {
+                eprintln!("[endpoint] sync ok; renaming to {}", path.display());
+            }
+            let renamed = crate::windows_platform::replace_handle_posix(&temp, path);
+            if debug {
+                eprintln!("[endpoint] rename result: {renamed:?}");
+            }
+            renamed
         })();
         if let Err(error) = result {
             drop(temp);
