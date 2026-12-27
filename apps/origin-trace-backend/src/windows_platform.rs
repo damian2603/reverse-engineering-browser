@@ -61,6 +61,7 @@ use windows_sys::Win32::{
         WRITE_OWNER,
     },
     System::{
+        Com::CoTaskMemFree,
         IO::OVERLAPPED,
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -69,7 +70,6 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
             JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
         },
-        Com::CoTaskMemFree,
         Pipes::CreatePipe,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
         Threading::{
@@ -1412,7 +1412,6 @@ fn close_handle(handle: HANDLE) {
         }
     }
 }
-
 
 /// The AppContainer profile folder (`...\Packages\reb.js-worker.v1\AC`),
 /// used for the worker's `LOCALAPPDATA`/`TEMP`/`TMP`. An explicit
