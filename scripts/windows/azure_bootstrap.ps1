@@ -180,13 +180,20 @@ function Invoke-LoggedCommand {
   $shown = 0
   while (-not $proc.HasExited) {
     Start-Sleep -Seconds 60
-    $lines = @(Get-Content $outLog -ErrorAction SilentlyContinue)
+    # Tail only: the build log grows to ~100k lines over ~11 h, and
+    # reading it whole every minute would burn CPU/RAM on a 4 vCPU box.
+    $lines = @(Get-Content $outLog -Tail 3 -ErrorAction SilentlyContinue)
     $last = ''
     if ($lines.Count -gt 0) { $last = $lines[$lines.Count - 1] }
-    if ($lines.Count -gt $shown) {
-      $tail = $lines[[math]::Max($shown, $lines.Count - 3)..($lines.Count - 1)]
-      $tail | ForEach-Object { Write-Log "  $_" }
-      $shown = $lines.Count
+    if ($last.Length -gt 300) { $last = $last.Substring(0, 300) }
+    $size = 0
+    try { $size = (Get-Item $outLog -ErrorAction Stop).Length } catch { }
+    if ($size -gt $shown) {
+      $lines | ForEach-Object {
+        $line = $_; if ($line.Length -gt 300) { $line = $line.Substring(0, 300) }
+        Write-Log "  $line"
+      }
+      $shown = $size
     }
     Write-Status 'RUNNING' "$Name | $last"
     Write-Log "[heartbeat] $Name running, $(Get-FreeGiB) GiB free | $last"
@@ -295,7 +302,31 @@ function Set-SslCertEnv {
   try { & certutil.exe -generateSSTFromWU (Join-Path $WorkDir 'roots.sst') | Out-Null } catch { }
 }
 
+function Protect-LongBuild {
+  # An ~11 h build must not be killed by sleep, Windows Update reboot
+  # or a too-small pagefile at the final lld link (16 GiB RAM).
+  powercfg /change standby-timeout-ac 0 2>$null
+  powercfg /change hibernate-timeout-ac 0 2>$null
+  try {
+    $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    if (-not (Test-Path $wu)) { New-Item -Path $wu -Force | Out-Null }
+    Set-ItemProperty $wu -Name NoAutoRebootWithLoggedOnUsers -Value 1 -Type DWord
+    Set-ItemProperty $wu -Name NoAutoUpdate -Value 1 -Type DWord
+  } catch { Write-Log "Windows Update guard skipped: $($_.Exception.Message)" }
+  try {
+    $cs = Get-CimInstance Win32_ComputerSystem
+    if (-not $cs.AutomaticManagedPagefile) {
+      Set-CimInstance $cs -Property @{ AutomaticManagedPagefile = $true } | Out-Null
+      Write-Log 'pagefile set to system-managed (link OOM guard)'
+    }
+  } catch { Write-Log "pagefile guard skipped: $($_.Exception.Message)" }
+  foreach ($dir in @($Root, $WorkDir)) {
+    try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop } catch { }
+  }
+}
+
 function Set-BuildEnv {
+  Protect-LongBuild
   Set-SslCertEnv
   $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
   $env:DEPOT_TOOLS_UPDATE = '0'
@@ -303,6 +334,11 @@ function Set-BuildEnv {
   # link steps are the OOM risk.
   $env:SISO_LIMITS = 'local=4'
   $vs = Get-VsPath
+  if (-not $vs) {
+    throw 'VS with ATL/MFC not found (vswhere); gn toolchain detection would fail obscurely'
+  }
+  $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+  if (-not (Test-Path $kits)) { throw "Windows SDK Include not found: $kits" }
   if ($vs) {
     # Chromium 157 toolchain detection keys off vs2022_install even
     # though the proven install is VS 18.11 (CircleCI pipeline #4).
@@ -609,6 +645,15 @@ function Invoke-Prepare {
     if (-not $text.Contains('args_generated.gni')) {
       throw "existing args.gn lacks the args_generated.gni import: $argsGn"
     }
+    # A partial build's gn gen may have rewritten args.gn without the
+    # symbol overrides; without them the out dir balloons with PDBs.
+    foreach ($line in @('symbol_level = 0', 'blink_symbol_level = 0',
+                        'v8_symbol_level = 0')) {
+      if (-not $text.Contains($line)) {
+        Add-Content -Path $argsGn -Value $line
+        Write-Log "appended missing override to args.gn: $line"
+      }
+    }
     Write-Log 'args.gn already seeded; keeping it'
   } else {
     @(
@@ -626,6 +671,14 @@ function Invoke-Prepare {
 # ---------------------------------------------------------------- build
 function Invoke-Build {
   Set-BuildEnv
+  if ((Get-FreeGiB) -lt 40) {
+    throw "only $(Get-FreeGiB) GiB free before build; component out needs ~30-50 GiB"
+  }
+  $argsGn = Join-Path $Root 'browser\worktree\src\out\Component\args.gn'
+  if (-not (Test-Path $argsGn)) { throw "args.gn missing before build: $argsGn (rerun -FromPhase prepare)" }
+  $argsText = Get-Content $argsGn -Raw
+  if ($argsText -match 'is_debug\s*=\s*true') { throw 'args.gn sets is_debug=true; refusing a debug build' }
+  Write-Log "build preflight: $(Get-FreeGiB) GiB free, SISO_LIMITS=$env:SISO_LIMITS, vs=$env:vs2022_install"
   $braveDir = Join-Path $Root 'browser\worktree\src\brave'
   # No '--' separator: through cmd.exe pnpm forwards it literally to
   # build.ts (CircleCI job 9). Rerun = ninja resume from out\Component.
@@ -656,9 +709,12 @@ function Invoke-Package {
   }
   $receipt = Join-Path $WorkDir 'brave-sync-receipt.json'
   if (Test-Path $receipt) { Copy-Item $receipt $stage }
-  if (-not (Test-Path (Join-Path $stage 'brave.exe'))) {
-    throw 'brave.exe missing from package stage'
+  foreach ($required in @('brave.exe', 'chrome.dll', 'resources.pak')) {
+    if (-not (Test-Path (Join-Path $stage $required))) {
+      throw "$required missing from package stage (incomplete component build?)"
+    }
   }
+  if ((Get-FreeGiB) -lt 10) { throw "only $(Get-FreeGiB) GiB free before packaging" }
   $zip = Join-Path $WorkDir 'brave-windows-component.zip'
   if (Test-Path $zip) { Remove-Item $zip -Force }
   # bsdtar ships with Windows and zips gigabytes far faster than
@@ -669,7 +725,14 @@ function Invoke-Package {
   } else {
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
   }
+  if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+    $entries = @(tar.exe -tf $zip)
+    if ($LASTEXITCODE -ne 0) { throw "zip listing failed: $LASTEXITCODE" }
+    if (-not ($entries -match 'brave\.exe$')) { throw 'brave.exe not inside zip' }
+    Write-Log "zip verified: $($entries.Count) entries"
+  }
   $item = Get-Item $zip
+  if ($item.Length -lt 50MB) { throw "zip suspiciously small: $($item.Length) bytes" }
   $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
   Set-Content -Path "$zip.sha256.txt" -Value "$hash  $($item.Name)"
   Write-Log ("packaged {0}: {1} MiB, SHA256 {2}" -f `
@@ -677,6 +740,11 @@ function Invoke-Package {
 }
 
 # ----------------------------------------------------------------- main
+$script:Mutex = New-Object Threading.Mutex($false, 'Global\RebBraveBuild')
+if (-not $script:Mutex.WaitOne(0)) {
+  Write-Host 'another azure_bootstrap instance is already running; exiting'
+  exit 2
+}
 try {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($identity)
