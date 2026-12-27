@@ -99,6 +99,9 @@ jobs:
       - name: Run the Windows recording replay sandbox tests
         run: python tools/check-replay-recording-windows.py
 
+      - name: Run the replay acceptance prep tests
+        run: python scripts/windows/test_replay_acceptance.py
+
       - name: Run the Windows packaging tests
         run: python scripts/windows/test_package_zip.py
 

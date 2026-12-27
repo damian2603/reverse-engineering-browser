@@ -68,6 +68,15 @@ only, per [`SAFETY.md`](../../SAFETY.md).
 - [ ] Recorder drain on stop finishes inside the launcher timeout; the
       session summary names the verdict explicitly.
 
+## 4b. Gate 3b — replay acceptance prep
+
+- [ ] `python scripts/windows/replay_acceptance.py <session> --write`
+      reports `ready` only for a COMPLETE recording with capture
+      provenance; a NOT COMPLETE or provenance-less session is refused
+      by name (exit 1) and never replayed.
+- [ ] Replay the Windows-made recording in the AppContainer sandbox;
+      output stays outside the event store and recording folder.
+
 ## 5. Gate 4 — negative controls
 
 - [ ] `scripts/windows/` negative-controls suite passes on the packaged
