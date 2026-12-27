@@ -3,6 +3,12 @@
 apps/origin-trace-backend/vendor/** -whitespace
 # An event stream ends its last event with a blank line.
 tools/fixtures/first-recording/news.events -whitespace
+# Fixture sources are named by digest (owned-source declarations, pack
+# summaries), so their bytes must not depend on the checkout platform.
+tools/fixtures/** text eol=lf
+tools/fixtures/**/*.wasm -text
+tools/fixtures/**/*.bin -text
+protocol/** text eol=lf
 # Recorded bytes: HTTP headers keep their CR, and a digest names each file.
 tools/fixtures/native-websocket/** -text -whitespace
 # Scripts and build files must keep LF endings on a Windows checkout, where

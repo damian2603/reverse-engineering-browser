@@ -521,7 +521,10 @@ mod tests {
                 "mixed_findings":[],"profile":{"name":"\u{2603}"}}),
             )
             .unwrap();
-        // The spool has no name, so the directory empties with it.
+        // The spool has no name, so the directory empties with it. On
+        // Windows the delete-on-close spool file keeps a directory entry
+        // while the analysis holds it open.
+        #[cfg(unix)]
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         analysis
     }

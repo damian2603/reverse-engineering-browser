@@ -1101,34 +1101,47 @@ fn hresult_error(what: &str, hr: i32) -> io::Error {
 /// capabilities; without `internetClient` (or any other capability) Windows
 /// denies the worker all network access, loopback included.
 fn js_worker_profile_sid() -> io::Result<AppContainerSid> {
-    let name = wide_null(OsStr::new(JS_WORKER_PROFILE))?;
-    let display = wide_null(OsStr::new("REB JavaScript worker"))?;
-    let description = wide_null(OsStr::new(
-        "Isolated JavaScript analysis worker with no capabilities",
-    ))?;
-    let mut sid: PSID = std::ptr::null_mut();
-    // SAFETY: all strings are NUL-terminated and live for the call; a null
-    // capability array with count 0 requests no capabilities; `sid` is an
-    // out pointer freed by `AppContainerSid`.
-    let hr = unsafe {
-        CreateAppContainerProfile(
-            name.as_ptr(),
-            display.as_ptr(),
-            description.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut sid,
-        )
-    };
-    if hr == 0 && !sid.is_null() {
-        return Ok(AppContainerSid(sid));
+    // Creating the profile is a per-user, once-ever operation; doing it on
+    // every spawn races other workers (and other backend processes)
+    // creating or opening the same profile under parallel load. Ensure it
+    // once per process, then derive the SID, which is a pure lookup.
+    static PROFILE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let ensured = PROFILE.get_or_init(|| {
+        let name = wide_null(OsStr::new(JS_WORKER_PROFILE)).map_err(|e| e.to_string())?;
+        let display = wide_null(OsStr::new("REB JavaScript worker")).map_err(|e| e.to_string())?;
+        let description = wide_null(OsStr::new(
+            "Isolated JavaScript analysis worker with no capabilities",
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: all strings are NUL-terminated and live for the call; a
+        // null capability array with count 0 requests no capabilities;
+        // `sid` is an out pointer freed by `AppContainerSid`.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                description.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == 0 && !sid.is_null() {
+            drop(AppContainerSid(sid));
+            return Ok(());
+        }
+        // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the per-user profile
+        // is already there; deriving below yields the same SID.
+        if hr as u32 == 0x8007_00b7 {
+            return Ok(());
+        }
+        Err(hresult_error("CreateAppContainerProfile", hr).to_string())
+    });
+    match ensured {
+        Ok(()) => derive_js_worker_profile_sid(),
+        Err(message) => Err(io::Error::other(message.clone())),
     }
-    // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the per-user profile is
-    // already there; derive the same SID instead of recreating anything.
-    if hr as u32 != 0x8007_00b7 {
-        return Err(hresult_error("CreateAppContainerProfile", hr));
-    }
-    derive_js_worker_profile_sid()
 }
 
 /// Grants the worker profile SID read+execute on the worker executable file
@@ -1140,9 +1153,22 @@ fn ensure_exe_acl_grant(exe: &Path, sid: PSID) -> io::Result<()> {
     // Serialize grant edits within this process so parallel spawns cannot
     // lose each other's DACL update.
     static GRANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The grant is verified once per executable per process; re-reading
+    // and re-writing the DACL on every spawn races other spawns and is
+    // the slowest part of starting a worker.
+    static GRANTED: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::Mutex::new(None);
     let _guard = GRANT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if GRANTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|granted| granted.contains(exe))
+    {
+        return Ok(());
+    }
     let wide = wide_null(exe.as_os_str())?;
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1254,6 +1280,13 @@ fn ensure_exe_acl_grant(exe: &Path, sid: PSID) -> io::Result<()> {
         unsafe {
             LocalFree(sd);
         }
+    }
+    if result.is_ok() {
+        GRANTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(exe.to_path_buf());
     }
     result
 }
@@ -1499,6 +1532,26 @@ fn js_worker_environment(sid: PSID) -> io::Result<Vec<u16>> {
 /// suspended. Every step is fail-closed: any error terminates the suspended
 /// worker and returns `Err`; there is no uncontained fallback.
 pub(crate) fn spawn_contained_worker(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    memory_limit: Option<u64>,
+    cpu_time_limit_100ns: Option<i64>,
+) -> io::Result<ContainedChild> {
+    // One retry: profile creation and the exe ACL grant are shared,
+    // per-user state that parallel workers and backend processes touch at
+    // the same time, and a lost race there is transient. A deterministic
+    // failure still fails closed on the second attempt; there is no
+    // uncontained fallback either way.
+    match spawn_contained_worker_once(exe, args, memory_limit, cpu_time_limit_100ns) {
+        Ok(child) => Ok(child),
+        Err(_) => {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            spawn_contained_worker_once(exe, args, memory_limit, cpu_time_limit_100ns)
+        }
+    }
+}
+
+fn spawn_contained_worker_once(
     exe: &Path,
     args: &[std::ffi::OsString],
     memory_limit: Option<u64>,
