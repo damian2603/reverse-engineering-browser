@@ -11,8 +11,8 @@ existing directory), identical absolute `--socket` strings for every child,
 broker-created token file validation (stale token refused), listening-line
 readiness (never a probe connect), one Job Object with
 `KILL_ON_JOB_CLOSE` for all children, capture-stop through the named event
-opened `EVENT_MODIFY_STATE`-only, fail-closed startup with reverse-order
-stop.
+opened `EVENT_MODIFY_STATE`-only, fail-closed startup, and the session summary and recorder drain/verify
+below.
 
 Brave starts last (after the backend endpoint), when `--brave-binary` is
 given: profile defaults to a fresh user-only `brave-profile/` inside the
@@ -26,20 +26,60 @@ updater is pointed at an unused loopback port and startup waits up to 30s
 for both compiled adblock engines, reporting `loaded` or explicitly
 `not_confirmed`. Installing/updating Shields lists is not ported yet.
 
+The start summary mirrors `scripts/live-session/summary.sh` for the
+switches this launcher owns: session id, the four stores, Brave and its
+log, category mask, duration, profile kind, Shields state, recording mode
+and its warning, native Console, and how to turn the off switches on. It
+claims nothing about switches that do not exist on Windows yet (canvas,
+request content, native switches).
+
+Stopping mirrors `scripts/live-session/cleanup.sh`, in order: Brave first
+(so its last records reach the broker while the broker still reads), then
+broker/receiver/console/backend together, and the recorder last. Every
+helper runs in its own process group and is asked to end with
+`CTRL_BREAK_EVENT` — the `SIGBREAK` the services install a stop handler
+for — never `TerminateProcess` first, which drains nothing; kill is only
+the fallback after a shared grace (Brave 20s, the middle group 5s; Brave
+itself is still terminated, a graceful `WM_CLOSE` close is not ported).
+The backend only installs a Ctrl+C handler today, so it may not answer
+`CTRL_BREAK_EVENT` and is killed after the middle group's grace; that is
+the known rough edge of this slice, not a silent success.
+The recorder gets 60s to drain, seal every stream and write the closed
+manifest. A recorder that did not close cleanly (exit other than 0, or 3
+for a full disk) is sealed by a `--recover-only` run, then
+`reb-recording-verify.exe` checks the recording with
+`--json-out recording-verification.json` and
+`--browser-status <recorder socket>.browser-status` (15-minute bound, as
+on macOS), writing `recording-verification.txt` beside the recording. The
+end summary prints the one-line verdict in the macOS shape —
+`Recording COMPLETE …; N of M streams are whole. Report: …`, `EMPTY` when
+no page thread stored a stream, with the full-disk suffix when the
+recorder stopped for the reserve — plus the browser's
+`REB_TRANSPORT_LOSS`/`FLUSH` note when its log carries one. The verifier
+binary is required only when recording is on.
+
 Not yet: Shields list installation, VM analyzer, native Console binding
-read, session summary, recorder drain/verify on stop.
+read, recorder restart while Brave runs, graceful Brave close.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
-capture-stop hash vectors from `tests/local_ipc_test.cpp`. The Win32 layer
-(DACL, Job Object, event) is unexercised until it runs on Windows CI or a
-Windows machine; do not claim otherwise.
+capture-stop hash vectors from `tests/local_ipc_test.cpp`, the summary and
+verdict lines, and `finish_recording` against fake recorder/verifier
+processes (drain signal, recover-only after a bad exit, reports written).
+The Win32 layer (DACL, Job Object, event, `CTRL_BREAK_EVENT` drain) is
+unexercised until it runs on Windows CI or a Windows machine; do not claim
+otherwise. In particular the smoke test's new assertions — recorder exits
+0 on the drain signal and the empty recording verifies as `EMPTY` — are
+written for Windows CI and have not run there yet.
 
 ## Launcher smoke test
 
 `test_launcher_smoke.py` starts broker + artifact receiver + recorder
 through the launcher logic above (no backend, no Brave), waits for each
 listening line, signals capture-stop, and asserts the broker exits 0 and
-every child stops with its listening line in the log. It skips cleanly
+every child stops with its listening line in the log. Its stop drains the
+recorder last and verifies the recording, asserting the `EMPTY` verdict,
+both `recording-verification` reports and a clean recorder exit. It skips
+cleanly
 off Windows:
 
 ```sh
@@ -71,9 +111,15 @@ python scripts/windows/package_zip.py --verify reb-windows-0.1.0.zip
 ```
 
 Layout: `brave/` (component build, debug/link artifacts excluded), `bin/`
-(broker, artifact receiver, recorder, console, optional decoder, backend),
-`launcher/run_live_session.py`, generated `README-WINDOWS.md`, and
-`MANIFEST.json` with version, commit, `signed: false` and per-file SHA-256.
-A missing `brave.exe`, service, backend or launcher refuses the package.
+(broker, artifact receiver, recorder, console, decoder, backend),
+`launcher/run_live_session.py`, `licenses/zlib-LICENSE.txt` (the decoder
+links the pinned fetched zlib statically, so no zlib DLL ships; the CMake
+build writes the license beside `reb-decoder.exe`), generated
+`README-WINDOWS.md`, and `MANIFEST.json` with version, commit,
+`signed: false` and per-file SHA-256. A missing `brave.exe`, service
+(decoder included — the launcher refuses to start without it), zlib
+license, backend or launcher refuses the package, as does a stray zlib
+DLL in the services directory, which would mean a shared-zlib build this
+package does not carry.
 `--verify` re-checks every file against the manifest and flags unlisted
 files. Pure-logic tests: `test_package_zip.py`.
