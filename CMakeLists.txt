@@ -9,8 +9,9 @@
 # are file mappings on Windows,
 # granted as handles duplicated into the client process) and the
 # decoder, whose zlib is fetched pinned and static on Windows. The Rust
-# backend, the Origin Trace host, the launcher and the Brave overlay
-# transport are not part of it yet;
+# backend, the Origin Trace host and the launcher are not part of it
+# yet; the overlay command-server header is pinned by its standalone
+# test below, the rest of the overlay transport is not built here;
 # docs/development/windows-linux-build.md says exactly where that
 # boundary sits.
 #
@@ -250,6 +251,7 @@ if(REB_BUILD_TESTS)
     js_invocation_test
     local_ipc_test
     native_local_ipc_name_test
+    native_local_ipc_server_test
     network_scope_test
     tab_link_test
     vm_dispatch_test
