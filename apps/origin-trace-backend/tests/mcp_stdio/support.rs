@@ -76,7 +76,7 @@ impl Server {
         }
         let stderr_path = root.path().join("backend-stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
-        let mut child = command
+        let child = command
             .args(["--port", &port.to_string(), "--endpoint-file"])
             .arg(&endpoint)
             .args(["--store"])
@@ -188,7 +188,7 @@ impl Mcp {
     }
 
     pub(crate) fn from_command(command: &mut Command) -> Self {
-        let mut child = command.spawn().unwrap();
+        let child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut mcp = Self {
