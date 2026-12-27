@@ -224,6 +224,69 @@ function Get-VsPath {
   return $null
 }
 
+
+function Get-SdkIncludeDir([string]$Version) {
+  return "${env:ProgramFiles(x86)}\Windows Kits\10\Include\$Version"
+}
+function Test-SdkVersion([string]$Version) {
+  $dir = Get-SdkIncludeDir $Version
+  return (Test-Path (Join-Path $dir 'um')) -and
+         (Test-Path (Join-Path $dir 'shared')) -and
+         (Test-Path (Join-Path $dir 'ucrt'))
+}
+function Get-InstalledSdkVersions {
+  $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+  if (-not (Test-Path $kits)) { return @() }
+  return @(Get-ChildItem $kits -Directory |
+    Where-Object { Test-SdkVersion $_.Name } |
+    ForEach-Object { $_.Name } | Sort-Object -Descending)
+}
+function Ensure-WindowsSdk {
+  # Chromium 157 setup_toolchain expects SDK 10.0.28000.0 (proven on
+  # CircleCI); VS --includeRecommended on Azure installed VS without
+  # it and build died in setup_toolchain.py on the missing include
+  # dir (2026-12-27). Install the SDK component explicitly, verify
+  # um/shared/ucrt exist, fall back to 26100 + windows_sdk_version.
+  $preferred = '10.0.28000.0'
+  if (Test-SdkVersion $preferred) {
+    $script:SdkVersion = $preferred
+    Write-Log "Windows SDK $preferred present: $(Get-SdkIncludeDir $preferred)"
+    return $preferred
+  }
+  $vs = Get-VsPath
+  if (-not $vs) { throw 'VS with ATL/MFC not found; cannot add Windows SDK component' }
+  $bootstrapper = Join-Path $WorkDir 'vs_BuildTools.exe'
+  if (-not (Test-Path $bootstrapper)) {
+    Invoke-Download 'https://aka.ms/vs/18/release.ltsc.18.11/vs_BuildTools.exe' $bootstrapper
+  }
+  foreach ($candidate in @(
+      @('10.0.28000.0', 'Microsoft.VisualStudio.Component.Windows11SDK.28000'),
+      @('10.0.26100.0', 'Microsoft.VisualStudio.Component.Windows11SDK.26100'))) {
+    $version = $candidate[0]; $component = $candidate[1]
+    if (Test-SdkVersion $version) { break }
+    Write-Log "Windows SDK $version missing; adding VS component $component"
+    try {
+      Invoke-LoggedCommand -Name "VS add Windows SDK $version" `
+        -CommandLine "`"$bootstrapper`" modify --installPath `"$vs`" --quiet --wait --norestart --nocache --add $component" `
+        -WorkingDirectory $WorkDir -LogBase "vs-sdk-$version" `
+        -AllowedExitCodes @(0, 3010, 1641)
+    } catch {
+      Write-Log "adding SDK $version failed: $($_.Exception.Message)"
+    }
+    if (Test-SdkVersion $version) { break }
+  }
+  $installed = Get-InstalledSdkVersions
+  if ($installed.Count -eq 0) {
+    throw 'no usable Windows SDK (um/shared/ucrt) after VS modify; refusing prepare/build'
+  }
+  $script:SdkVersion = if ($installed -contains $preferred) { $preferred } else { $installed[0] }
+  Write-Log "Windows SDK selected: $script:SdkVersion (installed: $($installed -join ', '))"
+  if ($script:SdkVersion -ne $preferred) {
+    Write-Log "WARNING: SDK $preferred unavailable; pinning windows_sdk_version=$script:SdkVersion in gn args"
+  }
+  return $script:SdkVersion
+}
+
 function Test-CaBundle([string]$Path) {
   if (-not (Test-Path $Path)) { return $false }
   $item = Get-Item $Path
@@ -337,8 +400,7 @@ function Set-BuildEnv {
   if (-not $vs) {
     throw 'VS with ATL/MFC not found (vswhere); gn toolchain detection would fail obscurely'
   }
-  $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
-  if (-not (Test-Path $kits)) { throw "Windows SDK Include not found: $kits" }
+  [void](Ensure-WindowsSdk)
   if ($vs) {
     # Chromium 157 toolchain detection keys off vs2022_install even
     # though the proven install is VS 18.11 (CircleCI pipeline #4).
@@ -436,7 +498,7 @@ function Install-Tools {
     $bootstrapper = Join-Path $WorkDir 'vs_BuildTools.exe'
     Invoke-Download 'https://aka.ms/vs/18/release.ltsc.18.11/vs_BuildTools.exe' $bootstrapper
     Invoke-LoggedCommand -Name 'VS2026 BuildTools install' `
-      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.ATLMFC --includeRecommended" `
+      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
       -WorkingDirectory $WorkDir -LogBase 'vs-install' `
       -AllowedExitCodes @(0, 3010, 1641)  # 3010/1641: reboot advised, install complete
   }
@@ -444,10 +506,7 @@ function Install-Tools {
   if (-not $vs) { throw 'VS with ATL/MFC not found after install (vswhere)' }
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
   Write-Log "VS: $vs $(& $vswhere -latest -products * -property installationVersion)"
-  $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
-  if (Test-Path $kits) {
-    Get-ChildItem $kits -Directory | ForEach-Object { Write-Log "SDK $($_.Name)" }
-  } else { throw 'Windows Kits Include not found after VS install' }
+  [void](Ensure-WindowsSdk)
   Set-BuildEnv
   Write-Log "free on C after tools: $(Get-FreeGiB) GiB"
   if ((Get-FreeGiB) -lt 100) {
@@ -649,8 +708,12 @@ function Invoke-Prepare {
     }
     # A partial build's gn gen may have rewritten args.gn without the
     # symbol overrides; without them the out dir balloons with PDBs.
-    foreach ($line in @('symbol_level = 0', 'blink_symbol_level = 0',
-                        'v8_symbol_level = 0')) {
+    $overrides = @('symbol_level = 0', 'blink_symbol_level = 0',
+                   'v8_symbol_level = 0')
+    if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
+      $overrides += "windows_sdk_version = `"$script:SdkVersion`""
+    }
+    foreach ($line in $overrides) {
       if (-not $text.Contains($line)) {
         Add-Content -Path $argsGn -Value $line
         Write-Log "appended missing override to args.gn: $line"
@@ -664,7 +727,9 @@ function Invoke-Prepare {
       'symbol_level = 0',
       'blink_symbol_level = 0',
       'v8_symbol_level = 0'
-    ) | Set-Content -Path $argsGn
+    ) + $(if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
+      "windows_sdk_version = `"$script:SdkVersion`""
+    }) | Set-Content -Path $argsGn
     Write-Log "seeded $argsGn"
   }
   Get-Content $argsGn | ForEach-Object { Write-Log "args.gn: $_" }
@@ -684,8 +749,12 @@ function Invoke-Build {
   $braveDir = Join-Path $Root 'browser\worktree\src\brave'
   # No '--' separator: through cmd.exe pnpm forwards it literally to
   # build.ts (CircleCI job 9). Rerun = ninja resume from out\Component.
+  $buildCmd = 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0'
+  if ($script:SdkVersion -and $script:SdkVersion -ne '10.0.28000.0') {
+    $buildCmd += " --gn windows_sdk_version:`"$script:SdkVersion`""
+  }
   Invoke-LoggedCommand -Name 'brave build (pnpm run build Component)' `
-    -CommandLine 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0' `
+    -CommandLine $buildCmd `
     -WorkingDirectory $braveDir -LogBase 'brave-build'
   $exe = Join-Path $Root 'browser\worktree\src\out\Component\brave.exe'
   if (-not (Test-Path $exe)) { throw "build finished but brave.exe missing at $exe" }
@@ -788,8 +857,13 @@ try {
   foreach ($phase in $script:Phases) {
     $script:CurrentPhase = $phase
     if (Test-PhaseDone $phase) {
-      Write-Log "phase $phase already done; skipping (use -FromPhase $phase to redo)"
-      continue
+      if ($phase -eq 'tools' -and -not (Test-SdkVersion '10.0.28000.0') -and
+          (Get-InstalledSdkVersions).Count -eq 0) {
+        Write-Log 'phase tools marked done but no usable Windows SDK; redoing tools'
+      } else {
+        Write-Log "phase $phase already done; skipping (use -FromPhase $phase to redo)"
+        continue
+      }
     }
     Write-Log "=== phase: $phase ==="
     Write-Status 'RUNNING' "phase $phase"
