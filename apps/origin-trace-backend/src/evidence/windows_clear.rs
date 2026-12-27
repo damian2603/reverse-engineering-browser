@@ -157,9 +157,7 @@ impl Store {
             .to_owned();
         // The configured root may be a symlink or junction; resolve it once,
         // then pin the directory it names and join entries below that.
-        let root_path = configured_root
-            .canonicalize()
-            .map_err(|_| unavailable())?;
+        let root_path = configured_root.canonicalize().map_err(|_| unavailable())?;
         let root = windows_platform::open_dir_nofollow(&root_path).map_err(|_| unavailable())?;
         let root_info = windows_platform::handle_info(&root).map_err(|_| unavailable())?;
         // The C++ directory reading: a trusted owner may stand in for this
@@ -307,7 +305,10 @@ mod tests {
         for name in ["events.jsonl", "trace.jsonl", "signals.jsonl"] {
             let path = root.path().join(name);
             private_file(&path, b"one\ntwo\n");
-            private_file(&root.path().join(format!("{name}.reb-lock-v1")), GUARD_MARKER);
+            private_file(
+                &root.path().join(format!("{name}.reb-lock-v1")),
+                GUARD_MARKER,
+            );
             paths.push(path);
         }
         (root, paths)
