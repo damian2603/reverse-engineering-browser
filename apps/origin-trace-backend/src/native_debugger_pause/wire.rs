@@ -124,10 +124,7 @@ impl Status {
 }
 
 #[cfg(any(unix, windows))]
-pub(super) fn write_all(
-    stream: &mut impl std::io::Write,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+pub(super) fn write_all(stream: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
     stream.write_all(bytes)?;
     stream.flush()
 }
