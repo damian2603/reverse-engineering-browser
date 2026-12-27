@@ -82,18 +82,11 @@ it cannot be verified before the Brave artifact.
 
 ### 3. Recording replay sandbox on Windows
 
-`tools/replay-recording.py` takes the network away with
-`sandbox-exec` on macOS and `unshare` on Linux, and refuses to run
-where it cannot — so on Windows replay refuses today, which is the
-correct failure but not parity. Next step: a Windows isolation shape
-with the same contract (no network; read only the program, V8 data,
-the recording and its output folder; write only that folder; bounded
-time and disk) — AppContainer with zero capabilities plus a Job
-Object is the candidate already proven for the JS worker — and
-`SAFETY.md` updated in the same change, since it describes what the
-launcher guarantees per platform. Needs the `reb-replay` binary built
-for Windows and a replay acceptance run; depends on gate 1 for a
-recording made by the Windows browser.
+Landed: replay runs in an AppContainer with zero capabilities plus a
+Job Object (no network, bounded time/disk, write only its output
+folder), with `SAFETY.md` describing the Windows shape. Remaining is
+acceptance: a replay of a recording made by the Windows browser,
+which depends on gate 1.
 
 ### 4. Signing decision
 
@@ -121,18 +114,18 @@ evergreen default needs no decision to keep shipping.
 
 ### 6. Launcher leftovers
 
-- Native Console binding read is ported in the launcher (bounded wait
-  for `native-console/binding`/`binding.absent`, switches only from a
-  validated binding), but the backend arm still publishes
-  `binding.absent` on Windows: `wait_for_socket` in
-  `native_console/live.rs` returns false off Unix, so no binding is
-  ever published there yet and Brave starts without the switches.
-- Recorder restart while Brave runs is not ported; a recorder that
-  dies mid-session ends the recording, and the end summary says so
-  through the recovery/verify path.
-- The backend may not answer `CTRL_BREAK_EVENT` (Ctrl+C handler only)
-  and is killed after the middle group's grace; known rough edge,
-  logged by the stop order, not a silent success.
+- Native Console binding publish and read are both ported: the
+  backend polls the bridge pipe's existence without connecting
+  (`pipe_ready`) and publishes `binding`/`binding.absent`, the
+  launcher waits bounded and hands Brave switches only from a
+  validated binding. Document-start permission mirrors macOS
+  (default on, `REB_CONSOLE_DOCUMENT_START=0` opts out, switch only
+  inside a validated binding, summary names the state). Not yet
+  proved against a real Brave artifact (gate 1).
+- Recorder restart while Brave runs is ported (identical arguments,
+  at most three restarts, fail-closed provenance).
+- The backend answers `CTRL_BREAK_EVENT` and console
+  close/logoff/shutdown through its console control handler.
 
 ## Queue
 
@@ -140,11 +133,10 @@ evergreen default needs no decision to keep shipping.
    gates 0–5. (Decision: Damian. Everything browser-facing waits.)
 2. Live Wasm executor on the real instance, proved on fixtures after
    gate 1.
-3. Windows replay isolation (AppContainer + Job Object) with the
-   `SAFETY.md` update in the same change.
+3. Replay acceptance on a Windows-made recording (after gate 1).
 4. Signing identity/timing/budget (Damian), then sign in CI with
    timestamping and `signtool verify`.
 5. WebView2 bootstrapper/fixed-runtime choice (Damian); evergreen
    ships meanwhile.
-6. Backend Console binding publish on Windows, recorder restart,
-   backend drain signal.
+6. Prove the Console binding and document-start permission on the
+   Brave artifact (gate 1); no launcher leftovers known.

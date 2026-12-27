@@ -71,6 +71,12 @@ before the broker starts and rewritten once Brave answers about the
 lists, as on macOS; captures this launcher cannot switch on are false
 and their browser support unknown, never guessed.
 
+Document-start permission mirrors options.sh: permitted by default
+(REB_CONSOLE_DOCUMENT_START=0 opts out, --no-console-document-start
+likewise), the backend is labelled --session-document-start, and
+Brave receives --reb-native-console-document-start only inside a
+validated live binding. The switch arms nothing by itself.
+
 With --native-console the live Console binding is read back before
 Brave starts, as on macOS (helpers.sh + browser.sh): the backend
 publishes native-console/binding (session id, socket, token file)
@@ -378,6 +384,9 @@ class Options:
     # __post_init__, so no caller can install lists Brave then ignores.
     brave_components: Path | None = None
     native_console: bool = False
+    # Permission only (options.sh REB_CONSOLE_DOCUMENT_START, default
+    # on): Brave gets the switch only with a validated binding.
+    console_document_start: bool = True
     native_debugger: bool = False
     live_wasm: bool = False
     webview_host: bool = False
@@ -581,6 +590,10 @@ def backend_command(
     elif options.recording_mode == "light":
         command += ["--session-light-recording",
                     "--recording-directory", str(paths.recording_dir)]
+    if options.console_document_start:
+        # Label only, as helpers.sh: permits a confirmed rule later,
+        # arms nothing now.
+        command.append("--session-document-start")
     if options.native_debugger:
         # The identical string Brave gets as --reb-native-debugger=<path>
         # (helpers.sh); unset, every pausing action is refused unsent.
@@ -751,6 +764,10 @@ def brave_command(
             "--reb-native-console-session-id="
             f"{native_console_binding.session_id}",
         ]
+        if options.console_document_start:
+            # Permission for this browser's lifetime only (browser.sh);
+            # no binding above, no permission either.
+            command.append("--reb-native-console-document-start")
     if options.native_debugger:
         # Value form only, as browser.sh: the overlay host reads the
         # socket path from the switch value, and the renderer receives
@@ -1029,6 +1046,24 @@ def brave_components_from(
         return flag_value
     setting = environ.get("REB_BRAVE_COMPONENTS", "")
     return Path(setting) if setting else None
+
+
+def console_document_start_from(
+    flag_value: bool | None, environ: dict
+) -> bool:
+    """--console-document-start/--no-..., else the env, else on.
+
+    options.sh: REB_CONSOLE_DOCUMENT_START defaults to 1 and must be
+    0 or 1; anything else refuses instead of guessing a permission.
+    The caller unsets the variable after reading it.
+    """
+    if flag_value is not None:
+        return flag_value
+    setting = environ.get("REB_CONSOLE_DOCUMENT_START", "1")
+    if setting not in ("0", "1"):
+        raise LauncherError(
+            "REB_CONSOLE_DOCUMENT_START must be 0 or 1.")
+    return setting == "1"
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -1737,6 +1772,22 @@ def session_summary_lines(
             "Native Console: off; pass --native-console to read the "
             "live Console binding back for Brave"
         )
+    if options.console_document_start and options.native_console and \
+            native_console_binding is not None:
+        lines.append(
+            "Console document-start scripts: permitted for this "
+            "capture browser; nothing runs until a live Console "
+            "connection arms a confirmed rule")
+    elif options.console_document_start:
+        lines.append(
+            "Console document-start scripts: requested, but the live "
+            "Console binding is unavailable, so Brave did not receive "
+            "the permission")
+    else:
+        lines.append(
+            "Console document-start scripts: not permitted; pass "
+            "--console-document-start (or REB_CONSOLE_DOCUMENT_START=1) "
+            "to permit them for one session")
     if options.native_debugger:
         lines.append(
             "Pausing debugger: experiment on for this session; nothing "
@@ -3050,6 +3101,14 @@ def main(argv: list[str] | None = None) -> int:
              "needs --brave-binary")
     parser.add_argument("--native-console", action="store_true")
     parser.add_argument(
+        "--console-document-start",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="permit document-start Console scripts for this capture "
+             "browser (default: REB_CONSOLE_DOCUMENT_START, itself "
+             "defaulting on, as on macOS); Brave receives the "
+             "permission only with a validated live Console binding, "
+             "and it arms nothing by itself")
+    parser.add_argument(
         "--webview-host", action="store_true",
         help="open the Origin Trace UI in the WebView2 shell "
              "(reb-windows-host.exe from --build-dir); closing its "
@@ -3081,6 +3140,9 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop("REB_BRAVE_COMPONENTS", None)
 
     try:
+        console_document_start = console_document_start_from(
+            args.console_document_start, os.environ)
+        os.environ.pop("REB_CONSOLE_DOCUMENT_START", None)
         if args.capture_stop_socket:
             signal_capture_stop(args.capture_stop_socket)
             return 0
@@ -3100,6 +3162,7 @@ def main(argv: list[str] | None = None) -> int:
                 shields_lists=args.shields_lists,
                 brave_components=brave_components,
                 native_console=args.native_console,
+                console_document_start=console_document_start,
                 native_debugger=args.native_debugger,
                 live_wasm=args.live_wasm,
                 webview_host=args.webview_host,

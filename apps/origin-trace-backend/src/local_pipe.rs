@@ -505,6 +505,24 @@ mod windows {
         }
     }
 
+    /// Whether a pipe instance for `socket` exists, without connecting:
+    /// `WaitNamedPipeW` only waits for an instance to become available,
+    /// it never opens one, so readiness consumes no accepted connection
+    /// and hands a squatter nothing. Busy also proves existence (every
+    /// instance is taken); missing is false.
+    pub(crate) fn pipe_ready(socket: &Path) -> bool {
+        let mut name = pipe_name_units(socket);
+        if name.contains(&0) {
+            return false;
+        }
+        name.push(0);
+        // SAFETY: `name` is NUL-terminated; 1 ms is a poll, not a wait.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != FALSE {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_BUSY)
+    }
+
     /// Connects to the pipe for `socket` and verifies the peer before
     /// returning a stream anything may be written to. Nothing is sent
     /// during verification — no hello, no token, no command — so a
@@ -744,7 +762,7 @@ mod windows {
 #[cfg(all(test, windows))]
 pub(crate) use windows::{PipeListener, process_is_current_user};
 #[cfg(windows)]
-pub(crate) use windows::{PipeStream, connect_verified};
+pub(crate) use windows::{PipeStream, connect_verified, pipe_ready};
 
 #[cfg(test)]
 mod tests {
@@ -814,7 +832,7 @@ mod tests {
 
     #[cfg(windows)]
     mod windows_tests {
-        use super::super::{PipeListener, connect_verified};
+        use super::super::{PipeListener, connect_verified, pipe_ready};
         use std::{
             io::{Read, Write},
             path::PathBuf,
@@ -850,6 +868,28 @@ mod tests {
             assert_eq!(&reply, b"ping");
             drop(client);
             server.join().expect("server thread finishes");
+        }
+
+        #[test]
+        fn pipe_ready_polls_without_consuming_the_instance() {
+            let socket = unique_socket("ready");
+            assert!(!pipe_ready(&socket), "no pipe yet");
+            let mut listener = PipeListener::bind(&socket, true).expect("binds");
+            assert!(pipe_ready(&socket), "listening pipe is ready");
+            // Readiness connected to nothing: the one instance still
+            // accepts the real client afterwards.
+            let server = std::thread::spawn(move || {
+                let mut stream = listener
+                    .accept(Duration::from_secs(5))
+                    .expect("instance unconsumed");
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).expect("byte arrives");
+                byte
+            });
+            let mut client = connect_verified(&socket, Duration::from_secs(5))
+                .expect("real client connects");
+            client.write_all(b"x").expect("write");
+            assert_eq!(server.join().expect("server finishes"), *b"x");
         }
 
         #[test]

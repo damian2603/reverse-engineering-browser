@@ -489,6 +489,59 @@ class NativeConsoleBindingTest(unittest.TestCase):
         self.assertFalse(any(
             arg.startswith("--reb-native-console") for arg in command))
 
+    def test_document_start_permission_parity(self):
+        # options.sh defaults REB_CONSOLE_DOCUMENT_START on; the flag
+        # wins, 0 opts out, anything else refuses whole.
+        self.assertTrue(launcher.console_document_start_from(None, {}))
+        self.assertFalse(launcher.console_document_start_from(
+            None, {"REB_CONSOLE_DOCUMENT_START": "0"}))
+        self.assertTrue(launcher.console_document_start_from(
+            True, {"REB_CONSOLE_DOCUMENT_START": "0"}))
+        self.assertFalse(launcher.console_document_start_from(
+            False, {"REB_CONSOLE_DOCUMENT_START": "1"}))
+        with self.assertRaises(launcher.LauncherError):
+            launcher.console_document_start_from(
+                None, {"REB_CONSOLE_DOCUMENT_START": "yes"})
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), native_console=True)
+        brave = launcher.brave_command(
+            self.binaries, self.paths, options,
+            native_console_binding=self.binding)
+        self.assertIn("--reb-native-console-document-start", brave)
+        # No binding, no permission; opted out, no permission either.
+        brave = launcher.brave_command(
+            self.binaries, self.paths, options)
+        self.assertNotIn("--reb-native-console-document-start", brave)
+        brave = launcher.brave_command(
+            self.binaries, self.paths,
+            launcher.Options(
+                brave_binary=Path("/brave/brave.exe"),
+                native_console=True, console_document_start=False),
+            native_console_binding=self.binding)
+        self.assertNotIn("--reb-native-console-document-start", brave)
+        backend = launcher.backend_command(
+            self.binaries, self.paths, options,
+            broker_pid=1, launcher_pid=2)
+        self.assertIn("--session-document-start", backend)
+        backend = launcher.backend_command(
+            self.binaries, self.paths,
+            launcher.Options(console_document_start=False),
+            broker_pid=1, launcher_pid=2)
+        self.assertNotIn("--session-document-start", backend)
+        bound = "\n".join(launcher.session_summary_lines(
+            self.paths, options, "off", self.binding))
+        self.assertIn(
+            "Console document-start scripts: permitted", bound)
+        unbound = "\n".join(launcher.session_summary_lines(
+            self.paths, options, "off"))
+        self.assertIn(
+            "Console document-start scripts: requested, but", unbound)
+        off = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(console_document_start=False), "off"))
+        self.assertIn(
+            "Console document-start scripts: not permitted", off)
+
     def test_refused_without_brave_binary(self):
         with self.assertRaises(launcher.LauncherError):
             launcher.Options(native_console=True).validate()

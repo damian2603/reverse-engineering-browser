@@ -331,7 +331,20 @@ async fn wait_for_socket(path: &Path) -> bool {
         }
         false
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Named pipes create no socket file; readiness is the pipe
+        // instance existing, polled without connecting (a probe would
+        // consume the bridge's one accepted connection).
+        for _ in 0..100 {
+            if crate::local_pipe::pipe_ready(path) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false

@@ -25,7 +25,12 @@ publishes `native-console/binding` or `binding.absent`, as in
 `helpers.sh`; Brave gets the console switches only from a binding that
 validates whole, and an absent, late or malformed one grants nothing
 while capture still starts, with the summary saying so; it refuses to
-start without `--brave-binary`), `--native-debugger` turns on the pausing
+start without `--brave-binary`; document-start permission mirrors
+macOS, on by default with `REB_CONSOLE_DOCUMENT_START=0` or
+`--no-console-document-start` opting out, the backend labelled
+`--session-document-start` and Brave given
+`--reb-native-console-document-start` only inside a validated
+binding), `--native-debugger` turns on the pausing
 debugger experiment (Brave gets `--reb-native-debugger=<socket>`, the
 backend `--native-debugger-socket` with the identical absolute string
 inside the session directory, so both derive the same named pipe; it

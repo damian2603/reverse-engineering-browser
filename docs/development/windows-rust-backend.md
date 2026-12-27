@@ -96,7 +96,7 @@ implemented and aligned with the C++ services:
 | `graph_layout::worker_main` (`src/graph_layout.rs`, `src/graph_layout/worker.rs`, `src/graph_layout/exchange.rs`) | Still exits with code `70` via `js_worker_alloc::contain()` | Windows `SetErrorMode`, CRT stdout duplication (`_dup`/`_dup2`/`_get_osfhandle`/`DuplicateHandle`), `GetProcessMemoryInfo` memory watchdog (`TerminateProcess`), and NT exception exit code mapping (`0xC000_0000..=0xCFFF_FFFF`) are adapted from `windows-port` `f9f4723a` and compiled on Windows. Execution remains fail-closed at exit `70` until `worker::run` spawns through `spawn_contained_worker` (sandbox slice 1 landed the contained spawn + token verification; wiring is the next slice). |
 | `live_wasm` (`src/live_wasm.rs`) | Named-pipe transport implemented (`src/local_pipe.rs`); with no verified peer `state()` returns `availability: "unsupported"`, `reason: "peer_unavailable"` and `action()` returns HTTP 503 `DependencyUnavailable` | See "Live Wasm / debugger named-pipe transport" below. The browser host serves it (patch 0034), the renderer agent registers the dispatch instance and accepts a validated memory/exports entry; known actions still stay unavailable until the agent enters the real instance. |
 | `native_debugger_pause` (`src/native_debugger_pause.rs`) | Same named-pipe transport as `live_wasm`; same fail-closed 503/`peer_unavailable` with no verified peer | Same as above. |
-| `native_console` live bridge (`src/native_console/live.rs`) | `wait_for_socket` returns `false` on Windows | Named pipes do not create a socket file on disk; needs named-pipe readiness handshake once the Console bridge C++ helper is ported to Windows. |
+| `native_console` live bridge (`src/native_console/live.rs`) | Publishes `binding` on Windows once the bridge pipe exists | Named pipes create no socket file, so readiness polls `local_pipe::pipe_ready` (`WaitNamedPipeW`, never a probe connect that would consume the bridge's one instance); absent/late still publishes `binding.absent`. |
 | `origin-trace-vm --lock-descriptor` (`src/bin/origin-trace-vm.rs`) | Prints error to stderr and exits `1` | Helper exists only for macOS 13 (missing `lockf(1)`). |
 | `origin-trace-vm --follow` (`src/vm.rs`) | Not enabled on Windows | Uses `SIGTERM` and `libc::getppid()`. |
 | `session_launch` (`src/lib.rs`) | Module gated `#[cfg(unix)]` | Launcher shell scripts and macOS bundle lifecycle are macOS/Unix only. |
@@ -172,8 +172,9 @@ implemented and aligned with the C++ services:
   and the backend `--native-debugger-socket` with the identical
   absolute string (`<session dir>\native-debugger.sock`), so both
   derive the same pipe name; the contract `Peer` fixtures remain
-  Unix-only, and `native_console` still needs its own readiness
-  handshake on this transport.
+  Unix-only. The `native_console` live bridge publishes its binding
+  on this transport: readiness is `pipe_ready` polling, no probe
+  connect.
 
 ## Capture-stop contract (Windows named event)
 
