@@ -20,7 +20,7 @@
 
 use std::{
     sync::{
-        Condvar, Mutex,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -83,7 +83,7 @@ struct ConsoleShutdown {
 }
 
 impl ConsoleShutdown {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             requested: AtomicBool::new(false),
             requested_notify: Notify::new(),
@@ -162,7 +162,11 @@ impl ConsoleShutdown {
     }
 }
 
-static CONSOLE_SHUTDOWN: ConsoleShutdown = ConsoleShutdown::new();
+static CONSOLE_SHUTDOWN: OnceLock<ConsoleShutdown> = OnceLock::new();
+
+fn console_shutdown() -> &'static ConsoleShutdown {
+    CONSOLE_SHUTDOWN.get_or_init(ConsoleShutdown::new)
+}
 
 /// Registers the console control handler. A no-op off Windows, where
 /// SIGTERM and Ctrl+C already cover the stop. Call it before the endpoint
@@ -172,6 +176,8 @@ static CONSOLE_SHUTDOWN: ConsoleShutdown = ConsoleShutdown::new();
 #[cfg(windows)]
 pub fn install_console_shutdown_handler() -> std::io::Result<()> {
     use windows_sys::Win32::{Foundation::TRUE, System::Console::SetConsoleCtrlHandler};
+    // Build the latch now, so the handler thread never has to.
+    let _ = console_shutdown();
     // SAFETY: the handler is a plain function with a static lifetime, and
     // it only touches the static latch above, so Windows calling it on a
     // thread of its own at any point in the process's life is sound.
@@ -192,20 +198,20 @@ pub fn install_console_shutdown_handler() -> std::io::Result<()> {
 
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
-    i32::from(CONSOLE_SHUTDOWN.handle_event(ctrl_type))
+    i32::from(console_shutdown().handle_event(ctrl_type))
 }
 
 /// Resolves when a handled console event asks the backend to stop. Never
 /// resolves off Windows, where no handler is registered.
 pub async fn console_shutdown_requested() {
-    CONSOLE_SHUTDOWN.wait().await;
+    console_shutdown().wait().await;
 }
 
 /// Says the server has finished draining. Releases a close, logoff or
 /// shutdown handler thread that is holding Windows off; harmless when the
 /// stop came from Ctrl+C, SIGTERM or not at all.
 pub fn console_shutdown_drained() {
-    CONSOLE_SHUTDOWN.mark_drained();
+    console_shutdown().mark_drained();
 }
 
 #[cfg(test)]
