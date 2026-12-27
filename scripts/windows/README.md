@@ -63,6 +63,16 @@ recorder stopped for the reserve — plus the browser's
 `REB_TRANSPORT_LOSS`/`FLUSH` note when its log carries one. The verifier
 binary is required only when recording is on.
 
+`--webview-host` opens the Origin Trace UI in the minimal WebView2 shell
+(`apps/windows-host`, `reb-windows-host.exe` from the build directory):
+started after the backend endpoint is ready, pointed at the endpoint
+file, pinned to that loopback origin. Closing its window ends the
+session through the usual stop order; stopping the launcher closes the
+window (`WM_CLOSE`) before the middle group. A shell that exits during
+startup (missing WebView2 runtime, second instance) fails the session
+visibly instead of leaving it windowless. Without the flag the loopback
+UI is opened by hand, as before.
+
 Not yet: Shields list installation, VM analyzer, native Console binding
 read, recorder restart while Brave runs, graceful Brave close.
 
@@ -116,15 +126,18 @@ python scripts/windows/package_zip.py --verify reb-windows-0.1.0.zip
 ```
 
 Layout: `brave/` (component build, debug/link artifacts excluded), `bin/`
-(broker, artifact receiver, recorder, console, decoder, backend),
-`launcher/run_live_session.py`, `licenses/zlib-LICENSE.txt` (the decoder
-links the pinned fetched zlib statically, so no zlib DLL ships; the CMake
-build writes the license beside `reb-decoder.exe`), generated
+(broker, artifact receiver, recorder, console, decoder, WebView2 host,
+backend), `launcher/run_live_session.py`, `licenses/zlib-LICENSE.txt`
+(the decoder links the pinned fetched zlib statically, so no zlib DLL
+ships; the CMake build writes the license beside `reb-decoder.exe`),
+`licenses/webview2-LICENSE.txt` + `webview2-NOTICE.txt` (the host links
+the WebView2 loader statically, so no `WebView2Loader.dll` ships; the
+runtime is evergreen or `--runtime-dir`, not packaged), generated
 `README-WINDOWS.md`, and `MANIFEST.json` with version, commit,
 `signed: false` and per-file SHA-256. A missing `brave.exe`, service
-(decoder included — the launcher refuses to start without it), zlib
-license, backend or launcher refuses the package, as does a stray zlib
-DLL in the services directory, which would mean a shared-zlib build this
-package does not carry.
+(decoder and host included), zlib or WebView2 license, backend or
+launcher refuses the package, as does a stray zlib DLL or
+`WebView2Loader.dll` in the services directory, which would mean a
+shared-library build this package does not carry.
 `--verify` re-checks every file against the manifest and flags unlisted
 files. Pure-logic tests: `test_package_zip.py`.

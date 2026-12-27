@@ -148,7 +148,8 @@ only add installer machinery when it buys something concrete.
 | MSI (WiX) | Enterprise deployment, Group Policy | Heaviest authoring/maintenance for a research tool; per-machine install needs admin | No, unless an institution asks |
 
 Layout inside the ZIP/installer mirrors the macOS bundle contents
-(`scripts/build-research-app.sh`): Origin Trace host, backend, VM analyzer,
+(`scripts/build-research-app.sh`): Origin Trace host (the WebView2 shell
+on Windows), backend, VM analyzer,
 API, decoder, broker, artifact receiver, recorder, recording verify,
 native console, deobfuscator, research-ui assets, launcher, licenses
 (Triskel MPL-2.0, {fmt} MIT, agent-runtime licenses), and the replay
@@ -195,23 +196,35 @@ parity project, not a window wrapper. Scope it in slices:
    launcher opens it in the paired Brave or the default browser. This is
    enough for Gates 2-4 and must not block acceptance. The UI already runs
    over HTTP in live sessions on macOS.
-2. **Minimal WebView2 shell**: window, WebView2 control pinned to the
-   loopback UI (or a virtual-host mapping for packaged assets, the
-   `reb://` analogue), single-instance, clean shutdown that stops the
-   session through the launcher contract. Evergreen WebView2 runtime
-   dependency decided explicitly: rely on the OS-bundled runtime vs fixed
-   version shipped in the ZIP (size vs determinism).
+2. **Minimal WebView2 shell** (landed): `apps/windows-host` —
+   `reb-windows-host.exe`, a window whose WebView2 control is pinned to
+   the backend's numeric-loopback origin (no virtual-host mapping yet;
+   the backend serves the UI, as in slice 1), single-instance per
+   profile, and clean shutdown through the launcher contract
+   (`run_live_session.py --webview-host`: closing the window ends the
+   session, stopping the launcher closes the window first). Runtime
+   strategy: evergreen by default, fixed-version via `--runtime-dir`;
+   whether the ZIP ships a fixed runtime remains Damian's packaging
+   decision, and the shell names a missing/too-old runtime instead of
+   opening blank. CI proves it with a hidden-window smoke test against
+   a loopback fixture whose outward attempts must be blocked
+   (`scripts/windows/test_webview2_host.py`); a real session in the
+   shell on a Windows machine is still unproved, like Gate 2 itself.
 3. **Native parity**: settings panes, session panel, close guard, HAR
    save dialogs, agent bridge, stored-evidence offline mode. Each piece
    lands only with its Windows acceptance check; anything absent is
    visibly absent, not silently degraded.
-4. **Security boundary**: WebView2 content is the local UI only; captured
-   page content is inserted as text, never executable HTML (same rule as
-   macOS); no remote debugging port, no bridge that lets page content
-   reach the host. Navigation outside the loopback UI origin is refused.
+4. **Security boundary** (landed with slice 2): WebView2 content is the
+   local UI only; captured page content is inserted as text, never
+   executable HTML (same rule as macOS); no remote debugging port, no
+   host objects or web messages, so no bridge lets page content reach
+   the host. Navigation, frames, new windows, downloads, permissions,
+   basic auth and subresources outside the pinned loopback origin are
+   cancelled or denied in the shell (`apps/windows-host/README.md`).
 
-Until slice 2 exists, "Origin Trace on Windows" means launcher + backend +
-loopback UI, and release notes must say exactly that.
+"Origin Trace on Windows" means launcher + backend + the minimal
+WebView2 shell (or the loopback UI in a browser); it is not the macOS
+host, and release notes must say exactly that until slice 3 lands.
 
 ## Decisions needed from Damian
 
@@ -220,8 +233,8 @@ loopback UI, and release notes must say exactly that.
    Trusted Signing) and whose identity signs.
 3. Installer step timing: ZIP-only first (recommended) vs Inno Setup from
    the start.
-4. WebView2 runtime strategy (evergreen vs fixed) when the host slice
-   starts.
+4. WebView2 runtime in the ZIP: evergreen (current default) vs shipping
+   a fixed-version runtime the shell loads via `--runtime-dir`.
 5. Whether the Windows pair publishes on the same prerelease cadence as
    macOS paired releases, with the same provenance disclosure.
 

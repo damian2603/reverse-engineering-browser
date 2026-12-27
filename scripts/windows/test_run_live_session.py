@@ -373,6 +373,27 @@ class RecorderDrainVerifyTest(unittest.TestCase):
         self.assertIn("the recorder stopped because the disk filled", summary)
         self.assertIn("started again 2 times", summary)
 
+    def test_windows_host_command_uses_endpoint_file(self):
+        command = launcher.windows_host_command(self.binaries, self.paths)
+        self.assertTrue(command[0].endswith("reb-windows-host.exe"))
+        self.assertEqual(
+            command[command.index("--endpoint-file") + 1],
+            str(self.paths.endpoint_file),
+        )
+
+    def test_windows_host_required_only_when_requested(self):
+        self.assertNotIn(self.binaries.windows_host, self.binaries.missing())
+        self.assertIn(
+            self.binaries.windows_host,
+            self.binaries.missing(webview_host=True),
+        )
+
+    def test_shutdown_plan_host_closes_before_middle_group(self):
+        plan = launcher.shutdown_plan(
+            ["broker", "windows-host", "backend", "recorder"])
+        self.assertEqual(plan[0], ["windows-host"])
+        self.assertEqual(plan[-1], ["recorder"])
+
     def test_verifier_required_only_when_recording(self):
         off = self.binaries.missing("off")
         light = self.binaries.missing("light")

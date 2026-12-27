@@ -24,6 +24,8 @@ def make_tree(base: Path) -> dict[str, Path]:
     for name in package_zip.SERVICES:
         (services / name).write_bytes(name.encode())
     (services / package_zip.ZLIB_LICENSE_NAME).write_text("zlib license\n")
+    for name in package_zip.WEBVIEW2_LICENSE_NAMES:
+        (services / name).write_text("webview2 license\n")
     backend = base / "origin-trace-backend.exe"
     backend.write_bytes(b"backend")
     launcher = base / "run_live_session.py"
@@ -63,6 +65,13 @@ class PackageZipTest(unittest.TestCase):
             self.assertIn("reb-windows-0.1.0/bin/reb-decoder.exe", names)
             self.assertIn(
                 "reb-windows-0.1.0/licenses/zlib-LICENSE.txt", names
+            )
+            self.assertIn("reb-windows-0.1.0/bin/reb-windows-host.exe", names)
+            self.assertIn(
+                "reb-windows-0.1.0/licenses/webview2-LICENSE.txt", names
+            )
+            self.assertIn(
+                "reb-windows-0.1.0/licenses/webview2-NOTICE.txt", names
             )
             self.assertIn("reb-windows-0.1.0/bin/origin-trace-backend.exe", names)
             self.assertIn(
@@ -153,6 +162,50 @@ class PackageZipTest(unittest.TestCase):
             base = Path(tmp)
             tree = make_tree(base)
             (tree["services"] / "zlib1.dll").write_bytes(b"dll")
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_missing_windows_host_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "reb-windows-host.exe").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_missing_webview2_license_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "webview2-NOTICE.txt").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
+
+    def test_stray_webview2_loader_dll_refused(self) -> None:
+        # The host links the loader statically; a loader DLL means a
+        # build shape the package does not carry.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["services"] / "WebView2Loader.dll").write_bytes(b"dll")
             with self.assertRaises(package_zip.PackageError):
                 package_zip.plan_entries(
                     tree["brave"],

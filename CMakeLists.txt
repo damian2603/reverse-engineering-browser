@@ -8,9 +8,10 @@
 # recorder with its verifier, the native console helper (ring files
 # are file mappings on Windows,
 # granted as handles duplicated into the client process) and the
-# decoder, whose zlib is fetched pinned and static on Windows. The Rust
-# backend, the Origin Trace host and the launcher are not part of it
-# yet; the overlay command-server header is pinned by its standalone
+# decoder, whose zlib is fetched pinned and static on Windows, and the
+# minimal WebView2 host shell (apps/windows-host), whose SDK is fetched
+# pinned the same way. The Rust backend and the launcher are not part
+# of it; the overlay command-server header is pinned by its standalone
 # test below, the rest of the overlay transport is not built here;
 # docs/development/windows-linux-build.md says exactly where that
 # boundary sits.
@@ -19,8 +20,8 @@
 #   cmake --build build-windows --config Release
 #   ctest --test-dir build-windows -C Release --output-on-failure
 #
-# The Windows launcher smoke test (scripts/windows/test_launcher_smoke.py)
-# is not wired into CI yet; that needs a workflow step and path filters.
+# The Windows launcher smoke test and the WebView2 host smoke test run
+# in .github/workflows/windows.yml beside the CTest suite below.
 # Design docs: docs/development/windows-js-worker-sandbox.md and
 # docs/development/windows-acceptance-plan.md. The overlay IPC client
 # reports exact partial-write counts (WriteNativeLocalIpc), so the probe
@@ -53,6 +54,16 @@ option(REB_BUILD_TESTS "Build the C++ tests" ON)
 # is the offline / bring-your-own route; either way a decoder build with
 # no zlib fails at configure time instead of silently dropping the tool.
 option(REB_BUILD_DECODER "Build reb-decoder (needs zlib)" ON)
+# The WebView2 shell is Windows-only by construction (Win32 window +
+# WebView2 control). Default on there, so the Windows build and package
+# always carry it; -DREB_BUILD_WINDOWS_HOST=OFF is the explicit opt-out
+# for a services-only build, never a silent skip when the SDK fetch or
+# the runtime boundary cannot be satisfied.
+if(WIN32)
+  option(REB_BUILD_WINDOWS_HOST "Build the WebView2 host shell" ON)
+else()
+  option(REB_BUILD_WINDOWS_HOST "Build the WebView2 host shell" OFF)
+endif()
 if(WIN32)
   option(REB_FETCH_ZLIB "Fetch the pinned static zlib for reb-decoder" ON)
 else()
@@ -160,6 +171,74 @@ target_include_directories(reb-console PRIVATE browser/integration/brave/overlay
 target_link_libraries(reb-console PRIVATE reb_core)
 reb_compile_options(reb-console)
 
+if(REB_BUILD_WINDOWS_HOST)
+  if(NOT WIN32)
+    message(FATAL_ERROR
+      "REB_BUILD_WINDOWS_HOST needs Windows (Win32 + WebView2); "
+      "refusing to silently skip the shell on this platform.")
+  endif()
+  # Pinned by version and SHA-256, like the decoder's zlib: a changed or
+  # truncated download fails the configure. The NuGet package is a zip
+  # with headers and per-architecture loaders; the static loader is
+  # linked in, so the release ZIP carries no WebView2Loader.dll beside
+  # the shell (package_zip.py refuses one). The runtime itself is not
+  # in the package: evergreen by default, fixed-version via the
+  # shell's --runtime-dir (apps/windows-host/README.md).
+  include(FetchContent)
+  set(REB_WEBVIEW2_VERSION "1.0.2903.40")
+  set(REB_WEBVIEW2_SHA256
+    "ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74")
+  FetchContent_Declare(reb_webview2
+    URL "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/${REB_WEBVIEW2_VERSION}"
+    URL_HASH "SHA256=${REB_WEBVIEW2_SHA256}"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(reb_webview2)
+  if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64" OR
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64)$")
+    set(reb_webview2_arch "arm64")
+  elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(reb_webview2_arch "x64")
+  else()
+    set(reb_webview2_arch "x86")
+  endif()
+  set(reb_webview2_include "${reb_webview2_SOURCE_DIR}/build/native/include")
+  set(reb_webview2_loader
+    "${reb_webview2_SOURCE_DIR}/build/native/${reb_webview2_arch}/WebView2LoaderStatic.lib")
+  foreach(reb_webview2_required
+          "${reb_webview2_include}/WebView2.h"
+          "${reb_webview2_include}/WebView2EnvironmentOptions.h"
+          "${reb_webview2_loader}"
+          "${reb_webview2_SOURCE_DIR}/LICENSE.txt"
+          "${reb_webview2_SOURCE_DIR}/NOTICE.txt")
+    if(NOT EXISTS "${reb_webview2_required}")
+      message(FATAL_ERROR
+        "Fetched Microsoft.Web.WebView2 ${REB_WEBVIEW2_VERSION} is "
+        "missing ${reb_webview2_required}; refusing to build the shell "
+        "against an unexpected SDK shape.")
+    endif()
+  endforeach()
+  add_executable(reb-windows-host WIN32 apps/windows-host/main.cpp)
+  # SYSTEM: the SDK headers are Microsoft's, not held to this project's
+  # /W4 /WX; the shell's own code still is.
+  target_include_directories(reb-windows-host SYSTEM PRIVATE
+    "${reb_webview2_include}")
+  target_link_libraries(reb-windows-host PRIVATE
+    "${reb_webview2_loader}" ole32 shell32 advapi32 version)
+  reb_compile_options(reb-windows-host)
+  # The release ZIP must carry the WebView2 license and notice beside
+  # the statically linked loader; package_zip.py refuses a services
+  # directory without them. Put them next to the executable, where the
+  # packaging step already looks for the zlib license.
+  add_custom_command(TARGET reb-windows-host POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${reb_webview2_SOURCE_DIR}/LICENSE.txt"
+      "$<TARGET_FILE_DIR:reb-windows-host>/webview2-LICENSE.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${reb_webview2_SOURCE_DIR}/NOTICE.txt"
+      "$<TARGET_FILE_DIR:reb-windows-host>/webview2-NOTICE.txt"
+    COMMENT "Copying the WebView2 license and notice beside reb-windows-host")
+endif()
+
 if(REB_BUILD_DECODER)
   if(REB_FETCH_ZLIB)
     include(FetchContent)
@@ -255,11 +334,15 @@ if(REB_BUILD_TESTS)
     network_scope_test
     tab_link_test
     vm_dispatch_test
-    websocket_test)
+    websocket_test
+    windows_host_url_policy_test)
   foreach(test ${reb_tests})
     add_executable(${test} tests/${test}.cpp)
     target_link_libraries(${test} PRIVATE reb_core)
-    target_include_directories(${test} PRIVATE browser/integration/brave/overlay)
+    # apps/ is on the include path for windows_host_url_policy_test,
+    # whose subject header lives beside the shell it guards.
+    target_include_directories(${test} PRIVATE
+      browser/integration/brave/overlay apps)
     reb_compile_options(${test})
     add_test(NAME ${test} COMMAND ${test}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

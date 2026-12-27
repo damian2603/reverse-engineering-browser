@@ -41,6 +41,13 @@ is the end summary. Helpers run in their own process groups so the drain
 signal is CTRL_BREAK_EVENT, the SIGBREAK the services install a handler
 for; Popen.terminate() on Windows is TerminateProcess and drains nothing.
 
+With --webview-host the minimal WebView2 shell (apps/windows-host) is
+one more child, started once the backend endpoint is ready and pointed
+at the endpoint file. Closing its window ends the session through the
+same stop order; stopping the launcher closes the window first
+(WM_CLOSE), before the middle group, so the UI never outlives its
+backend. Without the flag the loopback UI is opened by hand, as before.
+
 Not yet: Shields list installation, VM analyzer, console binding read,
 recorder restart while Brave runs, graceful Brave close (WM_CLOSE).
 Those stay with the slices that own them.
@@ -224,6 +231,9 @@ class Binaries:
     backend: Path
     decoder: Path
     recording_verify: Path
+    # Optional so existing constructions keep working; from_build_dir
+    # always sets it, and missing() requires it only with --webview-host.
+    windows_host: Path | None = None
 
     @classmethod
     def from_build_dir(cls, build_dir: Path, backend: Path) -> "Binaries":
@@ -235,9 +245,12 @@ class Binaries:
             backend=backend,
             decoder=build_dir / "reb-decoder.exe",
             recording_verify=build_dir / "reb-recording-verify.exe",
+            windows_host=build_dir / "reb-windows-host.exe",
         )
 
-    def missing(self, recording_mode: str = "off") -> list[Path]:
+    def missing(
+        self, recording_mode: str = "off", webview_host: bool = False
+    ) -> list[Path]:
         # The verifier is required only when a recording will be checked,
         # as in preflight.sh; a session without recording must not fail
         # closed over a binary it never runs.
@@ -251,6 +264,13 @@ class Binaries:
         ]
         if recording_mode != "off":
             required.append(self.recording_verify)
+        if webview_host:
+            # The shell is required only when the session asks for its
+            # window, like the verifier above.
+            required.append(
+                self.windows_host
+                or Path("reb-windows-host.exe (not configured)")
+            )
         return [path for path in required if not path.is_file()]
 
 
@@ -267,6 +287,7 @@ class Options:
     shields_lists: bool = False
     native_console: bool = False
     native_debugger: bool = False
+    webview_host: bool = False
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -340,6 +361,24 @@ def console_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
         "--token-file", str(paths.token_file),
         "--session", str(paths.session_id),
         "--bridge",
+    ]
+
+
+def windows_host_command(binaries: Binaries, paths: SessionPaths) -> list[str]:
+    """The WebView2 shell against this session's backend endpoint.
+
+    The endpoint file, not a URL the launcher assembles: the backend
+    publishes the one loopback URL it actually bound, and the shell
+    pins that origin and refuses everything else (apps/windows-host).
+    """
+    if binaries.windows_host is None:
+        raise LauncherError(
+            "--webview-host needs reb-windows-host.exe in the build "
+            "directory; this launcher was not given one"
+        )
+    return [
+        str(binaries.windows_host),
+        "--endpoint-file", str(paths.endpoint_file),
     ]
 
 
@@ -482,6 +521,16 @@ def session_summary_lines(
         ]
     else:
         lines.append("Brave: not started by this launcher (no --brave-binary)")
+    if options.webview_host:
+        lines.append(
+            "Origin Trace window: WebView2 shell on the loopback UI; "
+            "closing it ends the session"
+        )
+    else:
+        lines.append(
+            "Origin Trace window: not started; open the endpoint file's "
+            "URL, or pass --webview-host for the WebView2 shell"
+        )
     lines.append(f"Category mask: {options.category_mask}")
     if options.duration_seconds != OPEN_ENDED_DURATION_SECONDS:
         lines.append(
@@ -672,8 +721,9 @@ def transport_note(brave_log_text: str) -> str:
 # only while the broker still reads), then broker/receiver/backend, and
 # the recorder last of all, drained by finish_recording. Names not listed
 # stop with the middle group, never before Brave or after the recorder.
-_STOP_GROUPS = (("brave",), ("broker", "artifact-receiver", "console",
-                              "backend"), ("recorder",))
+_STOP_GROUPS = (("brave", "windows-host"),
+                ("broker", "artifact-receiver", "console", "backend"),
+                ("recorder",))
 
 
 def shutdown_plan(child_names: list[str]) -> list[list[str]]:
@@ -701,6 +751,36 @@ LISTENING_LINES = {
 # --------------------------------------------------------------------------
 # Win32 layer (ctypes; exercised only on Windows)
 # --------------------------------------------------------------------------
+
+def close_windows_host_window(pid: int) -> bool:
+    """Post WM_CLOSE to the shell's window; False when none is found.
+
+    The caller still waits and then kills, so a window that never
+    appears (startup failure) cannot hang shutdown. Off Windows this is
+    a no-op: the shell only exists there.
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(window: int, _extra: int) -> bool:
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(window):
+            found.append(window)
+            return False
+        return True
+
+    user32.EnumWindows(visit, 0)
+    if not found:
+        return False
+    return bool(user32.PostMessageW(found[0], 0x0010, 0, 0))  # WM_CLOSE
+
 
 def _require_windows() -> None:
     if sys.platform != "win32":
@@ -1106,12 +1186,17 @@ class Session:
                     continue
                 if child.name == "brave":
                     child.process.terminate()
+                elif child.name == "windows-host":
+                    # A GUI process has no console for CTRL_BREAK_EVENT;
+                    # WM_CLOSE is its clean-shutdown path, the same one
+                    # the close button takes.
+                    close_windows_host_window(child.process.pid)
                 else:
                     self._signal_graceful(child)
             # Brave gets the longer teardown grace of cleanup.sh (20s),
             # capped by the caller's grace; the middle group shares 5s.
             group_grace = (
-                min(grace_seconds, 20.0) if group == ["brave"]
+                min(grace_seconds, 20.0) if "brave" in group
                 else min(grace_seconds, 5.0)
             )
             self._wait_group(children, group_grace)
@@ -1130,7 +1215,7 @@ def launch(
     options.validate()
     if options.brave_binary is not None and not options.brave_binary.is_file():
         raise LauncherError(f"Brave binary not found: {options.brave_binary}")
-    missing = binaries.missing(options.recording_mode)
+    missing = binaries.missing(options.recording_mode, options.webview_host)
     if missing:
         raise LauncherError(
             "missing binaries: " + ", ".join(str(path) for path in missing)
@@ -1203,6 +1288,22 @@ def launch(
                 f"backend endpoint did not become ready. See: {backend.log_path}"
             )
 
+        if options.webview_host:
+            host = session.start(
+                "windows-host", windows_host_command(binaries, paths)
+            )
+            # The shell refuses a missing runtime, a non-loopback
+            # endpoint and a second instance before its window opens,
+            # so an early exit is a startup failure of the session,
+            # never a silently windowless one. A shell that stays up
+            # owns the session's end: closing it stops everything.
+            time.sleep(1.0)
+            if host.process.poll() is not None:
+                raise LauncherError(
+                    f"windows-host stopped during startup "
+                    f"(exit {host.process.returncode}). See: {host.log_path}"
+                )
+
         if options.brave_binary is not None:
             profile = brave_profile_dir(paths, options)
             if not profile.exists():
@@ -1246,6 +1347,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="load Shields lists already in the profile")
     parser.add_argument("--native-console", action="store_true")
     parser.add_argument(
+        "--webview-host", action="store_true",
+        help="open the Origin Trace UI in the WebView2 shell "
+             "(reb-windows-host.exe from --build-dir); closing its "
+             "window ends the session")
+    parser.add_argument(
         "--native-debugger", action="store_true",
         help="pausing debugger experiment: Brave serves "
              "--reb-native-debugger=<socket> and the backend is told "
@@ -1274,6 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
                 shields_lists=args.shields_lists,
                 native_console=args.native_console,
                 native_debugger=args.native_debugger,
+                webview_host=args.webview_host,
             ),
         )
     except LauncherError as error:
