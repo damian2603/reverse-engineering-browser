@@ -65,7 +65,12 @@ REQUIRED_BINARIES = {
 
 # Protected DACL, full access for the owner (current user) only: the same
 # SDDL the launcher creates session directories with. The wider variant
-# adds Everyone (WD), the squatter a gate-4 control must refuse.
+# adds Everyone (WD), the squatter a gate-4 control must refuse. Token
+# files need the owner spelled out (user_only_sddl/everyone_sddl below):
+# an elevated token's default owner is Administrators, and the token
+# validation requires the file be owned by the current user exactly, so
+# an OW-only file is refused for its owner before its content or DACL
+# is ever read -- not the refusal those controls mean to stage.
 USER_ONLY_SDDL = "D:P(A;;FA;;;OW)"
 EVERYONE_SDDL = "D:P(A;;FA;;;WD)(A;;FA;;;OW)"
 
@@ -305,6 +310,50 @@ def _security_attributes(sddl: str):
         ctypes.sizeof(SecurityAttributes), descriptor, False), descriptor
 
 
+def current_user_sid() -> str:
+    """The process token's user SID as a string, for owner-explicit SDDL."""
+    import ctypes
+    from ctypes import wintypes
+
+    _, kernel32 = _kernel32()
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise NegativeControlError(
+            f"OpenProcessToken failed: {ctypes.get_last_error()}")
+    try:
+        size = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(
+                token, 1, buffer, size, ctypes.byref(size)):
+            raise NegativeControlError(
+                f"GetTokenInformation failed: {ctypes.get_last_error()}")
+        # TOKEN_USER starts with the user SID pointer.
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        text = ctypes.c_wchar_p()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise NegativeControlError(
+                f"ConvertSidToStringSidW failed: {ctypes.get_last_error()}")
+        try:
+            return text.value
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def user_only_sddl() -> str:
+    sid = current_user_sid()
+    return f"O:{sid}D:P(A;;FA;;;{sid})"
+
+
+def everyone_sddl() -> str:
+    sid = current_user_sid()
+    return f"O:{sid}D:P(A;;FA;;;WD)(A;;FA;;;{sid})"
+
+
 def create_directory_with_sddl(path: Path, sddl: str) -> None:
     ctypes, kernel32 = _kernel32()
     attributes, descriptor = _security_attributes(sddl)
@@ -490,7 +539,7 @@ def control_wider_recording_dir(recorder: Path, root: Path,
     recording = root / "recording"
     create_directory_with_sddl(recording, EVERYONE_SDDL)
     token = root / "broker.token"
-    create_file_with_sddl(token, USER_ONLY_SDDL,
+    create_file_with_sddl(token, user_only_sddl(),
                           VALID_TOKEN_TEXT.encode("ascii"))
     expect_refusal(
         "wider-dacl-recording-dir",
@@ -568,7 +617,7 @@ def control_recorder_parent_gone(recorder: Path, root: Path,
                                  timeout: float) -> None:
     root.mkdir(parents=True)
     token = root / "broker.token"
-    create_file_with_sddl(token, USER_ONLY_SDDL,
+    create_file_with_sddl(token, user_only_sddl(),
                           VALID_TOKEN_TEXT.encode("ascii"))
     recording = root / "recording"
     log_path = root / "recorder.log"
@@ -579,7 +628,8 @@ def control_recorder_parent_gone(recorder: Path, root: Path,
         capture_output=True, text=True, timeout=timeout + 30)
     check(helper.returncode == 0 and helper.stdout.strip().isdigit(),
           f"recorder-parent-gone: recorder listened under its parent "
-          f"({helper.stdout.strip()!r} {helper.stderr.strip()!r})")
+          f"({helper.stdout.strip()!r} {helper.stderr.strip()!r}); "
+          f"recorder log: {log_text(log_path).strip()!r}")
     recorder_pid = int(helper.stdout.strip())
 
     ctypes, kernel32 = _kernel32()
@@ -634,13 +684,13 @@ def run_windows_controls(build_dir: Path, root: Path,
          lambda: control_squatter_pipe(broker, root / "pipe", timeout)),
         ("squatter-token-wider-dacl",
          lambda: control_squatter_token(
-             broker, root / "token-dacl", timeout, EVERYONE_SDDL,
+             broker, root / "token-dacl", timeout, everyone_sddl(),
              VALID_TOKEN_TEXT.encode("ascii"),
              "only the current user can access",
              "squatter-token-wider-dacl")),
         ("stale-token-bad-content",
          lambda: control_squatter_token(
-             broker, root / "token-content", timeout, USER_ONLY_SDDL,
+             broker, root / "token-content", timeout, user_only_sddl(),
              b"not-a-token\n", "exactly 64 hexadecimal",
              "stale-token-bad-content")),
         ("wider-dacl-session-dir",
