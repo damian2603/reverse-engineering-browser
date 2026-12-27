@@ -29,12 +29,12 @@ impl Removed {
 /// include/reb/recording_format.hpp).
 pub const LOCK_NAME: &str = "recorder.lock";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn refuse(message: String) -> Error {
     Error::conflict(message).with_code(Code::StateConflict)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unreadable(error: std::io::Error) -> Error {
     Error::new(
         500,
@@ -145,7 +145,15 @@ fn survey(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_clear;
+
+#[cfg(windows)]
+pub fn clear(directory: &Path) -> Result<Option<Removed>> {
+    windows_clear::clear(directory)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn clear(_directory: &Path) -> Result<Option<Removed>> {
     Err(
         Error::new(503, "Safe recording clear is unsupported on this platform")
