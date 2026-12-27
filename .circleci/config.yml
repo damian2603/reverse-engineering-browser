@@ -288,30 +288,8 @@ commands:
             corepack --version
             corepack pnpm --version
 
-jobs:
-  brave-probe:
-    executor: windows-brave
+  brave-init:
     steps:
-      - checkout
-      - prepare-checkout
-      - environment-report
-      - run:
-          name: Probe verdict
-          command: |
-            Write-Host "Probe only: no Brave checkout was downloaded and no build ran."
-            Write-Host "Build job cleans image bloat and installs Node 24 first; approve the hold to start."
-            Write-Host "approve the hold job in this workflow to start the full build."
-
-  brave-build:
-    executor: windows-brave
-    steps:
-      - checkout
-      - prepare-checkout
-      - cleanup-image
-      - install-node24
-      - environment-report:
-          require-disk: true
-
       # Windows equivalent of scripts/bootstrap-brave.sh --init:
       # pinned brave-core at browser/worktree/src/brave, depot_tools pin and
       # lean_sync in .env, init patches, then Brave's own pnpm init fetching
@@ -464,6 +442,9 @@ jobs:
               }
             } finally { Pop-Location }
 
+
+  brave-sync-step:
+    steps:
       # Ordered patch stacks + overlay, cross-platform port of
       # sync-browser-integration.sh. Dry-run plan first, then apply with a
       # receipt so the run records exactly what was synchronized.
@@ -478,6 +459,9 @@ jobs:
             python scripts/brave_sync.py --apply --receipt build\circleci-brave-sync-receipt.json
             if ($LASTEXITCODE -ne 0) { throw 'brave_sync --apply failed; a rerun resumes from the applied patch prefix' }
 
+
+  brave-prepare:
+    steps:
       # Brave's prepare stage (touch chromium_src overrides, branding
       # copies) - but note pinned brave-core v1.99.57 build.ts returns
       # right after branding when --prepare_only is set, BEFORE gn gen,
@@ -530,6 +514,34 @@ jobs:
             New-Item -ItemType Directory -Force -Path build | Out-Null
             Set-Content -Path build\out-dir.txt -Value $outDir
 
+
+jobs:
+  brave-probe:
+    executor: windows-brave
+    steps:
+      - checkout
+      - prepare-checkout
+      - environment-report
+      - run:
+          name: Probe verdict
+          command: |
+            Write-Host "Probe only: no Brave checkout was downloaded and no build ran."
+            Write-Host "Build job cleans image bloat and installs Node 24 first; approve the hold to start."
+            Write-Host "approve the hold job in this workflow to start the full build."
+
+  brave-build:
+    executor: windows-brave
+    steps:
+      - checkout
+      - prepare-checkout
+      - cleanup-image
+      - install-node24
+      - environment-report:
+          require-disk: true
+
+      - brave-init
+      - brave-sync-step
+      - brave-prepare
       # Full component build through Brave's own build command (apply
       # patches check, gn gen with the prepared args, autoninja with the
       # default brave target) - mirroring brave-toolchain.sh build on
@@ -651,6 +663,139 @@ jobs:
           destination: logs/circleci-brave-sync-receipt.json
           when: always
 
+  brave-stage0:
+    executor: windows-brave
+    retention:
+      caches: 1d
+    steps:
+      - checkout
+      - prepare-checkout
+      - cleanup-image
+      - install-node24
+      - environment-report:
+          require-disk: true
+      - brave-init
+      - brave-sync-step
+      - brave-prepare
+      - run:
+          name: Stage0 manifest and tree measurement
+          no_output_timeout: 30m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $started = Get-Date
+            $tree = 'browser\worktree'
+            $robo = robocopy $tree $tree /L /E /BYTES /NFL /NDL /NJH /NP /R:0 /W:0
+            $bytesLine = $robo | Select-String 'Bytes\s*:'
+            Write-Host "robocopy summary: $($robo | Select-Object -Last 6)"
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $manifest = [ordered]@{
+              stage = 0
+              created_utc = (Get-Date).ToUniversalTime().ToString('o')
+              vs_path = (& $vswhere -latest -products * -property installationPath)
+              vs_version = (& $vswhere -latest -products * -property installationVersion)
+              sdks = @(Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
+              brave_rev = (Get-Content 'browser\config\brave-core.rev' -Raw).Trim()
+              depot_rev = (Get-Content 'browser\config\depot_tools.rev' -Raw).Trim()
+              args_gn_sha256 = (Get-FileHash 'browser\worktree\src\out\Component\args.gn' -Algorithm SHA256).Hash
+              free_gib = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+              cargo_home_exists = (Test-Path "$env:USERPROFILE\.cargo")
+              pnpm_store_exists = (Test-Path "$env:LOCALAPPDATA\pnpm\store")
+            }
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            $manifest | ConvertTo-Json | Set-Content build\stage-manifest.json
+            Get-Content build\stage-manifest.json | ForEach-Object { Write-Host $_ }
+            Write-Host ("manifest+measure seconds: {0}" -f [math]::Round(((Get-Date)-$started).TotalSeconds))
+      - save_cache:
+          key: reb-brave-stage0-v1-{{ epoch }}
+          paths:
+            - browser/worktree
+            - build
+      - run:
+          name: Stage0 verdict
+          command: |
+            Write-Host "Stage0 cache saved; restore measurement job follows in this workflow."
+            Get-PSDrive C | Format-Table Name, @{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}
+      - store_artifacts:
+          path: build/stage-manifest.json
+          destination: logs/stage-manifest.json
+          when: always
+
+  brave-restore-measure:
+    executor: windows-brave
+    steps:
+      - checkout
+      - prepare-checkout
+      - cleanup-image
+      - install-node24
+      - restore_cache:
+          keys:
+            - reb-brave-stage0-v1-
+      - run:
+          name: Restore verification and tree measurement
+          no_output_timeout: 30m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            if (-not (Test-Path 'build\stage-manifest.json')) { throw 'stage manifest missing after restore_cache (cache miss?)' }
+            if (-not (Test-Path 'browser\worktree\src\brave\package.json')) { throw 'brave tree missing after restore_cache' }
+            Get-Content build\stage-manifest.json | ForEach-Object { Write-Host $_ }
+            $hash = (Get-FileHash 'browser\worktree\src\out\Component\args.gn' -Algorithm SHA256).Hash
+            $manifest = Get-Content build\stage-manifest.json -Raw | ConvertFrom-Json
+            if ($hash -ne $manifest.args_gn_sha256) { throw "args.gn hash mismatch after restore: $hash" }
+            Write-Host 'args.gn hash matches manifest'
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            Write-Host "VS now: $(& $vswhere -latest -products * -property installationPath) $(& $vswhere -latest -products * -property installationVersion)"
+            $started = Get-Date
+            $robo = robocopy 'browser\worktree' 'browser\worktree' /L /E /BYTES /NFL /NDL /NJH /NP /R:0 /W:0
+            Write-Host "robocopy summary: $($robo | Select-Object -Last 6)"
+            Write-Host ("measure seconds: {0}" -f [math]::Round(((Get-Date)-$started).TotalSeconds))
+            Write-Host ("Free GiB: {0}" -f [math]::Round((Get-PSDrive C).Free / 1GB, 1))
+      - run:
+          name: GN gen slice and ninja dry-run after restore
+          no_output_timeout: 30m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
+            $env:DEPOT_TOOLS_UPDATE = '0'
+            $env:SISO_LIMITS = 'local=4'
+            $root = (Get-Location).Path
+            $braveDir = Join-Path $root 'browser\worktree\src\brave'
+            $started = Get-Date
+            Push-Location $braveDir
+            try {
+              $build = Start-Process -FilePath $env:ComSpec `
+                -ArgumentList @('/c', 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0') `
+                -NoNewWindow -PassThru -RedirectStandardOutput "$root\restore-build.log" -RedirectStandardError "$root\restore-build.err.log"
+              $null = $build.Handle
+              while (-not $build.HasExited -and ((Get-Date)-$started).TotalMinutes -lt 6) {
+                Start-Sleep -Seconds 30
+                Write-Host ("[slice] {0} min elapsed" -f [math]::Round(((Get-Date)-$started).TotalMinutes,1))
+              }
+              if (-not $build.HasExited) {
+                Write-Host 'Stopping build slice after 6 minutes (measurement only)'
+                taskkill /PID $build.Id /T /F | Out-Null
+                $build.WaitForExit()
+              } else {
+                Write-Host "build slice exited early with code $($build.ExitCode)"
+              }
+            } finally { Pop-Location }
+            Get-Content "$root\restore-build.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            $ninja = 'browser\worktree\src\third_party\ninja\ninja.exe'
+            if (-not (Test-Path $ninja)) { $ninja = (Get-ChildItem 'browser\worktree\src\third_party' -Recurse -Filter ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
+            Write-Host "ninja: $ninja"
+            if (-not (Test-Path 'browser\worktree\src\out\Component\build.ninja')) { throw 'build.ninja missing after gn slice' }
+            $dry = & $ninja -C 'browser\worktree\src\out\Component' -n brave 2>&1
+            Write-Host "ninja dry-run remaining actions: $($dry.Count)"
+            $dry | Select-Object -First 5 | ForEach-Object { Write-Host $_ }
+            $dry | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+      - store_artifacts:
+          path: restore-build.log
+          destination: logs/restore-build.log
+          when: always
+      - store_artifacts:
+          path: restore-build.err.log
+          destination: logs/restore-build.err.log
+          when: always
+
 workflows:
   brave-windows:
     jobs:
@@ -662,3 +807,16 @@ workflows:
       - brave-build:
           requires:
             - hold-for-build
+  brave-staged:
+    jobs:
+      - brave-probe
+      - hold-for-staged:
+          type: approval
+          requires:
+            - brave-probe
+      - brave-stage0:
+          requires:
+            - hold-for-staged
+      - brave-restore-measure:
+          requires:
+            - brave-stage0
