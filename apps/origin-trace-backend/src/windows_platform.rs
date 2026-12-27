@@ -73,7 +73,7 @@ use windows_sys::Win32::{
         Pipes::CreatePipe,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
             DeleteProcThreadAttributeList, EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT,
             GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
             InitializeProcThreadAttributeList, OpenEventW, OpenProcess, OpenProcessToken,
@@ -1674,9 +1674,14 @@ pub(crate) fn spawn_contained_worker(
             std::ptr::null(),
             std::ptr::null(),
             TRUE,
+            // DETACHED_PROCESS, not CREATE_NO_WINDOW: with child-process
+            // creation restricted, the conhost child a new console needs
+            // cannot start and the worker dies with STATUS_DLL_INIT_FAILED
+            // (0xC0000142, observed in CI). The worker's stdio are pipes;
+            // it needs no console at all.
             CREATE_SUSPENDED
                 | EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_NO_WINDOW
+                | DETACHED_PROCESS
                 | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
             cwd_wide
