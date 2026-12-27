@@ -551,8 +551,12 @@ jobs:
             try {
               # corepack is a .cmd shim; Start-Process cannot exec it
               # directly, so launch through cmd.exe (same as init).
+              # No '--' separator: through cmd.exe pnpm forwarded it
+              # literally to build.ts (job 9: "too many arguments.
+              # Expected 1 argument but got 9"); pnpm passes args after
+              # the script name directly, as the init step already does.
               $build = Start-Process -FilePath $env:ComSpec `
-                -ArgumentList @('/c', 'corepack pnpm run build -- Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0') `
+                -ArgumentList @('/c', 'corepack pnpm run build Component --target_os=win --target_arch=x64 --gn symbol_level:0 --gn blink_symbol_level:0 --gn v8_symbol_level:0') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
               # Cache the handle so ExitCode is populated (same
               # Start-Process -NoNewWindow bug as the init step).
