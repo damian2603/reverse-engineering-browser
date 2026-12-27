@@ -1,12 +1,16 @@
 # CircleCI: manual Windows Brave build (free plan, windows.medium).
 #
-# Nothing here runs on push. Both workflows are gated by pipeline
-# parameters that default to false, so an ordinary push creates a pipeline
-# with no jobs and spends no credits. Trigger manually from the CircleCI
-# UI (Trigger Pipeline) and set exactly one parameter to true:
+# Trigger manually from the CircleCI UI (Trigger Pipeline) or by pushing a
+# tag. The single workflow runs the quick environment/pin probe first
+# (minutes), then waits on an approval hold; the full Brave build (hours)
+# starts only after a human approves the hold in the UI. To run the probe
+# only, trigger and simply never approve (or cancel) the hold - it spends
+# no credits while waiting.
 #
-#   run_brave_probe=true   quick environment/pin probe (minutes)
-#   run_brave_build=true   probe -> approval hold -> full Brave build (hours)
+# Pipeline parameters are deliberately not used: this project's compiler
+# rejected them ("Config does not take a pipeline parameter named
+# run_brave_probe") even though they were declared at the top level per
+# the CircleCI 2.1 docs, so gating is the approval hold instead.
 #
 # windows.medium is 4 vCPU / 16 GB RAM / 200 GB disk, the largest Windows
 # class on the Free plan and the only one whose disk fits a Brave
@@ -22,14 +26,6 @@
 # run is the environment proof, the first build run is the toolchain proof.
 
 version: 2.1
-
-parameters:
-  run_brave_probe:
-    type: boolean
-    default: false
-  run_brave_build:
-    type: boolean
-    default: false
 
 executors:
   windows-brave:
@@ -100,7 +96,7 @@ jobs:
           command: |
             Write-Host "Probe only: no Brave checkout was downloaded and no build ran."
             Write-Host "If disk >= 150 GiB, Node >= 24.16 and VS2022 are reported above,"
-            Write-Host "trigger again with run_brave_build=true and approve the hold job."
+            Write-Host "approve the hold job in this workflow to start the full build."
 
   brave-build:
     executor: windows-brave
@@ -282,13 +278,7 @@ jobs:
           destination: logs/brave-build.log
 
 workflows:
-  brave-probe:
-    when: << pipeline.parameters.run_brave_probe >>
-    jobs:
-      - brave-probe
-
-  brave-build:
-    when: << pipeline.parameters.run_brave_build >>
+  brave-windows:
     jobs:
       - brave-probe
       - hold-for-build:

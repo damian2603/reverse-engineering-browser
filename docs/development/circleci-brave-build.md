@@ -16,10 +16,13 @@ i **200 GB dysku**. Windows medium kosztuje 40 kredytów/minutę, czyli
 kredytów; po wyczerpaniu limitu joby po prostu nie wystartują do
 następnego okresu rozliczeniowego.
 
-Config (`.circleci/config.yml`) **nie uruchamia się sam na push** — oba
-workflow są zamknięte parametrami pipeline'a o domyślnej wartości
-`false`, więc zwykły push tworzy pipeline bez jobów i nie zużywa
-kredytów.
+Config (`.circleci/config.yml`) ma jeden workflow: probe → approval
+hold → build. Odpalasz go ręcznie (Trigger Pipeline) albo pushem taga;
+build rusza dopiero po Twoim **Approve** na holdzie, więc kredyty na
+pełny build nie pójdą bez Twojej decyzji. (Parametry pipeline'a
+`run_brave_probe`/`run_brave_build` zostały usunięte: kompilator tego
+projektu odrzucał je błędem „Config does not take a pipeline parameter
+named run_brave_probe”, mimo deklaracji zgodnej z dokumentacją 2.1.)
 
 ## Co kliknąć — pierwszy raz (podpięcie repo)
 
@@ -35,8 +38,8 @@ kredytów.
    Nie wybieraj generowania przykładowego configa — nadpisałby nasz.
 5. Jeśli zapyta o branch do pierwszego pipeline'a, wybierz
    **`windows-port-jaga`**.
-6. Pierwszy pipeline po podpięciu może powstać sam z pusha. To normalne:
-   bez parametrów nie wystartuje żaden job i nie pójdą kredyty.
+6. Trigger projektu ustaw na **Tag pushes**, żeby zwykłe pushe nie
+   odpalały pipeline'a.
 
 ## Co kliknąć — probe (najpierw to, kilka minut)
 
@@ -47,10 +50,10 @@ git/node/python, Visual Studio, piny i rozmiary stosów patchy.
    **Pipelines**.
 2. Kliknij **Trigger Pipeline** (zwykle w prawym górnym rogu).
 3. Wybierz branch **`windows-port-jaga`**.
-4. Dodaj parametr pipeline'a: nazwa **`run_brave_probe`**, typ
-   **boolean**, wartość **`true`**. Parametr `run_brave_build` zostaw
-   `false` (ustawiaj tylko jeden z nich na `true`).
-5. Kliknij **Trigger Pipeline**.
+4. Nie dodawaj żadnych parametrów (jeśli UI podpowiada stare
+   `run_brave_probe`/`run_brave_build`, usuń te wiersze koszem).
+5. Kliknij **Run pipeline**. Wystartuje job probe, a po nim pipeline
+   zatrzyma się na holdzie — nie aprobuj go, jeśli chcesz tylko probe.
 6. Otwórz job **brave-probe** i przeczytaj krok **Environment report**:
    wolne miejsce na C: powinno być ≥ 150 GiB, Node ≥ 24.16 < 25,
    Visual Studio 2022 wykryte przez vswhere, piny wypisane bez błędu.
@@ -59,9 +62,8 @@ git/node/python, Visual Studio, piny i rozmiary stosów patchy.
 
 ## Co kliknąć — pełny build (godziny)
 
-1. **Pipelines → Trigger Pipeline**, branch **`windows-port-jaga`**.
-2. Parametr **`run_brave_build`** = **`true`** (probe zostaw `false`;
-   workflow builda i tak zaczyna od joba probe).
+1. **Pipelines → Trigger Pipeline**, branch **`windows-port-jaga`**,
+   bez parametrów (workflow i tak zaczyna od joba probe).
 3. Po zielonym probe pipeline zatrzyma się na jobie
    **hold-for-build** — to celowy bezpiecznik przed wydaniem kredytów.
    Kliknij ten job i **Approve**, żeby ruszył właściwy build.
