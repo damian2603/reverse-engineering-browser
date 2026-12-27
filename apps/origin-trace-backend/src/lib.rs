@@ -40,6 +40,7 @@ mod js_dispatch_quiet;
 mod js_invocation;
 mod js_invocation_sites;
 mod list_page;
+mod local_pipe;
 pub mod live_wasm;
 mod lone_surrogates;
 mod native_console;
