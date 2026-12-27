@@ -8,6 +8,8 @@ name: Windows Rust backend
 on:
   push:
     branches:
+      - main
+      - windows-port-jaga
       - windows-port-gemini
     paths:
       - ".github/workflows/windows-rust-backend.yml"

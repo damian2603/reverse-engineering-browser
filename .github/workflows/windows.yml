@@ -1,10 +1,11 @@
 name: Windows
 
 # The native Windows route for the standalone C++ core and services:
-# CMake + MSVC build, the portable C++ tests, and an end-to-end run of the
-# broker and artifact receiver over named pipes. The full product (Rust
-# backend, Origin Trace host, instrumented Brave) is not ported yet, so
-# this workflow proves only the boundary
+# CMake + MSVC build, the portable C++ tests, an end-to-end run of the
+# broker and artifact receiver over named pipes, and the launcher smoke
+# test. The Origin Trace Rust backend is ported and merged (verified by
+# .github/workflows/windows-rust-backend.yml); the instrumented Brave
+# build is not yet verified here. This workflow proves the boundary
 # docs/development/windows-linux-build.md describes. Path filters keep it
 # off diffs that cannot affect that boundary; the file lists itself so a
 # workflow edit is always exercised.
@@ -17,17 +18,27 @@ on:
     paths:
       - ".github/workflows/windows.yml"
       - "CMakeLists.txt"
+      - "apps/native-console/**"
       - "apps/reb-artifact-producer/**"
       - "apps/reb-decoder/**"
       - "apps/reb-event-producer/**"
+      - "apps/reb-recording-verify/**"
+      - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_console_io.cc"
+      - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_local_ipc_name.h"
+      - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_recording_protocol.h"
+      - "browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_recording_ring.h"
       - "docs/development/windows-linux-build.md"
       - "include/reb/**"
+      - "scripts/windows/**"
       - "services/artifact-receiver/**"
       - "services/event-broker/**"
+      - "services/recorder/**"
       - "services/*.hpp"
       - "src/capture/**"
       - "src/evidence/**"
+      - "src/recording/**"
       - "src/transport/**"
+      - "tests/*_support.hpp"
       - "tests/*_test.cpp"
       - "tests/windows_e2e.py"
   workflow_dispatch:
@@ -61,3 +72,6 @@ jobs:
 
       - name: Run the broker and artifact receiver end to end
         run: python tests/windows_e2e.py build-windows/Release
+
+      - name: Run the Windows launcher smoke test
+        run: python scripts/windows/test_launcher_smoke.py build-windows/Release
