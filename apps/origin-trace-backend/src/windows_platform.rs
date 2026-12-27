@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
@@ -31,12 +31,16 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
         AclSizeInformation, AddAccessAllowedAce, AddAce,
         Authorization::{
-            GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            ConvertSidToStringSidW, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+            SetNamedSecurityInfoW,
         },
         Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
         DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsWellKnownSid,
-        Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
+        Isolation::{
+            CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+            GetAppContainerFolderPath,
+        },
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
         SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
         TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
@@ -65,6 +69,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
             JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
         },
+        Com::CoTaskMemFree,
         Pipes::CreatePipe,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
         Threading::{
@@ -1301,7 +1306,7 @@ fn build_command_line(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<Vec
 }
 
 /// A JS worker spawned inside the `reb.js-worker.v1` AppContainer with zero
-/// capabilities, a three-pipe handle whitelist, a `SystemRoot`-only environment, and a
+/// capabilities, a three-pipe handle whitelist, a profile-folder-only environment, and a
 /// fail-closed Job Object assigned before the worker was resumed. Dropping
 /// it terminates the job, so a dropped future cannot leave a worker behind.
 /// Wired into `worker::run` by the next sandbox slice; until then only the
@@ -1408,9 +1413,84 @@ fn close_handle(handle: HANDLE) {
     }
 }
 
+
+/// The AppContainer profile folder (`...\Packages\reb.js-worker.v1\AC`),
+/// used for the worker's `LOCALAPPDATA`/`TEMP`/`TMP`. An explicit
+/// environment block without `LOCALAPPDATA` makes `CreateProcessW` fail
+/// with `ERROR_ENVVAR_NOT_FOUND` (203), observed in CI with both an empty
+/// block and a `SystemRoot`-only block.
+fn js_worker_folder(sid: PSID) -> io::Result<std::ffi::OsString> {
+    let mut sid_string: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is valid; `sid_string` is an out pointer freed with
+    // `LocalFree` below.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut folder: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid_string` is a NUL-terminated SID string; `folder` is an
+    // out pointer freed with `CoTaskMemFree` below.
+    let hr = unsafe { GetAppContainerFolderPath(sid_string, &mut folder) };
+    // SAFETY: allocated by `ConvertSidToStringSidW`.
+    unsafe {
+        LocalFree(sid_string.cast());
+    }
+    if hr != 0 || folder.is_null() {
+        return Err(hresult_error("GetAppContainerFolderPath", hr));
+    }
+    // SAFETY: `folder` is a NUL-terminated wide string until freed below.
+    let text = unsafe {
+        let mut len = 0usize;
+        while *folder.add(len) != 0 {
+            len += 1;
+        }
+        std::ffi::OsString::from_wide(std::slice::from_raw_parts(folder, len))
+    };
+    // SAFETY: allocated by `GetAppContainerFolderPath`.
+    unsafe {
+        CoTaskMemFree(folder.cast());
+    }
+    Ok(text)
+}
+
+/// The worker environment block: exactly `LOCALAPPDATA`, `SystemRoot`,
+/// `TEMP`, and `TMP` (sorted, double-NUL terminated). The profile-folder
+/// values are the ones Windows itself sets for an AppContainer; nothing
+/// from the parent environment is inherited.
+fn js_worker_environment(sid: PSID) -> io::Result<Vec<u16>> {
+    let folder = js_worker_folder(sid)?;
+    let temp = {
+        let mut value = folder.clone();
+        value.push(r"\Temp");
+        value
+    };
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let mut block = Vec::new();
+    for (name, value) in [
+        ("LOCALAPPDATA", &folder),
+        ("SystemRoot", &system_root),
+        ("TEMP", &temp),
+        ("TMP", &temp),
+    ] {
+        if value.encode_wide().any(|unit| unit == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker environment contains an interior NUL unit",
+            ));
+        }
+        block.extend(OsStr::new(name).encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
 /// Spawns `exe` as a contained JS worker: AppContainer profile
 /// `reb.js-worker.v1` with zero capabilities, exactly its three pipes
-/// inherited, `SystemRoot`-only environment, child-process creation restricted, and a
+/// inherited, profile-folder-only environment, child-process creation restricted, and a
 /// Job Object (kill-on-close, one active process, UI restrictions, plus the
 /// optional memory / CPU-time backstops) assigned while the worker is still
 /// suspended. Every step is fail-closed: any error terminates the suspended
@@ -1565,29 +1645,18 @@ pub(crate) fn spawn_contained_worker(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .and_then(|parent| wide_null(parent.as_os_str()).ok());
-    // Environment: exactly `SystemRoot`, which AppContainer process
-    // creation requires (an empty block fails with ERROR_ENVVAR_NOT_FOUND,
-    // observed in CI); nothing else is inherited. Double-NUL terminated.
-    let system_root = std::env::var_os("SystemRoot")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-    let mut environment: Vec<u16> = OsStr::new("SystemRoot=")
-        .encode_wide()
-        .chain(system_root.encode_wide())
-        .collect();
-    if environment.contains(&0) {
-        // SAFETY: the list was successfully initialized above.
-        unsafe {
-            DeleteProcThreadAttributeList(attribute_list);
+    let environment = match js_worker_environment(profile.0) {
+        Ok(block) => block,
+        Err(error) => {
+            // SAFETY: the list was successfully initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+            cleanup_pipes(&child_handles);
+            cleanup_pipes(&parent_handles);
+            return Err(error);
         }
-        cleanup_pipes(&child_handles);
-        cleanup_pipes(&parent_handles);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SystemRoot contains an interior NUL unit",
-        ));
-    }
-    environment.extend_from_slice(&[0, 0]);
+    };
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1925,7 +1994,7 @@ mod tests {
     /// Runs only inside the contained worker spawned by
     /// `contained_worker_passes_verification_and_capabilities_proof`.
     /// Asserts the Windows equivalents of the POSIX `capabilities` fault:
-    /// containment verification passes, the environment is exactly `SystemRoot`, loopback
+    /// containment verification passes, the environment is exactly the profile set, loopback
     /// TCP is denied, a user-profile file cannot be opened, and no child
     /// process can be created.
     #[test]
@@ -1933,13 +2002,13 @@ mod tests {
     fn contained_child_probe() {
         use std::io::Read as _;
         verify_js_worker_containment().unwrap();
-        let environment: Vec<_> = std::env::vars_os().collect();
+        let mut names: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+        names.sort();
         assert_eq!(
-            environment.len(),
-            1,
-            "contained worker environment must hold only SystemRoot: {environment:?}"
+            names,
+            ["LOCALAPPDATA", "SystemRoot", "TEMP", "TMP"],
+            "contained worker environment must hold only the profile set"
         );
-        assert_eq!(environment[0].0, "SystemRoot");
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
         let private_file = input.trim();
