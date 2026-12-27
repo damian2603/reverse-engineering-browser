@@ -317,6 +317,16 @@ def current_user_sid() -> str:
 
     _, kernel32 = _kernel32()
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    # Without these, ctypes truncates the (HANDLE)-1 pseudo-handle to a
+    # 32-bit int and OpenProcessToken answers ERROR_INVALID_HANDLE.
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    advapi32.OpenProcessToken.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD)]
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
             kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
