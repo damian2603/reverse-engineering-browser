@@ -5,11 +5,6 @@
 
 #include "brave/components/reverse_engineering_browser/browser/native_debugger_pause_host.h"
 
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,15 +17,14 @@
 
 #include "base/command_line.h"
 #include "base/files/file_path.h"
-#include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/memory/raw_ref.h"
 #include "base/no_destructor.h"
-#include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
@@ -47,6 +41,7 @@
 #include "brave/components/reverse_engineering_browser/common/native_debugger_pause.h"
 #include "brave/components/reverse_engineering_browser/common/native_debugger_pause.mojom.h"
 #include "brave/components/reverse_engineering_browser/common/native_debugger_pause_reply.h"
+#include "brave/components/reverse_engineering_browser/common/native_local_ipc_server.h"
 #include "brave/components/reverse_engineering_browser/common/native_page_close_hook.h"
 #include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
@@ -68,7 +63,16 @@ namespace {
 using Deadline = std::chrono::steady_clock::time_point;
 
 std::string SocketPath() {
+#if BUILDFLAG(IS_WIN)
+  // The path is hashed into the pipe name, so it must arrive whole: the
+  // ASCII reading would mangle a non-ASCII session directory into a name
+  // the backend never derives, and the endpoint would fail closed.
+  return base::WideToUTF8(base::CommandLine::ForCurrentProcess()
+                              ->GetSwitchValuePath(kNativeDebuggerPauseSwitch)
+                              .value());
+#else
   return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(kNativeDebuggerPauseSwitch);
+#endif
 }
 
 // The state of a browser with nothing authorized, and of one whose
@@ -619,32 +623,15 @@ class Host : public mojom::NativeDebuggerPauseObserver {
   base::OneShotTimer leave_timer_;
 };
 
-// The same check the backend makes from its side, with the same platform
-// split: Linux reads SO_PEERCRED, Apple reads getpeereid, and anything else
-// refuses rather than guessing who connected.
-bool SameUser(const int socket) {
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
-  ucred credentials = {};
-  socklen_t length = sizeof(credentials);
-  return getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
-         credentials.uid == getuid();
-#elif BUILDFLAG(IS_APPLE)
-  uid_t uid = 0;
-  gid_t gid = 0;
-  return getpeereid(socket, &uid, &gid) == 0 && uid == getuid();
-#else
-  return false;
-#endif
-}
-
 // One request, from the moment its connection was accepted to its reply. The
 // deadlines are stamped at that moment, whenever its turn comes: a command that
 // waited would otherwise have a full two seconds from its turn, while the client
 // gave up long before.
 struct Request {
-  explicit Request(base::ScopedFD accepted) : connection(std::move(accepted)) {}
+  explicit Request(NativeLocalIpcServerConnection accepted)
+      : connection(std::move(accepted)) {}
 
-  base::ScopedFD connection;
+  NativeLocalIpcServerConnection connection;
   Deadline deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(kNativeDebuggerPauseReplyMs);
   base::TimeTicks execute_before =
@@ -654,24 +641,25 @@ struct Request {
   std::string command;
 };
 
-// False for one that asks for nothing, which has its answer already.
+// False for one that asks for nothing, which has its answer already. The
+// peer was proved to run as the current user when the connection was
+// accepted, before this first command byte is read; no token or hello
+// precedes it on either platform.
 bool ReadRequest(Request& request) {
-  const int connection = request.connection.get();
   NativeDebuggerPauseRequest& header = request.header;
-  if (!SameUser(connection) ||
-      !NativeConsoleRead(connection, NativeConsoleBytes(header), request.deadline) ||
+  if (!request.connection.ReadExact(NativeConsoleBytes(header), request.deadline) ||
       !IsValidNativeDebuggerPauseRequest(header)) {
     NativeDebuggerPauseReply refused;
     refused.request_id = header.request_id != 0 ? header.request_id : 1;
     refused.status = NativeDebuggerPauseStatus::kMalformed;
     static_cast<void>(
-        NativeConsoleWrite(connection, NativeConsoleBytes(refused), request.deadline));
+        request.connection.WriteExact(NativeConsoleBytes(refused), request.deadline));
     return false;
   }
   request.command.resize(header.payload_size);
   return header.payload_size == 0 ||
-         NativeConsoleRead(connection, std::as_writable_bytes(std::span(request.command)),
-                           request.deadline);
+         request.connection.ReadExact(
+             std::as_writable_bytes(std::span(request.command)), request.deadline);
 }
 
 void ServeRequest(Request request) {
@@ -699,10 +687,9 @@ void ServeRequest(Request request) {
   if (reply->payload.size() > kNativeDebuggerPauseReplyLimit) {
     return;
   }
-  const int connection = request.connection.get();
-  if (NativeConsoleWrite(connection, NativeConsoleBytes(reply->header), request.deadline)) {
-    static_cast<void>(
-        NativeConsoleWrite(connection, std::as_bytes(std::span(reply->payload)), request.deadline));
+  if (request.connection.WriteExact(NativeConsoleBytes(reply->header), request.deadline)) {
+    static_cast<void>(request.connection.WriteExact(std::as_bytes(std::span(reply->payload)),
+                                                    request.deadline));
   }
 }
 
@@ -710,7 +697,7 @@ void ServeRequest(Request request) {
 // connection past that is closed with nothing of it read.
 constexpr int kMostRequests = 32;
 
-void Listen(base::ScopedFD listener) {
+void Listen(NativeLocalIpcServer listener) {
   base::PlatformThread::SetName("reb-native-debugger");
   static constexpr base::TaskTraits kWaits = {base::MayBlock(), base::WithBaseSyncPrimitives(),
                                               base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN};
@@ -719,10 +706,19 @@ void Listen(base::ScopedFD listener) {
   const auto commands = base::ThreadPool::CreateSequencedTaskRunner(kWaits);
   static std::atomic<int> waiting{0};
   while (true) {
-    Request request(base::ScopedFD(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr))));
-    if (!request.connection.is_valid()) {
+    // AcceptVerified proves the peer runs as the current user before the
+    // connection is handed over: on Windows by client-process token SID
+    // over the first-instance user-only pipe, on POSIX by peer credential
+    // over the 0600 socket. A refused peer was dropped having received
+    // nothing, and nothing of its command was read.
+    NativeLocalIpcAcceptResult accepted = listener.AcceptVerified();
+    if (accepted.status == NativeLocalIpcAcceptStatus::kListenerFailed) {
       return;
     }
+    if (accepted.status == NativeLocalIpcAcceptStatus::kRefusedPeer) {
+      continue;
+    }
+    Request request(std::move(accepted.connection));
     if (waiting.load() >= kMostRequests || !ReadRequest(request)) {
       continue;
     }
@@ -746,8 +742,7 @@ void Listen(base::ScopedFD listener) {
 }  // namespace
 
 bool IsNativeDebuggerPauseEnabled() {
-  const std::string path = SocketPath();
-  return !path.empty() && path.size() + 1 < sizeof(sockaddr_un::sun_path);
+  return NativeLocalIpcServerPathIsUsable(SocketPath());
 }
 
 void StartNativeDebuggerPauseHost() {
@@ -763,35 +758,13 @@ void StartNativeDebuggerPauseHost() {
     static_cast<void>(
         Host::Get().LetGo(content::FrameTreeNodeId(frame_tree_node_id), base::DoNothing()));
   });
-  const std::string path = SocketPath();
-  // Only a socket this user already owns is replaced. The switch names a
-  // path; it does not license deleting whatever is there.
-  struct stat existing = {};
-  if (lstat(path.c_str(), &existing) == 0) {
-    if (!S_ISSOCK(existing.st_mode) || existing.st_uid != geteuid()) {
-      return;
-    }
-    if (unlink(path.c_str()) != 0) {
-      return;
-    }
-  }
-  base::ScopedFD listener(socket(AF_UNIX, SOCK_STREAM, 0));
-  if (!listener.is_valid()) {
-    return;
-  }
-  sockaddr_un address{};
-  address.sun_family = AF_UNIX;
-  std::copy(path.begin(), path.end(), address.sun_path);
-  if (bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-      listen(listener.get(), kMostRequests) != 0) {
-    return;
-  }
-  // User-only, set on the socket itself rather than by changing this
-  // process's umask while its other threads are running. The directory the
-  // switch names is the backend's own, created 0700, so no other user can
-  // reach the socket in between; the backend then refuses a socket that is
-  // not 0600.
-  if (chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0) {
+  // The endpoint itself: on Windows the first-instance user-only pipe
+  // named by PipeNameForPath(path), which a squatter holding the name
+  // makes refuse to start; on POSIX the 0600 socket at the path. Either
+  // way nothing listens when it cannot be taken, and the backend reports
+  // the peer unavailable rather than meeting a stranger.
+  std::optional<NativeLocalIpcServer> listener = NativeLocalIpcServer::Listen(SocketPath());
+  if (!listener.has_value()) {
     return;
   }
   // A dedicated thread: this one blocks in accept for the whole session, so
@@ -799,7 +772,7 @@ void StartNativeDebuggerPauseHost() {
   base::ThreadPool::CreateSingleThreadTaskRunner({base::MayBlock(), base::WithBaseSyncPrimitives(),
                                                   base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
                                                  base::SingleThreadTaskRunnerThreadMode::DEDICATED)
-      ->PostTask(FROM_HERE, base::BindOnce(&Listen, std::move(listener)));
+      ->PostTask(FROM_HERE, base::BindOnce(&Listen, std::move(*listener)));
 }
 
 bool LetNativeDebuggerPageGo(const content::FrameTreeNodeId leaving, base::OnceClosure gone) {
