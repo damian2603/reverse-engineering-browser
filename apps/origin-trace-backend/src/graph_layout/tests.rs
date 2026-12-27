@@ -21,7 +21,7 @@ thread_local! {
 
 /// Test-only faults in the re-executed worker, after the first graph's
 /// reply so a test sees both a kept result and the missing ones. The fault
-/// travels in argv (`--reb-graph-test-fault=...`), which a contained
+/// travels in argv (`reb-graph-test-fault=...`), which a contained
 /// Windows worker receives; the Unix environment spelling is kept for the
 /// uncontained path.
 pub(super) fn fault() {
@@ -29,10 +29,8 @@ pub(super) fn fault() {
     if GRAPHS.fetch_add(1, Relaxed) == 0 {
         return;
     }
-    let argv_fault = std::env::args().find_map(|arg| {
-        arg.strip_prefix("--reb-graph-test-fault=")
-            .map(str::to_owned)
-    });
+    let argv_fault = std::env::args()
+        .find_map(|arg| arg.strip_prefix("reb-graph-test-fault=").map(str::to_owned));
     #[cfg(unix)]
     let argv_fault = argv_fault.or_else(|| std::env::var(FAULT_VARIABLE).ok());
     match argv_fault.as_deref() {

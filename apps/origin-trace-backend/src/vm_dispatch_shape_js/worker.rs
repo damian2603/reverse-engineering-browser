@@ -155,13 +155,13 @@ pub fn worker_entry_test(test_name: &str, mode: &str) {
 }
 
 /// The fault a test asked this worker to inject, from argv
-/// (`--reb-js-test-fault=...`): a contained Windows worker inherits no
+/// (`reb-js-test-fault=...`): a contained Windows worker inherits no
 /// environment to carry it. The Unix environment spelling is kept for
 /// the uncontained path.
 #[cfg(test)]
 fn test_fault() -> Option<String> {
-    let argv = std::env::args()
-        .find_map(|arg| arg.strip_prefix("--reb-js-test-fault=").map(str::to_owned));
+    let argv =
+        std::env::args().find_map(|arg| arg.strip_prefix("reb-js-test-fault=").map(str::to_owned));
     #[cfg(unix)]
     let argv = argv.or_else(|| std::env::var("REB_JS_TEST_FAULT").ok());
     argv
@@ -272,7 +272,7 @@ pub(crate) fn worker_command_for(
     #[cfg(test)]
     if let Some(fault) = WORKER_FAULT.get().filter(|fault| *fault != "capabilities") {
         args.push(std::ffi::OsString::from(format!(
-            "--reb-js-test-fault={fault}"
+            "reb-js-test-fault={fault}"
         )));
     }
     command.args(&args);

@@ -134,7 +134,7 @@ pub(crate) fn js_worker_job_limits(
     deadline: Option<std::time::Duration>,
 ) -> (Option<u64>, Option<i64>) {
     let ceiling = crate::js_worker_alloc::machine_ceiling();
-    let memory = (ceiling != u64::MAX).then(|| ceiling.saturating_add(1 << 30));
+    let memory = (ceiling != u64::MAX).then(|| ceiling.saturating_add(4 << 30));
     let cpu = deadline.map(|deadline| {
         i64::try_from(
             deadline
@@ -2144,7 +2144,7 @@ mod tests {
         let (memory, cpu) = js_worker_job_limits(Some(std::time::Duration::from_secs(300)));
         // Memory sits above the allocator ceiling so REBJSOOM refuses first.
         let ceiling = crate::js_worker_alloc::machine_ceiling();
-        assert_eq!(memory, (ceiling != u64::MAX).then(|| ceiling + (1 << 30)));
+        assert_eq!(memory, (ceiling != u64::MAX).then(|| ceiling + (4 << 30)));
         // CPU time is eight wall-clock deadlines in 100 ns units.
         assert_eq!(cpu, Some(300 * 8 * 10_000_000));
         let (_, cpu) = js_worker_job_limits(None);

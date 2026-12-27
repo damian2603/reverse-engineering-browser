@@ -130,11 +130,9 @@ fn start_worker() -> Option<StartedWorker> {
         // The fault travels in argv: a contained Windows worker inherits
         // no environment to carry it.
         launch.contained.args.push(std::ffi::OsString::from(format!(
-            "--reb-graph-test-fault={fault}"
+            "reb-graph-test-fault={fault}"
         )));
-        launch
-            .command
-            .arg(format!("--reb-graph-test-fault={fault}"));
+        launch.command.arg(format!("reb-graph-test-fault={fault}"));
     }
     #[cfg(windows)]
     {
