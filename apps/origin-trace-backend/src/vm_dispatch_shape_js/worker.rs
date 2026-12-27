@@ -260,6 +260,7 @@ pub(crate) fn worker_command_for(
             }
         }
     }
+    #[cfg_attr(not(test), allow(unused_mut))]
     let mut args: Vec<std::ffi::OsString> = if harness {
         ["--ignored", "--exact", test_name, "--nocapture"]
             .into_iter()

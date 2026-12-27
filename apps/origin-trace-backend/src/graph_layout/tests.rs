@@ -36,9 +36,9 @@ pub(super) fn fault() {
     #[cfg(unix)]
     let argv_fault = argv_fault.or_else(|| std::env::var(FAULT_VARIABLE).ok());
     match argv_fault.as_deref() {
-        Ok("hang") => std::thread::sleep(Duration::from_secs(600)),
-        Ok("crash") => std::process::abort(),
-        Ok("memory") => {
+        Some("hang") => std::thread::sleep(Duration::from_secs(600)),
+        Some("crash") => std::process::abort(),
+        Some("memory") => {
             MEMORY.store(0, Relaxed);
             std::thread::sleep(Duration::from_secs(600));
         }

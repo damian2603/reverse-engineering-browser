@@ -121,6 +121,7 @@ impl Finish {
 /// elsewhere the worker contains itself before reading input, in its own
 /// process group.
 fn start_worker() -> Option<StartedWorker> {
+    #[cfg_attr(not(test), allow(unused_mut))]
     let mut launch =
         crate::vm::dispatch_shape::javascript::worker_command_for(WORKER_FLAG, WORKER_TEST_NAME)
             .ok()?;
