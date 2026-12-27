@@ -209,28 +209,55 @@ function Get-VsPath {
   return $null
 }
 
+function Test-CaBundle([string]$Path) {
+  if (-not (Test-Path $Path)) { return $false }
+  $item = Get-Item $Path
+  if ($item.Length -lt 100KB) { return $false }
+  $count = [regex]::Matches([IO.File]::ReadAllText($Path),
+    '-----BEGIN CERTIFICATE-----').Count
+  Write-Log "CA bundle $Path : $($item.Length) bytes, $count certificates"
+  return ($count -gt 100)
+}
+
 function Set-SslCertEnv {
   # depot_tools vpython ships a bare CPython with no certifi and no
   # Windows-store integration, so install_extra_deps.py died with
   # CERTIFICATE_VERIFY_FAILED (unable to get local issuer) on the
-  # fresh WS2025 image (2026-12-27). Export the Windows root store
-  # to a PEM bundle and point OpenSSL-based clients at it; the env
-  # is inherited by pnpm -> sync.ts -> vpython children. Also try
-  # certifi from the installed Python as a second source.
-  $pem = Join-Path $WorkDir 'windows-roots.pem'
+  # fresh WS2025 image (2026-12-27). Exporting the Windows root
+  # store to windows-roots.pem was NOT enough (same failure on the
+  # rerun): the fresh image store is too thin. Primary source is
+  # now the Mozilla CA bundle from curl.se, validated by size and
+  # certificate count; Windows roots and certifi stay as fallbacks.
+  # Env is inherited by pnpm -> sync.ts -> vpython children.
+  $pem = Join-Path $WorkDir 'cacert.pem'
+  $tmp = "$pem.download"
   try {
-    $certs = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction Stop
-    $sb = [Text.StringBuilder]::new()
-    foreach ($c in $certs) {
-      [void]$sb.AppendLine('-----BEGIN CERTIFICATE-----')
-      [void]$sb.AppendLine([Convert]::ToBase64String($c.RawData,
-        [Base64FormattingOptions]::InsertLineBreaks))
-      [void]$sb.AppendLine('-----END CERTIFICATE-----')
+    Invoke-WebRequest -UseBasicParsing `
+      -Uri 'https://curl.se/ca/cacert.pem' -OutFile $tmp `
+      -ErrorAction Stop
+    if (Test-CaBundle $tmp) {
+      Move-Item $tmp $pem -Force
+    } else {
+      Write-Log 'downloaded cacert.pem failed validation; discarding'
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
     }
-    if ($certs.Count -gt 0) {
-      [IO.File]::WriteAllText($pem, $sb.ToString())
-    }
-  } catch { Write-Log "root store export failed: $_" }
+  } catch { Write-Log "cacert.pem download failed: $_" }
+  if (-not (Test-CaBundle $pem)) {
+    $pem = Join-Path $WorkDir 'windows-roots.pem'
+    try {
+      $certs = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction Stop
+      $sb = [Text.StringBuilder]::new()
+      foreach ($c in $certs) {
+        [void]$sb.AppendLine('-----BEGIN CERTIFICATE-----')
+        [void]$sb.AppendLine([Convert]::ToBase64String($c.RawData,
+          [Base64FormattingOptions]::InsertLineBreaks))
+        [void]$sb.AppendLine('-----END CERTIFICATE-----')
+      }
+      if ($certs.Count -gt 0) {
+        [IO.File]::WriteAllText($pem, $sb.ToString())
+      }
+    } catch { Write-Log "root store export failed: $_" }
+  }
   if (-not (Test-Path $pem)) {
     $py = 'C:\Python312\python.exe'
     if (Test-Path $py) {
@@ -243,7 +270,16 @@ function Set-SslCertEnv {
     $env:SSL_CERT_FILE = $pem
     $env:REQUESTS_CA_BUNDLE = $pem
     [Environment]::SetEnvironmentVariable('SSL_CERT_FILE', $pem, 'Machine')
+    [Environment]::SetEnvironmentVariable('REQUESTS_CA_BUNDLE', $pem, 'Machine')
     Write-Log "SSL_CERT_FILE=$pem"
+    # Prove the bundle works for a bare urllib client before init
+    # spends minutes discovering otherwise. Non-fatal: log only.
+    $py = 'C:\Python312\python.exe'
+    if (Test-Path $py) {
+      $probe = "import ssl,urllib.request;ctx=ssl.create_default_context();urllib.request.urlopen('https://curl.se/',context=ctx,timeout=30).read(1);print('urllib TLS OK')"
+      $out = & $py -c $probe 2>&1
+      Write-Log "urllib TLS probe: $out"
+    }
   } else {
     Write-Log 'WARNING: no CA bundle available; HTTPS from vpython may fail'
   }
