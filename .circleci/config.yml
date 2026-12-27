@@ -57,11 +57,39 @@ commands:
       see different bytes (scripts/brave_sync.py refuses autocrlf too).
     steps:
       - run:
-          name: Git guards (autocrlf off, long paths on)
+          name: Git guards (global, before any Brave/Chromium clone)
           command: |
+            $ErrorActionPreference = 'Stop'
+            # Global, not repo-local: brave-core, depot_tools, Chromium and
+            # V8 are all cloned fresh by pnpm init / gclient during the
+            # build, so a guard set only on this repo (or on brave-core)
+            # never reaches them. The image's git defaults (autocrlf on,
+            # filemode on) made the first init die in sync --init with
+            # "failures during git reset of specific repo paths" over the
+            # whole list of Brave-patched Chromium files: reset/checkout
+            # saw every patched file as modified by line-ending/mode
+            # conversion alone. depot-tools.allowGlobalGitConfig=false
+            # stops depot_tools from rewriting these values mid-sync.
             git config --global core.autocrlf false
+            git config --global core.filemode false
             git config --global core.longpaths true
-            git config --global --list | Select-String 'core\.(autocrlf|longpaths)'
+            git config --global core.fscache true
+            git config --global core.preloadindex true
+            git config --global depot-tools.allowGlobalGitConfig false
+            foreach ($pair in @(
+              @('core.autocrlf', 'false'),
+              @('core.filemode', 'false'),
+              @('core.longpaths', 'true'),
+              @('core.fscache', 'true'),
+              @('core.preloadindex', 'true'),
+              @('depot-tools.allowGlobalGitConfig', 'false')
+            )) {
+              $value = git config --global --get $pair[0]
+              if ($value -ne $pair[1]) {
+                throw "git guard $($pair[0]) is '$value', expected '$($pair[1])'"
+              }
+              Write-Host "git guard $($pair[0])=$value"
+            }
 
   environment-report:
     description: Disk, toolchain and pin report; fails only on disk < 100 GiB in build mode (after cleanup).
@@ -250,7 +278,18 @@ jobs:
               git -C $braveDir remote add origin https://github.com/brave/brave-core.git
             }
             git -C $braveDir config core.autocrlf false
+            git -C $braveDir config core.filemode false
             git -C $braveDir config core.longpaths true
+            # Re-assert the global guards in this step too: cleanup and
+            # the Node install run between prepare-checkout and here, and
+            # every clone gclient makes below (Chromium, V8, depot_tools)
+            # inherits only the global config.
+            git config --global core.autocrlf false
+            git config --global core.filemode false
+            git config --global core.longpaths true
+            git config --global core.fscache true
+            git config --global core.preloadindex true
+            git config --global depot-tools.allowGlobalGitConfig false
             $fetchRef = $braveRev
             if ($braveRev -match '^v[0-9]+\.[0-9]+\.[0-9]+$') {
               $fetchRef = "refs/tags/${braveRev}:refs/tags/${braveRev}"
@@ -303,7 +342,16 @@ jobs:
                 else { Write-Host "[heartbeat] brave init still running $(Get-Date -Format HH:mm:ss)" }
               }
               Get-Content "$root\brave-init.err.log" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
-              if ($init.ExitCode -ne 0) { throw "pnpm run init failed with exit code $($init.ExitCode); see brave-init logs" }
+              # WaitForExit + Refresh: after the HasExited polling loop
+              # ExitCode can still read as $null (first init failure
+              # reported an empty code), which also makes -ne 0 true for
+              # the wrong reason and hides the real status.
+              $init.WaitForExit()
+              $init.Refresh()
+              $initCode = $init.ExitCode
+              if ($null -eq $initCode) { $initCode = -1 }
+              Write-Host "pnpm run init exit code: $initCode"
+              if ($initCode -ne 0) { throw "pnpm run init failed with exit code $initCode; see brave-init logs" }
             } finally { Pop-Location }
 
       # Ordered patch stacks + overlay, cross-platform port of
@@ -363,7 +411,12 @@ jobs:
                 } else { Write-Host "[heartbeat] brave build still running $(Get-Date -Format HH:mm:ss)" }
               }
               Get-Content "$root\brave-build.err.log" -Tail 50 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
-              if ($build.ExitCode -ne 0) { throw "autoninja failed with exit code $($build.ExitCode); see brave-build logs" }
+              $build.WaitForExit()
+              $build.Refresh()
+              $buildCode = $build.ExitCode
+              if ($null -eq $buildCode) { $buildCode = -1 }
+              Write-Host "autoninja exit code: $buildCode"
+              if ($buildCode -ne 0) { throw "autoninja failed with exit code $buildCode; see brave-build logs" }
             } finally { Pop-Location }
             $exe = Join-Path $src 'out\Component_x64\brave.exe'
             if (-not (Test-Path $exe)) { throw "Build finished but brave.exe is missing at $exe" }
