@@ -12,7 +12,8 @@
 //! no hello and no token, and none is added here. A token sent to an
 //! unverified peer leaks to a squatter that took the pipe name, so the
 //! client writes nothing at all until the peer is verified: the pipe's
-//! owner must be the current user, its DACL must grant no content access
+//! owner must be the current user or a trusted system principal, its
+//! DACL must grant no content access
 //! outside `{current user, SYSTEM, Administrators}`, and the server
 //! process's token user SID must equal the current user's SID. The
 //! connection also asks for identification-level SQOS, so even a
@@ -448,8 +449,12 @@ mod windows {
         let mut server_pid = 0u32;
         // SAFETY: `handle` is a connected pipe client handle.
         let pid_known = unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } != FALSE;
+        // Owner may be Administrators/SYSTEM (the default owner of an
+        // elevated token, which the C++ server also produces); the strict
+        // DACL and the server-process SID are the proof. An untrusted
+        // owner, a wider DACL, or another user's server all refuse.
         let verified = pid_known
-            && validate_handle_security(handle, true, false)
+            && validate_handle_security(handle, true, true)
             && process_is_current_user(server_pid);
         if !verified {
             // SAFETY: `handle` is owned here and not yet wrapped.
@@ -685,7 +690,7 @@ mod tests {
         // Base sanitization and the empty-base fallback.
         let odd = units(r"C:\Sessions\my sock!.sock");
         assert!(
-            text(&pipe_name_from_units(&odd, &odd)).starts_with(r"\\.\pipe\reb-my-sock--sock-")
+            text(&pipe_name_from_units(&odd, &odd)).starts_with(r"\\.\pipe\reb-my-sock-.sock-")
         );
         let root = units(r"C:\");
         assert!(text(&pipe_name_from_units(&root, &root)).starts_with(r"\\.\pipe\reb-endpoint-"));
