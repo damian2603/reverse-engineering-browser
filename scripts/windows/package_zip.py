@@ -7,13 +7,18 @@ Layout inside the archive (single top-level directory):
       brave/                  Brave component build (brave.exe + DLLs + data)
       bin/                    reb-event-broker.exe, reb-artifact-receiver.exe,
                               reb-recorder.exe, reb-console.exe,
-                              reb-decoder.exe (optional), origin-trace-backend.exe
+                              reb-decoder.exe, origin-trace-backend.exe
       launcher/               run_live_session.py
+      licenses/               zlib-LICENSE.txt (decoder links zlib statically)
       README-WINDOWS.md       generated run instructions
       MANIFEST.json           provenance: version, commit, per-file SHA-256
 
-Fail-closed: a missing brave.exe, service, backend or launcher refuses the
-package instead of shipping a silently incomplete ZIP. Debug/link artifacts
+Fail-closed: a missing brave.exe, service (the decoder included: the
+launcher refuses to start without it), zlib license, backend or launcher
+refuses the package instead of shipping a silently incomplete ZIP. A zlib
+DLL in the services directory also refuses it: the decoder links the
+pinned zlib statically, so a DLL there means a build shape this package
+does not carry and the decoder would fail to start on the target. Debug/link artifacts
 (*.pdb, *.lib, *.exp, *.obj, *.ilk) never enter the archive. The ZIP is
 deterministic: sorted entries, fixed timestamps.
 
@@ -37,8 +42,14 @@ SERVICES = (
     "reb-artifact-receiver.exe",
     "reb-recorder.exe",
     "reb-console.exe",
+    "reb-decoder.exe",
 )
-OPTIONAL_SERVICES = ("reb-decoder.exe",)
+# Written beside reb-decoder.exe by the CMake build (fetched-zlib route);
+# a bring-your-own-zlib build must copy its zlib license to this name.
+ZLIB_LICENSE_NAME = "zlib-LICENSE.txt"
+# Names a shared zlib would ship under. None may sit beside the decoder:
+# it links zlib statically and the ZIP carries no zlib DLL.
+ZLIB_DLL_NAMES = ("zlib.dll", "zlib1.dll", "z.dll", "libz.dll")
 BACKEND_NAME = "origin-trace-backend.exe"
 EXCLUDED_SUFFIXES = {".pdb", ".lib", ".exp", ".obj", ".ilk", ".iobj", ".ipdb"}
 FIXED_DATE = (2026, 1, 1, 0, 0, 0)
@@ -95,10 +106,20 @@ def plan_entries(
         if not source.is_file():
             raise PackageError(f"required service missing: {source}")
         entries.append(Entry(f"{root}/bin/{name}", source))
-    for name in OPTIONAL_SERVICES:
-        source = services_dir / name
-        if source.is_file():
-            entries.append(Entry(f"{root}/bin/{name}", source))
+    for name in ZLIB_DLL_NAMES:
+        if (services_dir / name).is_file():
+            raise PackageError(
+                f"unexpected zlib DLL beside the services: {services_dir / name} "
+                "(reb-decoder links zlib statically; a shared-zlib build "
+                "is not a packageable shape)"
+            )
+    license_source = services_dir / ZLIB_LICENSE_NAME
+    if not license_source.is_file():
+        raise PackageError(
+            f"zlib license missing: {license_source} "
+            "(the CMake fetched-zlib build writes it beside reb-decoder.exe)"
+        )
+    entries.append(Entry(f"{root}/licenses/{ZLIB_LICENSE_NAME}", license_source))
     if not backend.is_file():
         raise PackageError(f"backend missing: {backend}")
     entries.append(Entry(f"{root}/bin/{BACKEND_NAME}", backend))
@@ -133,7 +154,8 @@ user-only directory; the launcher refuses to reuse an existing one.
 
 - `brave/` — instrumented Brave component build (overlay probes included)
 - `bin/` — event broker, artifact receiver, recorder, native console,
-  Origin Trace backend
+  decoder, Origin Trace backend
+- `licenses/` — the zlib license; the decoder links zlib statically
 - `launcher/` — live-session launcher
 - `MANIFEST.json` — provenance and per-file SHA-256
 """
