@@ -222,6 +222,14 @@ class SessionPaths:
         # the two would hash to a different pipe and fail closed.
         return self._socket("native-debugger.sock")
 
+    @property
+    def live_wasm_socket(self) -> str:
+        # One string, two readers, as native_debugger_socket: Brave's
+        # overlay host (--reb-live-wasm=<path>, kNativeLiveWasmSwitch)
+        # serves the pipe PipeNameForPath derives from it, and the
+        # backend (--live-wasm-socket <path>) derives the same name.
+        return self._socket("live-wasm.sock")
+
     def log(self, name: str) -> Path:
         return self.session_dir / f"{name}.log"
 
@@ -301,6 +309,7 @@ class Options:
     shields_lists: bool = False
     native_console: bool = False
     native_debugger: bool = False
+    live_wasm: bool = False
     webview_host: bool = False
     # Fixed-version WebView2 runtime folder for the shell; None is the
     # evergreen default (docs/development/windows-webview2-runtime-decision.md).
@@ -333,6 +342,10 @@ class Options:
             raise LauncherError(
                 "--native-debugger needs --brave-binary: Brave serves "
                 "the pausing-debugger socket the backend is told about")
+        if self.live_wasm and self.brave_binary is None:
+            raise LauncherError(
+                "--live-wasm needs --brave-binary: Brave serves "
+                "the live Wasm socket the backend is told about")
 
 
 def broker_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
@@ -476,6 +489,8 @@ def backend_command(
         # The identical string Brave gets as --reb-native-debugger=<path>
         # (helpers.sh); unset, every pausing action is refused unsent.
         command += ["--native-debugger-socket", paths.native_debugger_socket]
+    if options.live_wasm:
+        command += ["--live-wasm-socket", paths.live_wasm_socket]
     return command
 
 
@@ -540,6 +555,11 @@ def brave_command(
         # path. Absent, no agent, inspector session or socket exists.
         command.append(
             f"--reb-native-debugger={paths.native_debugger_socket}")
+    if options.live_wasm:
+        # Value form only, as --reb-native-debugger: the overlay host
+        # reads the socket path from the switch value, and the renderer
+        # receives the switch without it.
+        command.append(f"--reb-live-wasm={paths.live_wasm_socket}")
     if options.start_url:
         command.append(options.start_url)
     return command
@@ -666,6 +686,17 @@ def session_summary_lines(
         lines.append(
             "Pausing debugger: off; pass --native-debugger to turn it "
             "on for one session"
+        )
+    if options.live_wasm:
+        lines.append(
+            "Live Wasm: experiment on for this session; commands answer "
+            "only against the instance the renderer registers, and "
+            "refuse fail-closed until one does"
+        )
+    else:
+        lines.append(
+            "Live Wasm: off; pass --live-wasm to turn it on for one "
+            "session"
         )
     lines.append("Capture transport: native only")
     if options.brave_binary is not None:
@@ -1438,6 +1469,12 @@ def main(argv: list[str] | None = None) -> int:
              "--reb-native-debugger=<socket> and the backend is told "
              "the identical string via --native-debugger-socket; "
              "needs --brave-binary")
+    parser.add_argument(
+        "--live-wasm", action="store_true",
+        help="live Wasm instance commands: Brave serves "
+             "--reb-live-wasm=<socket> and the backend is told the "
+             "identical string via --live-wasm-socket; "
+             "needs --brave-binary")
     parser.add_argument("--capture-stop-socket",
                         help="signal capture-stop for this socket string and exit")
     args = parser.parse_args(argv)
@@ -1462,6 +1499,7 @@ def main(argv: list[str] | None = None) -> int:
                 shields_lists=args.shields_lists,
                 native_console=args.native_console,
                 native_debugger=args.native_debugger,
+                live_wasm=args.live_wasm,
                 webview_host=args.webview_host,
                 webview_runtime_dir=args.webview_runtime_dir,
             ),

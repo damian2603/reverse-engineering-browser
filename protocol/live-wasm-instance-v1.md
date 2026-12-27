@@ -18,14 +18,22 @@ do not emit broker events.
 The browser-process host serves this socket, fail-closed. Brave patch
 `0034-serve-live-wasm-commands` starts it from
 `--reb-live-wasm=<socket path>` (the same path the backend is given with
-`--live-wasm-socket`; no launcher passes either yet), over the same verified
+`--live-wasm-socket`; the Windows launcher passes both, byte-identical,
+under `--live-wasm`, which needs `--brave-binary`), over the same verified
 local IPC as the pausing debugger: a first-instance user-only named pipe on
 Windows, a `0600` socket on POSIX, the peer proved to run as the same user
 before a command byte is read. Without the switch nothing is created and
 nothing listens.
 
-What is still missing is the renderer adapter: no Brave or V8 patch attaches
-an instance, so the host has nothing to enter. A list therefore returns
+The renderer adapter slice is in place: patch
+`0035-attach-live-wasm-renderer-agent` forwards the presence switch to
+renderers and creates the agent, `native_live_wasm.mojom` carries the
+command hop, and the attachment registry
+(`native_live_wasm_registry.h`) judges identity before it —
+`stale_document` before `instance_mismatch`, a stale identity cannot
+unregister its replacement. What is still missing is the capture hook
+registering a real instance and the agent entering it, so the host still
+has nothing to enter. A list therefore returns
 `availability: unsupported` and `reason: browser_command_unsupported`, with
 null budget and counters and no attachments — the same state the backend
 reports when `--live-wasm-socket` is unset. A well-formed action is refused

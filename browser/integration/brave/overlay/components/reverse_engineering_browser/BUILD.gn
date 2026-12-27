@@ -11,6 +11,7 @@ mojom("mojom") {
   sources = [
     "common/native_console.mojom",
     "common/native_debugger_pause.mojom",
+    "common/native_live_wasm.mojom",
     "common/native_probe_transport.mojom",
     "common/native_worker_transport.mojom",
   ]
@@ -54,7 +55,10 @@ source_set("debugger_pause_protocol") {
 # renderer agent that will attach the instance so neither can drift.
 # tests/live_wasm_wire_test.cpp compiles this header on the host.
 source_set("live_wasm_protocol") {
-  sources = [ "common/native_live_wasm.h" ]
+  sources = [
+    "common/native_live_wasm.h",
+    "common/native_live_wasm_registry.h",
+  ]
 }
 
 source_set("worker_metadata") {
@@ -273,6 +277,8 @@ static_library("renderer") {
     "renderer/native_debugger_pause_session.h",
     "renderer/native_debugger_values.cc",
     "renderer/native_debugger_values.h",
+    "renderer/native_live_wasm_agent.cc",
+    "renderer/native_live_wasm_agent.h",
     "renderer/native_probe_thread_observer.cc",
     "renderer/native_probe_thread_observer.h",
     "renderer/native_probe_transport.cc",
@@ -284,6 +290,7 @@ static_library("renderer") {
   deps = [
     ":console_protocol",
     ":debugger_pause_protocol",
+    ":live_wasm_protocol",
     ":mojom",
     ":queue",
     ":renderer_sink",

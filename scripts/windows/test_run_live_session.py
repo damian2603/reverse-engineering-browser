@@ -259,6 +259,65 @@ class NativeDebuggerTest(unittest.TestCase):
             "Pausing debugger: off; pass --native-debugger", off)
 
 
+
+class LiveWasmTest(unittest.TestCase):
+    """--live-wasm: one socket string, Brave and backend alike."""
+
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def _commands(self, options):
+        brave = launcher.brave_command(self.binaries, self.paths, options)
+        backend = launcher.backend_command(
+            self.binaries, self.paths, options,
+            broker_pid=7, launcher_pid=8)
+        return brave, backend
+
+    def test_off_by_default_neither_side_is_told(self):
+        options = launcher.Options(brave_binary=Path("/brave/brave.exe"))
+        brave, backend = self._commands(options)
+        self.assertFalse(any(
+            arg.startswith("--reb-live-wasm") for arg in brave))
+        self.assertNotIn("--live-wasm-socket", backend)
+
+    def test_on_passes_identical_socket_string_to_both(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), live_wasm=True)
+        options.validate()
+        brave, backend = self._commands(options)
+        switches = [arg for arg in brave
+                    if arg.startswith("--reb-live-wasm")]
+        self.assertEqual(len(switches), 1)
+        self.assertTrue(switches[0].startswith("--reb-live-wasm="))
+        brave_socket = switches[0].split("=", 1)[1]
+        backend_socket = backend[backend.index("--live-wasm-socket") + 1]
+        self.assertEqual(brave_socket, backend_socket)
+        self.assertEqual(brave_socket, self.paths.live_wasm_socket)
+        self.assertTrue(brave_socket.endswith("live-wasm.sock"))
+        self.assertNotIn("/", brave_socket)
+        self.assertNotIn(brave_socket, (
+            self.paths.broker_socket, self.paths.artifact_socket,
+            self.paths.recorder_socket, self.paths.console_socket,
+            self.paths.native_debugger_socket))
+
+    def test_refused_without_brave_binary(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(live_wasm=True).validate()
+
+    def test_summary_states_on_and_off(self):
+        on = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe"),
+                             live_wasm=True),
+            "off"))
+        self.assertIn("Live Wasm: experiment on", on)
+        off = "\n".join(launcher.session_summary_lines(
+            self.paths, launcher.Options(), "off"))
+        self.assertIn("Live Wasm: off; pass --live-wasm", off)
+
+
 class SessionSummaryTest(unittest.TestCase):
     def setUp(self):
         self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)

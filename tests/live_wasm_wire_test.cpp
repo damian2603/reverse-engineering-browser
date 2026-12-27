@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "components/reverse_engineering_browser/common/native_live_wasm.h"
+#include "components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 
 namespace {
 
@@ -368,6 +369,51 @@ void ReplyBytes() {
          "the dispatch budget matches the capture budget");
 }
 
+void Registry() {
+  reb::NativeLiveWasmRegistry registry;
+  NativeLiveWasmRequest request;
+  request.operation = NativeLiveWasmOperation::kReadMemory;
+  request.request_id = 7;
+  request.instance_id = 11;
+  request.document_token_high = 3;
+  request.document_token_low = 4;
+  request.document_epoch = 5;
+  // memory name "m", offset 0, length 1
+  const std::vector<std::byte> payload = {
+      std::byte{1}, std::byte{0}, std::byte{'m'}, std::byte{0}, std::byte{0},
+      std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0}, std::byte{0},
+      std::byte{0}};
+  request.payload_size = static_cast<std::uint32_t>(payload.size());
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, request, payload,
+                                         std::nullopt)
+                 .status == NativeLiveWasmStatus::kUnavailable,
+         "no attachment is unavailable");
+  Expect(!registry.Register(reb::NativeLiveWasmAttachment{}),
+         "zero identity refused");
+  const reb::NativeLiveWasmAttachment attachment{11, 3, 4, 5};
+  Expect(registry.Register(attachment), "attachment registers");
+  NativeLiveWasmRequest stale = request;
+  stale.document_epoch = 6;
+  stale.instance_id = 99;
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, stale, payload,
+                                         std::nullopt)
+                 .status == NativeLiveWasmStatus::kStaleDocument,
+         "document check first");
+  NativeLiveWasmRequest mismatch = request;
+  mismatch.instance_id = 99;
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, mismatch, payload,
+                                         std::nullopt)
+                 .status == NativeLiveWasmStatus::kInstanceMismatch,
+         "wrong instance in right document");
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, request, payload,
+                                         std::nullopt)
+                 .status == NativeLiveWasmStatus::kUnavailable,
+         "exact identity without renderer answer stays unavailable");
+  Expect(!registry.Unregister(reb::NativeLiveWasmAttachment{99, 3, 4, 5}),
+         "stale identity cannot unregister");
+  Expect(registry.Unregister(attachment), "own identity unregisters");
+}
+
 }  // namespace
 
 int main() {
@@ -375,6 +421,7 @@ int main() {
   Payloads();
   Answers();
   ReplyBytes();
+  Registry();
   if (failures != 0) {
     std::cerr << failures << " live wasm wire checks failed\n";
     return 1;

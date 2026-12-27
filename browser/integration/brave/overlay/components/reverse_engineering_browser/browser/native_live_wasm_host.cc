@@ -22,6 +22,7 @@
 #include "base/threading/platform_thread.h"
 #include "brave/components/reverse_engineering_browser/common/native_console_io.h"
 #include "brave/components/reverse_engineering_browser/common/native_live_wasm.h"
+#include "brave/components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 #include "brave/components/reverse_engineering_browser/common/native_local_ipc_server.h"
 #include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
@@ -89,13 +90,15 @@ void ServeRequest(Request request) {
     // effect afterwards.
     return;
   }
-  // No instance is attached until the renderer adapter lands, so the answer
-  // is the fail-closed one the common header defines: the unsupported state
-  // for a list, `unavailable` for an action, malformed for a payload that
-  // does not parse. That adapter replaces this call with a Mojo hop to the
-  // renderer that owns the instance, under the same deadline.
-  const NativeLiveWasmAnswer answer = NativeLiveWasmAnswerWithoutAttachment(
-      request.header, std::as_bytes(std::span(request.payload)));
+  // Judged against the attachment registry before any Mojo hop: no
+  // registered instance is the fail-closed unsupported/unavailable pair,
+  // a wrong document is stale_document, a wrong instance in the right
+  // document is instance_mismatch. The entered answer comes from the
+  // renderer agent that owns the instance; it is never synthesized here.
+  static NativeLiveWasmRegistry registry;
+  const NativeLiveWasmAnswer answer = NativeLiveWasmAnswerJudged(
+      registry, request.header, std::as_bytes(std::span(request.payload)),
+      std::nullopt);
   const NativeLiveWasmReply reply =
       NativeLiveWasmReplyFor(request.header.request_id, answer);
   if (request.connection.WriteExact(NativeConsoleBytes(reply), request.deadline)) {

@@ -1,0 +1,31 @@
+// Copyright 2026 The Reverse Engineering Browser Authors
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+module reb.mojom;
+
+// protocol/live-wasm-instance-v1.md. The browser host owns the command
+// socket and the attachment registry; the renderer agent owns the real
+// instance. Identity fields are the attachment a list named, judged in
+// the browser before this hop and again in the renderer against its own
+// registration, so a navigated frame refuses rather than entering the
+// replacement page's instance.
+interface NativeLiveWasmAgent {
+  // `operation`/`status` are the codes in native_live_wasm.h, `payload`
+  // the request payload bytes and `result` the JSON body. Every command
+  // is answered while this pipe is open. `expires_at_monotonic_us` is
+  // the socket deadline: a command whose outcome the backend already
+  // reported unknown does not run.
+  Command(uint16 operation,
+          uint64 instance_id,
+          uint64 document_token_high,
+          uint64 document_token_low,
+          uint64 document_epoch,
+          uint64 expires_at_monotonic_us,
+          array<uint8> payload) => (uint16 status,
+                                     bool entered,
+                                     uint8 samples_consumed,
+                                     bool budget_gap,
+                                     string result);
+};

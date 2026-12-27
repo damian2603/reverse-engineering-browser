@@ -1,0 +1,34 @@
+diff --git a/browser/brave_content_browser_client.cc b/browser/brave_content_browser_client.cc
+--- a/browser/brave_content_browser_client.cc
++++ b/browser/brave_content_browser_client.cc
+@@ -1201,6 +1201,11 @@ void BraveContentBrowserClient::AppendExtraCommandLineSwitches(
+   std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+   if (process_type == switches::kRendererProcess) {
++    if (reb::IsNativeLiveWasmEnabled()) {
++      // Presence only: the renderer never learns the socket path, and
++      // the switch alone attaches nothing.
++      command_line->AppendSwitch("reb-live-wasm");
++    }
+     if (reb::IsNativeDebuggerPauseEnabled()) {
+       // Presence only: the renderer never learns the socket path, and the
+       // switch alone attaches nothing.
+diff --git a/renderer/brave_content_renderer_client.cc b/renderer/brave_content_renderer_client.cc
+--- a/renderer/brave_content_renderer_client.cc
++++ b/renderer/brave_content_renderer_client.cc
+@@ -22,6 +22,7 @@
+ #include "brave/components/reverse_engineering_browser/renderer/native_console_agent.h"
+ #include "brave/components/reverse_engineering_browser/renderer/native_console_document_start.h"
+ #include "brave/components/reverse_engineering_browser/renderer/native_debugger_pause_agent.h"
++#include "brave/components/reverse_engineering_browser/renderer/native_live_wasm_agent.h"
+ #include "brave/components/reverse_engineering_browser/renderer/native_probe_transport.h"
+ #include "brave/components/script_injector/renderer/script_injector_render_frame_observer.h"
+ #include "brave/components/skus/common/features.h"
+@@ -211,6 +212,7 @@ void BraveContentRendererClient::RenderFrameCreated(
+     content::RenderFrame* render_frame) {
+   ChromeContentRendererClient::RenderFrameCreated(render_frame);
+   reb::NativeConsoleAgent::CreateIfEnabled(render_frame);
+   reb::NativeDebuggerPauseAgent::CreateIfEnabled(render_frame);
++  reb::NativeLiveWasmAgent::CreateIfEnabled(render_frame);
+   auto* rfo = new BraveRenderFrameObserver(render_frame);
+   auto* registry = rfo->registry();
