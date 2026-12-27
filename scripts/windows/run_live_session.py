@@ -40,6 +40,11 @@ did not close cleanly, then checked by reb-recording-verify, whose verdict
 is the end summary. Helpers run in their own process groups so the drain
 signal is CTRL_BREAK_EVENT, the SIGBREAK the services install a handler
 for; Popen.terminate() on Windows is TerminateProcess and drains nothing.
+Brave, a GUI process with no such handler, is asked to close the way its
+close button does: WM_CLOSE to every visible main window it owns, a
+bounded wait, and only then CTRL_BREAK_EVENT, terminate and kill, each
+with its own bound. A close that could not be posted, or that Brave did
+not answer, is logged as the fallback it is, never as a graceful close.
 
 With --webview-host the minimal WebView2 shell (apps/windows-host) is
 one more child, started once the backend endpoint is ready and pointed
@@ -53,8 +58,8 @@ like on macOS: started after the recorder, stopped with the middle
 group so its last look reads what the broker and receiver stored last.
 
 Not yet: Shields list installation, console binding read,
-recorder restart while Brave runs, graceful Brave close (WM_CLOSE).
-Those stay with the slices that own them.
+recorder restart while Brave runs. Those stay with the slices that
+own them.
 """
 
 from __future__ import annotations
@@ -839,34 +844,179 @@ LISTENING_LINES = {
 # Win32 layer (ctypes; exercised only on Windows)
 # --------------------------------------------------------------------------
 
-def close_windows_host_window(pid: int) -> bool:
-    """Post WM_CLOSE to the shell's window; False when none is found.
+WM_CLOSE = 0x0010
 
-    The caller still waits and then kills, so a window that never
-    appears (startup failure) cannot hang shutdown. Off Windows this is
-    a no-op: the shell only exists there.
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+class _CtypesWin32:
+    """The user32 calls window closing needs, behind a fakeable seam.
+
+    Tests inject an object with these four methods; production gets
+    this ctypes adapter on Windows. Signatures are declared so HWND
+    values are pointer-sized, never truncated to a C int.
     """
-    if sys.platform != "win32":
-        return False
-    import ctypes
-    from ctypes import wintypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32 = user32
+        self._enum_callback_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [self._enum_callback_type,
+                                       wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+            wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+    def enum_windows(self, visit) -> bool:
+        """visit(hwnd) -> bool (keep enumerating); False is a failure.
+
+        The visit callback here always keeps enumerating, so a False
+        from EnumWindows is an error, never an early stop.
+        """
+        ctypes = self._ctypes
+
+        @self._enum_callback_type
+        def callback(window: int, _extra: int) -> bool:
+            return bool(visit(window))
+
+        return bool(self._user32.EnumWindows(callback, 0))
+
+    def get_window_thread_process_id(self, window: int) -> int:
+        owner = self._wintypes.DWORD()
+        self._user32.GetWindowThreadProcessId(
+            window, self._ctypes.byref(owner))
+        return int(owner.value)
+
+    def is_window_visible(self, window: int) -> bool:
+        return bool(self._user32.IsWindowVisible(window))
+
+    def post_message(self, window: int, message: int,
+                     wparam: int, lparam: int) -> bool:
+        return bool(self._user32.PostMessageW(
+            window, message, wparam, lparam))
+
+    def last_error(self) -> int:
+        return int(self._ctypes.get_last_error())
+
+
+def _default_win32():
+    """The real user32 adapter on Windows, None anywhere else (or when
+    user32 cannot be loaded); the caller logs and falls back."""
+    if not _is_windows():
+        return None
+    try:
+        return _CtypesWin32()
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class WindowCloseResult:
+    """What a WM_CLOSE attempt actually did; never raises to cleanup.
+
+    windows_found counts the visible main windows the process owns
+    (or the first one, when only one was asked for); windows_posted
+    counts the posts user32 accepted. Anything short of all of them,
+    or an error, is not a graceful close and the caller says so.
+    """
+
+    windows_found: int
+    windows_posted: int
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return (self.windows_found > 0
+                and self.windows_posted == self.windows_found
+                and not self.error)
+
+
+def post_wm_close(pid: int, win32, *, all_windows: bool) -> WindowCloseResult:
+    """Post WM_CLOSE to pid's visible main window(s).
+
+    all_windows for Brave: closing one browser window does not end a
+    multi-window Brave, so every visible top-level window it owns is
+    asked. Hidden windows are not main windows and are left alone.
+    Enumeration or posting failures come back in the result, not as
+    exceptions: cleanup must continue to its fallback, not abort
+    with helpers still holding evidence stores.
+    """
+    if win32 is None:
+        return WindowCloseResult(
+            0, 0, "Win32 window access is unavailable")
     found: list[int] = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def visit(window: int, _extra: int) -> bool:
-        owner = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
-        if owner.value == pid and user32.IsWindowVisible(window):
+    def visit(window: int) -> bool:
+        if (win32.get_window_thread_process_id(window) == pid
+                and win32.is_window_visible(window)):
             found.append(window)
-            return False
         return True
 
-    user32.EnumWindows(visit, 0)
-    if not found:
-        return False
-    return bool(user32.PostMessageW(found[0], 0x0010, 0, 0))  # WM_CLOSE
+    def last_error() -> str:
+        getter = getattr(win32, "last_error", None)
+        code = getter() if getter is not None else 0
+        return f" (Windows error {code})" if code else ""
+
+    try:
+        enumerated = win32.enum_windows(visit)
+    except Exception as error:  # a broken adapter must not abort cleanup
+        return WindowCloseResult(
+            0, 0, f"EnumWindows failed: {type(error).__name__}: {error}")
+    if not enumerated:
+        # A partial window list is not acted on: which windows were
+        # missed is unknown, so the fallback owns the close instead.
+        return WindowCloseResult(
+            0, 0, f"EnumWindows failed{last_error()}")
+    targets = found if all_windows else found[:1]
+    posted = 0
+    error = ""
+    for window in targets:
+        try:
+            accepted = win32.post_message(window, WM_CLOSE, 0, 0)
+        except Exception as post_error:
+            accepted = False
+            error = (f"PostMessageW failed: "
+                     f"{type(post_error).__name__}: {post_error}")
+        if accepted:
+            posted += 1
+        elif not error:
+            error = f"PostMessageW failed{last_error()}"
+    return WindowCloseResult(len(targets), posted, error)
+
+
+def close_brave_windows(pid: int, win32=None) -> WindowCloseResult:
+    """WM_CLOSE to every visible main window Brave owns."""
+    return post_wm_close(
+        pid, _default_win32() if win32 is None else win32,
+        all_windows=True)
+
+
+def close_windows_host_window(pid: int, win32=None) -> bool:
+    """Post WM_CLOSE to the shell's window; False when none is found.
+
+    The caller still waits and then escalates, so a window that never
+    appears (startup failure) cannot hang shutdown. Off Windows this
+    is a no-op: the shell only exists there.
+    """
+    result = post_wm_close(
+        pid, _default_win32() if win32 is None else win32,
+        all_windows=False)
+    return result.windows_posted > 0
 
 
 def _require_windows() -> None:
@@ -1025,6 +1175,10 @@ class Child:
 class Session:
     paths: SessionPaths
     job: JobObject | None = None
+    # Injected user32 seam for WM_CLOSE (see _CtypesWin32); None means
+    # the real adapter on Windows and no window access elsewhere.
+    # Tests inject a fake so the close order runs on any platform.
+    win32: object | None = None
     children: list[Child] = field(default_factory=list)
     shields_lists_state: str = "off"  # off | loaded | not_confirmed
     # Set by launch(); the smoke test sets them too so its stop drains and
@@ -1122,32 +1276,170 @@ class Session:
 
     @staticmethod
     def _signal_graceful(child: Child) -> None:
-        """Ask a helper to drain and end: CTRL_BREAK_EVENT on Windows
+        """Ask a process to drain and end: CTRL_BREAK_EVENT on Windows
         (SIGBREAK, which every service installs a stop handler for),
-        SIGTERM elsewhere. Brave is excluded by the caller: it has no
-        such handler, and a graceful WM_CLOSE close is not ported yet."""
+        SIGTERM elsewhere. For Brave this is only the fallback after
+        WM_CLOSE went unanswered; it has no drain handler of its own."""
         if child.process.poll() is not None:
             return
         try:
-            if sys.platform == "win32":
-                child.process.send_signal(signal.CTRL_BREAK_EVENT)
+            if _is_windows():
+                child.process.send_signal(
+                    getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
             else:
                 child.process.send_signal(signal.SIGTERM)
         except (OSError, ValueError):
             pass  # already gone; the wait below reaps it either way
 
     @staticmethod
-    def _wait_group(children: list[Child], grace_seconds: float) -> None:
-        """One shared deadline for the group, then kill the survivors:
-        a blocked helper must not postpone the others' shutdown."""
+    def _wait_until(children: list[Child],
+                    grace_seconds: float) -> list[Child]:
+        """Wait out one shared deadline; return who is still running.
+
+        One deadline for the group, not one per child: a blocked
+        process must not postpone the others' shutdown by its own
+        full grace on top of theirs.
+        """
         deadline = time.monotonic() + grace_seconds
+        survivors = []
         for child in children:
+            if child.process.poll() is not None:
+                continue
             remaining = max(0.0, deadline - time.monotonic())
             try:
                 child.process.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
+                survivors.append(child)
+        return survivors
+
+    @classmethod
+    def _wait_group(cls, children: list[Child],
+                    grace_seconds: float) -> None:
+        """One shared deadline for the group, then kill the survivors."""
+        cls._kill_survivors(cls._wait_until(children, grace_seconds))
+
+    @staticmethod
+    def _kill_survivors(children: list[Child]) -> None:
+        for child in children:
+            print(
+                f"Live session cleanup: forcing {child.name} to stop.",
+                file=sys.stderr,
+            )
+            try:
                 child.process.kill()
                 child.process.wait(timeout=5)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                # Logged, not raised: the recorder drain and the job
+                # close after this group must still run.
+                print(
+                    f"Live session cleanup: {child.name} did not exit "
+                    "even after kill; continuing cleanup.",
+                    file=sys.stderr,
+                )
+
+    def _stop_window_group(self, children: list[Child],
+                           grace_seconds: float) -> None:
+        """Brave and the windows-host: WM_CLOSE first, then fall back.
+
+        Stage order, each stage signalled to the whole group before
+        its shared bounded wait: WM_CLOSE to Brave's main window(s)
+        (the shell's one window) for up to grace_seconds, then
+        CTRL_BREAK_EVENT for Brave, then terminate, then kill. The
+        escalation waits are capped at a quarter of the grace (5s at
+        the 20s default), so a Brave that ignores every stage is
+        still bounded, and the broker and recorder behind this group
+        are still running to take its last records throughout. A
+        stage that could not be delivered, or went unanswered, is
+        logged by name; nothing here claims a graceful close that
+        did not happen. Children already gone are left alone: the
+        operator closing Brave is the normal end of a session.
+        """
+        alive = [c for c in children if c.process.poll() is None]
+        if not alive:
+            return
+        win32 = self.win32 if self.win32 is not None else _default_win32()
+        posted: list[Child] = []
+        for child in alive:
+            label = "Brave" if child.name == "brave" else child.name
+            result = post_wm_close(
+                child.process.pid, win32,
+                all_windows=child.name == "brave")
+            if result.windows_posted:
+                posted.append(child)
+                plural = "s" if result.windows_posted != 1 else ""
+                print(
+                    f"Live session cleanup: asked {label} to close "
+                    f"(WM_CLOSE to {result.windows_posted} "
+                    f"window{plural}); waiting up to "
+                    f"{grace_seconds:.0f}s.",
+                    file=sys.stderr,
+                )
+                if not result.ok:
+                    print(
+                        f"Live session cleanup: WM_CLOSE reached only "
+                        f"{result.windows_posted} of "
+                        f"{result.windows_found} {label} windows"
+                        f"{': ' + result.error if result.error else ''}; "
+                        "falling back if it does not exit.",
+                        file=sys.stderr,
+                    )
+            else:
+                reason = result.error or "no visible main window found"
+                fallback = ("CTRL_BREAK/terminate"
+                            if child.name == "brave" else "terminate")
+                print(
+                    f"Live session cleanup: could not post WM_CLOSE "
+                    f"to {label} ({reason}); falling back to "
+                    f"{fallback}.",
+                    file=sys.stderr,
+                )
+        escalation = min(5.0, grace_seconds / 4) if grace_seconds else 0.0
+        # A child WM_CLOSE never reached escalates at once, while a
+        # posted child is already closing in parallel; the posted
+        # ones then get whatever of the grace is left.
+        deadline = time.monotonic() + grace_seconds
+        unposted = [c for c in alive
+                    if all(c is not p for p in posted)]
+        self._escalate(unposted, escalation)
+        if posted:
+            remaining = max(0.0, deadline - time.monotonic())
+            survivors = self._wait_until(posted, remaining)
+            for child in survivors:
+                label = "Brave" if child.name == "brave" else child.name
+                print(
+                    f"Live session cleanup: {label} did not exit "
+                    f"within {grace_seconds:.0f}s of WM_CLOSE; "
+                    "falling back.",
+                    file=sys.stderr,
+                )
+            self._escalate(survivors, escalation)
+
+    def _escalate(self, survivors: list[Child],
+                  escalation_seconds: float) -> None:
+        """CTRL_BREAK (Brave only), terminate, kill; bounded waits.
+
+        The windows-host is a GUI process with no console for
+        CTRL_BREAK_EVENT, so it goes straight to terminate. Kill is
+        the last stage, with _kill_survivors' own bound and logging.
+        """
+        brave = [c for c in survivors if c.name == "brave"]
+        if brave:
+            for child in brave:
+                self._signal_graceful(child)
+            survivors = self._wait_until(survivors, escalation_seconds)
+        if survivors:
+            for child in survivors:
+                label = "Brave" if child.name == "brave" else child.name
+                print(
+                    f"Live session cleanup: terminating {label}.",
+                    file=sys.stderr,
+                )
+                try:
+                    child.process.terminate()
+                except (OSError, ValueError):
+                    pass  # already gone; the wait below reaps it
+            survivors = self._wait_until(survivors, escalation_seconds)
+        self._kill_survivors(survivors)
 
     def finish_recording(
         self,
@@ -1258,9 +1550,9 @@ class Session:
         The broker reads Brave's connection until Brave closes it, so
         signalling them together would lose Brave's last records; the
         recorder outlives Brave on purpose and is drained last by
-        finish_recording. Brave itself is terminated (no graceful
-        WM_CLOSE yet); helpers get the drain signal, with kill only
-        after the shared grace.
+        finish_recording. Brave and the windows-host are asked to
+        close with WM_CLOSE first (see _stop_window_group); helpers
+        get the drain signal, with kill only after the shared grace.
         """
         by_name = {child.name: child for child in self.children}
         for group in shutdown_plan([child.name for child in self.children]):
@@ -1268,25 +1560,18 @@ class Session:
             if group == ["recorder"]:
                 self.finish_recording()
                 continue
+            if set(group) <= {"brave", "windows-host"}:
+                # Brave gets the longer teardown grace of cleanup.sh
+                # (20s), capped by the caller's grace.
+                self._stop_window_group(
+                    children, min(grace_seconds, 20.0))
+                continue
             for child in children:
                 if child.process.poll() is not None:
                     continue
-                if child.name == "brave":
-                    child.process.terminate()
-                elif child.name == "windows-host":
-                    # A GUI process has no console for CTRL_BREAK_EVENT;
-                    # WM_CLOSE is its clean-shutdown path, the same one
-                    # the close button takes.
-                    close_windows_host_window(child.process.pid)
-                else:
-                    self._signal_graceful(child)
-            # Brave gets the longer teardown grace of cleanup.sh (20s),
-            # capped by the caller's grace; the middle group shares 5s.
-            group_grace = (
-                min(grace_seconds, 20.0) if "brave" in group
-                else min(grace_seconds, 5.0)
-            )
-            self._wait_group(children, group_grace)
+                self._signal_graceful(child)
+            # The middle group shares 5s, capped by the caller's grace.
+            self._wait_group(children, min(grace_seconds, 5.0))
         if self.job is not None:
             self.job.close()
 

@@ -44,8 +44,14 @@ broker/receiver/console/backend/VM analyzer together, and the recorder last. Eve
 helper runs in its own process group and is asked to end with
 `CTRL_BREAK_EVENT` — the `SIGBREAK` the services install a stop handler
 for — never `TerminateProcess` first, which drains nothing; kill is only
-the fallback after a shared grace (Brave 20s, the middle group 5s; Brave
-itself is still terminated, a graceful `WM_CLOSE` close is not ported).
+the fallback after a shared grace (middle group 5s). Brave itself is
+asked to close gracefully first: `WM_CLOSE` to every visible main window
+it owns (via `EnumWindows`/`GetWindowThreadProcessId`/`PostMessageW`),
+a bounded 20s wait, and only then `CTRL_BREAK_EVENT`, termination and
+kill, each with its own bounded wait. If no main window is found, a post
+fails, or Brave does not exit in time, the launcher logs the fallback by
+name instead of claiming a clean close; the broker and recorder behind
+Brave are still running throughout, so its last records still land.
 The backend only installs a Ctrl+C handler today, so it may not answer
 `CTRL_BREAK_EVENT` and is killed after the middle group's grace; that is
 the known rough edge of this slice, not a silent success.
@@ -80,13 +86,16 @@ middle group so its last look reads the final events, and the launcher
 refuses to start without it.
 
 Not yet: Shields list installation, native Console binding
-read, recorder restart while Brave runs, graceful Brave close.
+read, recorder restart while Brave runs.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`, the summary and
-verdict lines, and `finish_recording` against fake recorder/verifier
-processes (drain signal, recover-only after a bad exit, reports written).
-The Win32 layer (DACL, Job Object, event, `CTRL_BREAK_EVENT` drain) is
+verdict lines, `finish_recording` against fake recorder/verifier
+processes (drain signal, recover-only after a bad exit, reports written),
+and the Brave `WM_CLOSE` close order against an injected fake Win32
+layer (all main windows posted, no-window/timeout fallbacks logged,
+bounded waits). The Win32 layer (DACL, Job Object, event,
+`CTRL_BREAK_EVENT` drain, real `WM_CLOSE` against Brave) is
 unexercised until it runs on Windows CI or a Windows machine; do not claim
 otherwise. In particular the smoke test's new assertions — recorder exits
 0 on the drain signal and the empty recording verifies as `EMPTY` — are

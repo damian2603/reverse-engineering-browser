@@ -4,11 +4,15 @@ python3 -m unittest scripts.windows.test_run_live_session (from repo root)
 or python3 scripts/windows/test_run_live_session.py
 """
 
+import contextlib
+import io
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_live_session as launcher  # noqa: E402
@@ -526,6 +530,279 @@ class RecorderDrainVerifyTest(unittest.TestCase):
         self.assertIn("could not deliver", note)
         self.assertIn("lost=3", note)
         self.assertEqual(launcher.transport_note("nothing\n"), "")
+
+class FakeWin32:
+    """Injected user32 seam: windows are hwnd -> (pid, visible)."""
+
+    def __init__(self, windows=None, events=None):
+        self.windows = dict(windows or {})
+        self.events = events if events is not None else []
+        self.posted = []
+        self.post_failures = set()
+        self.enum_fails = False
+        self.enum_raises = False
+        self.error_code = 0
+        self.on_post = None
+
+    def enum_windows(self, visit):
+        if self.enum_raises:
+            raise OSError("user32 unavailable")
+        if self.enum_fails:
+            return False
+        for window in list(self.windows):
+            if visit(window) is False:
+                break
+        return True
+
+    def get_window_thread_process_id(self, window):
+        return self.windows[window][0]
+
+    def is_window_visible(self, window):
+        return self.windows[window][1]
+
+    def post_message(self, window, message, wparam, lparam):
+        self.posted.append((window, message, wparam, lparam))
+        self.events.append(("post", window, message))
+        if window in self.post_failures:
+            return False
+        if self.on_post is not None:
+            self.on_post(window)
+        return True
+
+    def last_error(self):
+        return self.error_code
+
+
+class FakeProcess:
+    """A child that exits only at the stage a test arms it for.
+
+    wait() never sleeps: still running means the bounded wait is
+    simulated as expired, so timeouts are recorded, not endured.
+    """
+
+    def __init__(self, pid, events, exit_on=()):
+        self.pid = pid
+        self.events = events
+        self.exit_on = set(exit_on)
+        self.returncode = None
+        self.waits = []
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        self.events.append(("wait", self.pid, timeout))
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+    def send_signal(self, sig):
+        self.events.append(("signal", self.pid, sig))
+        if "signal" in self.exit_on:
+            self.returncode = 0
+
+    def terminate(self):
+        self.events.append(("terminate", self.pid))
+        if "terminate" in self.exit_on:
+            self.returncode = 0
+
+    def kill(self):
+        self.events.append(("kill", self.pid))
+        if "kill" in self.exit_on:
+            self.returncode = -9
+
+
+class GracefulBraveCloseTest(unittest.TestCase):
+    """WM_CLOSE before CTRL_BREAK/terminate, bounded and logged."""
+
+    BRAVE_PID = 100
+    CTRL_BREAK = 4242  # sentinel; signal.CTRL_BREAK_EVENT is Windows-only
+
+    def _session(self, win32, children):
+        session = launcher.Session(
+            paths=launcher.SessionPaths(Path("/sessions/42"), 42),
+            win32=win32)
+        session.children = [
+            launcher.Child(name, process, Path(f"/sessions/42/{name}.log"))
+            for name, process in children
+        ]
+        return session
+
+    def _stop(self, session, grace_seconds=20.0):
+        stderr = io.StringIO()
+        with mock.patch.object(launcher, "_is_windows", lambda: True), \
+                mock.patch.object(launcher.signal, "CTRL_BREAK_EVENT",
+                                  self.CTRL_BREAK, create=True), \
+                contextlib.redirect_stderr(stderr):
+            session.stop_all(grace_seconds=grace_seconds)
+        return stderr.getvalue()
+
+    def test_posts_to_all_visible_brave_main_windows_only(self):
+        win32 = FakeWin32({
+            11: (self.BRAVE_PID, True),
+            12: (self.BRAVE_PID, True),
+            13: (self.BRAVE_PID, False),   # hidden: not a main window
+            14: (999, True),               # another process's window
+        })
+        result = launcher.close_brave_windows(self.BRAVE_PID, win32)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.windows_found, result.windows_posted), (2, 2))
+        self.assertEqual(
+            win32.posted,
+            [(11, launcher.WM_CLOSE, 0, 0), (12, launcher.WM_CLOSE, 0, 0)])
+        self.assertEqual(launcher.WM_CLOSE, 0x0010)
+
+    def test_host_close_posts_to_first_window_only(self):
+        win32 = FakeWin32({21: (200, True), 22: (200, True)})
+        self.assertTrue(launcher.close_windows_host_window(200, win32))
+        self.assertEqual([post[0] for post in win32.posted], [21])
+        self.assertFalse(launcher.close_windows_host_window(201, win32))
+
+    def test_no_window_enum_failure_and_partial_post_are_not_ok(self):
+        result = launcher.close_brave_windows(self.BRAVE_PID, FakeWin32())
+        self.assertEqual((result.windows_found, result.windows_posted), (0, 0))
+        self.assertFalse(result.ok)
+
+        win32 = FakeWin32({11: (self.BRAVE_PID, True)})
+        win32.enum_fails = True
+        win32.error_code = 5
+        result = launcher.close_brave_windows(self.BRAVE_PID, win32)
+        self.assertEqual(result.windows_posted, 0)
+        self.assertEqual(win32.posted, [])  # partial list never acted on
+        self.assertIn("EnumWindows failed (Windows error 5)", result.error)
+        self.assertFalse(result.ok)
+
+        win32 = FakeWin32({11: (self.BRAVE_PID, True),
+                           12: (self.BRAVE_PID, True)})
+        win32.post_failures = {12}
+        win32.error_code = 1400
+        result = launcher.close_brave_windows(self.BRAVE_PID, win32)
+        self.assertEqual((result.windows_found, result.windows_posted), (2, 1))
+        self.assertIn("PostMessageW failed (Windows error 1400)", result.error)
+        self.assertFalse(result.ok)
+
+        result = launcher.post_wm_close(
+            self.BRAVE_PID, None, all_windows=True)
+        self.assertIn("unavailable", result.error)
+        self.assertFalse(result.ok)
+
+    def test_graceful_close_never_reaches_fallback(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events)
+        win32 = FakeWin32({11: (self.BRAVE_PID, True),
+                           12: (self.BRAVE_PID, True)}, events)
+        win32.on_post = lambda _window: setattr(brave, "returncode", 0)
+        log = self._stop(self._session(win32, [("brave", brave)]))
+        self.assertEqual(
+            [event[0] for event in events], ["post", "post"])
+        self.assertIn("asked Brave to close (WM_CLOSE to 2 windows)", log)
+        self.assertNotIn("falling back", log)
+        self.assertNotIn("terminating", log)
+
+    def test_no_main_window_falls_back_to_ctrl_break_at_once(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events, exit_on={"signal"})
+        log = self._stop(self._session(FakeWin32(events=events),
+                                       [("brave", brave)]))
+        self.assertIn(
+            "could not post WM_CLOSE to Brave "
+            "(no visible main window found); falling back to "
+            "CTRL_BREAK/terminate", log)
+        # Exits on the signal, so no stage after it runs.
+        self.assertEqual(
+            events, [("signal", self.BRAVE_PID, self.CTRL_BREAK)])
+        self.assertNotIn("terminating", log)
+
+    def test_unanswered_wm_close_escalates_in_order_with_bounds(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events, exit_on={"terminate"})
+        win32 = FakeWin32({11: (self.BRAVE_PID, True)}, events)
+        log = self._stop(self._session(win32, [("brave", brave)]))
+        self.assertEqual(
+            [event[0] for event in events],
+            ["post", "wait", "signal", "wait", "terminate"])
+        self.assertEqual(events[2], ("signal", self.BRAVE_PID,
+                                     self.CTRL_BREAK))
+        # Bounded: WM_CLOSE gets the 20s grace, each escalation 5s.
+        self.assertLessEqual(brave.waits[0], 20.0)
+        self.assertGreater(brave.waits[0], 19.0)
+        self.assertAlmostEqual(brave.waits[1], 5.0, places=2)
+        self.assertIn("did not exit within 20s of WM_CLOSE", log)
+        self.assertIn("terminating Brave", log)
+        self.assertNotIn("kill", [event[0] for event in events])
+
+    def test_ignoring_every_stage_is_killed_and_logged(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events, exit_on={"kill"})
+        win32 = FakeWin32({11: (self.BRAVE_PID, True)}, events)
+        log = self._stop(self._session(win32, [("brave", brave)]),
+                         grace_seconds=4.0)
+        self.assertEqual(
+            [event[0] for event in events],
+            ["post", "wait", "signal", "wait", "terminate", "wait",
+             "kill", "wait"])
+        # Escalation bounds scale with the caller's grace.
+        for wait in brave.waits[1:3]:
+            self.assertAlmostEqual(wait, 1.0, places=2)
+        self.assertIn("forcing brave to stop", log)
+
+    def test_partial_post_logs_and_still_waits_before_fallback(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events, exit_on={"signal"})
+        win32 = FakeWin32({11: (self.BRAVE_PID, True),
+                           12: (self.BRAVE_PID, True)}, events)
+        win32.post_failures = {12}
+        log = self._stop(self._session(win32, [("brave", brave)]))
+        self.assertIn("WM_CLOSE reached only 1 of 2 Brave windows", log)
+        self.assertEqual(
+            [event[0] for event in events],
+            ["post", "post", "wait", "signal"])
+
+    def test_broken_win32_falls_back_instead_of_aborting_cleanup(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events, exit_on={"terminate"})
+        win32 = FakeWin32({11: (self.BRAVE_PID, True)}, events)
+        win32.enum_raises = True
+        log = self._stop(self._session(win32, [("brave", brave)]))
+        self.assertIn("EnumWindows failed: OSError", log)
+        self.assertIn("falling back", log)
+        self.assertEqual(
+            [event[0] for event in events],
+            ["signal", "wait", "terminate"])
+
+    def test_brave_and_host_both_close_before_middle_group(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events)
+        host = FakeProcess(200, events)
+        broker = FakeProcess(300, events, exit_on={"signal"})
+        win32 = FakeWin32({11: (self.BRAVE_PID, True),
+                           21: (200, True)}, events)
+
+        def close(window):
+            process = brave if window == 11 else host
+            process.returncode = 0
+
+        win32.on_post = close
+        session = self._session(
+            win32, [("broker", broker), ("windows-host", host),
+                    ("brave", brave)])
+        log = self._stop(session)
+        # Both windows asked first; the broker's drain signal is last.
+        self.assertEqual(
+            [event[0] for event in events], ["post", "post", "signal"])
+        self.assertEqual(events[-1][1], 300)
+        self.assertIn("asked windows-host to close", log)
+
+    def test_already_closed_brave_is_left_alone(self):
+        events = []
+        brave = FakeProcess(self.BRAVE_PID, events)
+        brave.returncode = 0  # the operator closed it: normal end
+        win32 = FakeWin32({11: (self.BRAVE_PID, True)}, events)
+        log = self._stop(self._session(win32, [("brave", brave)]))
+        self.assertEqual(events, [])
+        self.assertEqual(log, "")
+
 
 @unittest.skipIf(sys.platform == "win32", "fake helpers speak POSIX signals")
 class FinishRecordingFakeHelpersTest(unittest.TestCase):

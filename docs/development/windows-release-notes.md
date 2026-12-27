@@ -53,8 +53,13 @@ an existing one, and non-ASCII session paths are supported end to end
 - Shields filter-list installation/update is not ported; lists already
   in the profile load, and the launcher reports `loaded` or
   `not_confirmed` explicitly.
-- Brave is closed by termination, not a graceful `WM_CLOSE` yet; the
-  broker drain bound covers its final records.
+- Brave is asked to close gracefully first (`WM_CLOSE` to its visible
+  main window(s), bounded wait), with `CTRL_BREAK_EVENT`, termination
+  and kill as logged fallbacks when no main window is found or Brave
+  does not exit in time; a fallback is reported as one, never as a
+  clean close. The close is unit-tested with a fake Win32 layer; it
+  has not yet run against a real Brave artifact (see the acceptance
+  gate below).
 - The WebView2 runtime is not packaged (evergreen runtime, or a
   fixed-version one via the host's `--runtime-dir`).
 - Capture acceptance on a real Brave artifact is still the open gate;
