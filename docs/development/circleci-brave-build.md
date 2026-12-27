@@ -1,8 +1,18 @@
 # Build Brave na Windows w CircleCI (darmowy plan)
 
-Status: config przygotowany, **niezweryfikowany jeszcze żadnym runem**.
-Pierwszy run probe dowodzi środowiska, pierwszy run builda dowodzi
-toolchaina. Plan ogólny: [windows-brave-build-plan.md](windows-brave-build-plan.md).
+Status: pierwszy probe (2026-12-27) przeszedł, ale pokazał tylko
+**51,4 GiB wolnego z 200 GiB** — obraz CircleCI zjada 148,5 GiB.
+Node na obrazie to v26 bez corepacka, VS to BuildTools 18.11.
+Dlatego job builda najpierw usuwa bezpieczny balast obrazu
+(Android SDK, Docker, SQL Server, Miniconda, Go/Ruby/Java, CLI
+chmur, .NET SDK, cache; VS zostaje), instaluje Node 24 LTS +
+corepack i dopiero potem sprawdza bramkę dysku **≥110 GiB po
+cleanupie** (szacowany odzysk 50–90 GiB). Repozerwowe 150 GiB
+z `bootstrap-brave.sh` to konserwatywna rezerwa na maszynę
+deweloperską; checkout `--no-history` + component build
+`symbol_level=0` potrzebuje realnie ~70–100 GiB. Probe raportuje
+teraz największych konsumentów dysku, więc kolejny probe pokaże,
+co dokładnie zajmuje obraz. Plan ogólny: [windows-brave-build-plan.md](windows-brave-build-plan.md).
 
 ## Dlaczego CircleCI
 
@@ -65,7 +75,8 @@ git/node/python, Visual Studio, piny i rozmiary stosów patchy.
 5. Kliknij **Run pipeline**. Wystartuje job probe, a po nim pipeline
    zatrzyma się na holdzie — nie aprobuj go, jeśli chcesz tylko probe.
 6. Otwórz job **brave-probe** i przeczytaj krok **Environment report**:
-   wolne miejsce na C: powinno być ≥ 150 GiB, Node ≥ 24.16 < 25,
+   wolne miejsce na C: (probe przed cleanupem, ~51 GiB to norma
+   tego obrazu), Node na obrazie może być v26 — build instaluje 24,
    Visual Studio 2022 wykryte przez vswhere, piny wypisane bez błędu.
 7. Jeśli probe jest zielony, środowisko nadaje się do builda. Jeśli
    czerwony, wyślij mi log kroku, który padł — nie odpalaj builda.
@@ -79,7 +90,8 @@ git/node/python, Visual Studio, piny i rozmiary stosów patchy.
    Kliknij ten job i **Approve**, żeby ruszył właściwy build.
    Jeśli nie klikniesz, nic się nie buduje i kredyty nie lecą.
 4. Job **brave-build** robi kolejno: raport środowiska z wymogiem
-   ≥ 150 GiB, bootstrap przypiętego brave-core i `pnpm run init`
+   cleanup obrazu + Node 24, bramkę ≥110 GiB, bootstrap
+   przypiętego brave-core i `pnpm run init`
    (pobiera Chromium+V8, to może trwać długo), sync patchy i overlayu
    przez `scripts/brave_sync.py --apply`, `gn gen out\Component_x64`,
    build przez autoninja i paczkę ZIP.

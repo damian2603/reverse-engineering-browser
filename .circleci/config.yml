@@ -13,8 +13,16 @@
 # the CircleCI 2.1 docs, so gating is the approval hold instead.
 #
 # windows.medium is 4 vCPU / 16 GB RAM / 200 GB disk, the largest Windows
-# class on the Free plan and the only one whose disk fits a Brave
-# checkout+build (~150 GiB). At 40 credits/minute the 30,000 free monthly
+# class on the Free plan. First probe (2026-12-27): only 51.4 GiB free,
+# the preinstalled image eats 148.5 GiB, so the build job first deletes
+# safe preinstalled bloat (see cleanup-image) and gates on >=110 GiB free
+# after cleanup. The repo's 150 GiB figure (scripts/bootstrap-brave.sh
+# minimum_init_free_gib) is a conservative first-init reserve for a
+# developer machine; with --no-history shallow checkout, lean_sync and a
+# symbol_level=0 component build the real need is roughly 70-100 GiB
+# (Chromium docs ask >=100 GB total free; a no-history src tree is
+# ~35-50 GiB and a component out/ ~30-50 GiB). 110 GiB keeps headroom
+# without demanding the impossible from this image. At 40 credits/minute the 30,000 free monthly
 # credits buy ~750 minutes; a full build is estimated at 3-6 hours, so
 # expect roughly 2-4 full builds per month. See
 # docs/development/circleci-brave-build.md for click-by-click instructions.
@@ -51,7 +59,7 @@ commands:
             git config --global --list | Select-String 'core\.(autocrlf|longpaths)'
 
   environment-report:
-    description: Disk, toolchain and pin report; fails only on disk < 150 GiB in build mode.
+    description: Disk, toolchain and pin report; fails only on disk < 110 GiB in build mode (after cleanup).
     parameters:
       require-disk:
         type: boolean
@@ -64,12 +72,24 @@ commands:
             Write-Host "== Disk =="
             Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGiB';e={[math]::Round($_.Used/1GB,1)}}
             $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
-            Write-Host "Free on C: $freeGiB GiB (Brave init needs >= 150 GiB)"
+            Write-Host "Free on C: $freeGiB GiB (build gate: >= 110 GiB after cleanup; repo reserve is 150 GiB)"
+            Write-Host "== Top disk consumers (GiB) =="
+            $paths = @('C:\Program Files','C:\Program Files (x86)','C:\ProgramData','C:\Windows','C:\Users','C:\Android','C:\hostedtoolcache','C:\tools','C:\Program Files\Docker','C:\ProgramData\Docker','C:\Program Files\Microsoft SQL Server','C:\Program Files (x86)\Microsoft Visual Studio','C:\Program Files\Microsoft Visual Studio','C:\pagefile.sys','C:\hiberfil.sys','C:\swapfile.sys')
+            foreach ($path in $paths) {
+              if (Test-Path $path) {
+                $bytes = (Get-ChildItem $path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+                if ($bytes) { Write-Host ("{0,8:N1}  {1}" -f ($bytes/1GB), $path) }
+              }
+            }
+            Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+              $bytes = (Get-ChildItem $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+              if ($bytes -gt 1GB) { Write-Host ("{0,8:N1}  {1}" -f ($bytes/1GB), $_.FullName) }
+            } | Sort-Object -Descending
             Write-Host "== Tools =="
             git --version
             node --version
             python --version
-            corepack --version
+            if (Get-Command corepack -ErrorAction SilentlyContinue) { corepack --version } else { Write-Host "corepack: MISSING (build job installs Node 24 + corepack)" }
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             if (Test-Path $vswhere) {
               & $vswhere -latest -products * -property installationPath
@@ -79,10 +99,82 @@ commands:
             }
             Write-Host "== Pins and patch stacks =="
             python scripts/brave_sync.py --pins
-            if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 150) {
-              Write-Error "Only $freeGiB GiB free; Brave initialization requires at least 150 GiB."
+            if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 110) {
+              Write-Error "Only $freeGiB GiB free after cleanup; Brave build gate is 110 GiB (no-history checkout + component out). See disk consumers above."
               exit 1
             }
+
+
+  cleanup-image:
+    description: >-
+      Delete safe preinstalled bloat from the CircleCI Windows image to
+      free disk for the Brave checkout. First probe: 51.4 GiB free of
+      200 GiB. Removed (none needed to build Brave/Chromium): Android
+      SDK, Docker data, SQL Server, Service Fabric, Miniconda, Go, Ruby,
+      OpenJDK, AWS/Azure/gcloud CLIs, .NET SDKs, hosted tool cache,
+      hibernation file, Windows temp/update caches. Visual Studio is
+      NOT removed: Chromium needs its MSVC/SDK. Every removal is
+      best-effort and reported; the disk gate runs after this step.
+      Estimated reclaim 50-90 GiB depending on image vintage.
+    steps:
+      - run:
+          name: Cleanup preinstalled image bloat
+          no_output_timeout: 30m
+          command: |
+            $ErrorActionPreference = 'Continue'
+            function FreeGiB { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
+            Write-Host "Free before cleanup: $(FreeGiB) GiB"
+            powercfg /hibernate off 2>$null
+            $targets = @(
+              'C:\Android','C:\hostedtoolcache','C:\ProgramData\Docker',
+              'C:\Program Files\Docker','C:\Program Files\Microsoft SQL Server',
+              'C:\Program Files\Microsoft Service Fabric','C:\Miniconda3',
+              'C:\Program Files\Go','C:\Ruby*','C:\Program Files\Java',
+              'C:\Program Files\Amazon','C:\Program Files (x86)\Microsoft SDKs\Azure',
+              'C:\Program Files\Google\Cloud SDK','C:\Program Files\dotnet',
+              'C:\Windows\Temp','C:\Windows\SoftwareDistribution\Download',
+              'C:\ProgramData\chocolatey\lib-bkp','C:\Users\circleci\AppData\Local\Temp'
+            )
+            foreach ($target in $targets) {
+              foreach ($item in @(Get-Item $target -ErrorAction SilentlyContinue)) {
+                $before = FreeGiB
+                Remove-Item $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Host ("removed {0}: +{1} GiB" -f $item.FullName, [math]::Round((FreeGiB) - $before, 1))
+              }
+            }
+            # Docker service/data may need the service stopped first.
+            Stop-Service docker -Force -ErrorAction SilentlyContinue
+            Remove-Item 'C:\ProgramData\Docker' -Recurse -Force -ErrorAction SilentlyContinue
+            # Component store cleanup (superseded updates); best effort.
+            Dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase 2>$null | Select-Object -Last 3
+            Write-Host "Free after cleanup: $(FreeGiB) GiB"
+
+  install-node24:
+    description: >-
+      Brave needs Node >=24.16 <25 plus corepack/pnpm; the image ships
+      Node 26 without corepack (first probe). Install the official
+      Node 24 LTS zip side-by-side and put it first on the machine PATH
+      so later steps (new PowerShell processes) see it.
+    steps:
+      - run:
+          name: Install Node 24 LTS + corepack
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $index = Invoke-RestMethod 'https://nodejs.org/dist/index.json'
+            $version = ($index | Where-Object { $_.version -like 'v24.*' } | Select-Object -First 1).version.TrimStart('v')
+            Write-Host "Latest Node 24: $version"
+            $zip = "$env:TEMP\node-v$version-win-x64.zip"
+            Invoke-WebRequest "https://nodejs.org/dist/v$version/node-v$version-win-x64.zip" -OutFile $zip
+            Expand-Archive $zip -DestinationPath 'C:\reb-tools' -Force
+            $nodeDir = "C:\reb-tools\node-v$version-win-x64"
+            $machinePath = [Environment]::GetEnvironmentVariable('Path','Machine')
+            [Environment]::SetEnvironmentVariable('Path', "$nodeDir;$machinePath", 'Machine')
+            $env:Path = "$nodeDir;$env:Path"
+            node --version
+            npm install -g corepack
+            corepack enable
+            corepack --version
+            corepack pnpm --version
 
 jobs:
   brave-probe:
@@ -95,7 +187,7 @@ jobs:
           name: Probe verdict
           command: |
             Write-Host "Probe only: no Brave checkout was downloaded and no build ran."
-            Write-Host "If disk >= 150 GiB, Node >= 24.16 and VS2022 are reported above,"
+            Write-Host "Build job cleans image bloat and installs Node 24 first; approve the hold to start."
             Write-Host "approve the hold job in this workflow to start the full build."
 
   brave-build:
@@ -103,6 +195,8 @@ jobs:
     steps:
       - checkout
       - prepare-checkout
+      - cleanup-image
+      - install-node24
       - environment-report:
           require-disk: true
 
