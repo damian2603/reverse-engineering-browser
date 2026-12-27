@@ -90,6 +90,57 @@ commands:
               }
               Write-Host "git guard $($pair[0])=$value"
             }
+            # CircleCI checked this repo out BEFORE the guards above, with
+            # the image git defaults (autocrlf on): patch and overlay files
+            # may hold CRLF bytes, and git apply against LF checkouts would
+            # fail on context lines. Re-materialize them now that autocrlf
+            # is off (.gitattributes also pins *.patch to eol=lf).
+            foreach ($tree in @('browser\integration\brave\patches',
+                                'browser\integration\brave\overlay')) {
+              if (Test-Path $tree) {
+                Remove-Item $tree -Recurse -Force
+                git checkout -- $tree
+                if ($LASTEXITCODE -ne 0) { throw "re-checkout of $tree failed" }
+              }
+            }
+            $crlf = @(Get-ChildItem 'browser\integration\brave\patches' -Recurse -Filter '*.patch' |
+              Where-Object { [IO.File]::ReadAllText($_.FullName).Contains("`r`n") })
+            if ($crlf.Count -gt 0) { throw "patch files still contain CRLF: $($crlf[0].FullName)" }
+            Write-Host "patch stack is LF-clean"
+            # Toolchain env for every later step (machine scope, same
+            # mechanism install-node24 relies on for PATH; critical steps
+            # also set these in-process). DEPOT_TOOLS_WIN_TOOLCHAIN=0 makes
+            # depot_tools use the locally installed VS instead of trying a
+            # Google-internal toolchain; vs2022_install points Chromium's
+            # toolchain detection at the VS install vswhere reports (the
+            # image ships VS 18 BuildTools; Chromium 157's setup script
+            # keys off vs2022_install). DEPOT_TOOLS_UPDATE=0 keeps the
+            # pinned depot_tools from self-updating mid-build.
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath } else { $null }
+            $buildEnv = @{
+              'DEPOT_TOOLS_WIN_TOOLCHAIN' = '0'
+              'DEPOT_TOOLS_UPDATE' = '0'
+              'SISO_LIMITS' = 'local=4'
+            }
+            if ($vsPath) { $buildEnv['vs2022_install'] = $vsPath; $buildEnv['vs2026_install'] = $vsPath }
+            foreach ($key in $buildEnv.Keys) {
+              [Environment]::SetEnvironmentVariable($key, $buildEnv[$key], 'Machine')
+              Set-Item "env:$key" $buildEnv[$key]
+              Write-Host "env $key=$($buildEnv[$key])"
+            }
+            # Defender scanning every object file measurably slows Chromium
+            # builds; exclusion is best-effort (tamper protection may refuse).
+            try {
+              Add-MpPreference -ExclusionPath 'C:\reb' -ErrorAction Stop
+              Write-Host "Defender exclusion added for C:\reb"
+            } catch { Write-Host "Defender exclusion refused (continuing): $($_.Exception.Message)" }
+            # OS long paths, best-effort; git core.longpaths above is the
+            # load-bearing guard for checkouts.
+            try {
+              Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' `
+                -Name LongPathsEnabled -Value 1 -ErrorAction Stop
+            } catch { Write-Host "LongPathsEnabled not set (continuing)" }
 
   environment-report:
     description: Disk, toolchain and pin report; fails only on disk < 100 GiB in build mode (after cleanup).
@@ -118,6 +169,16 @@ commands:
             } else {
               Write-Host "vswhere not found: Visual Studio installation unknown"
             }
+            Write-Host "== Windows SDKs / ATL / RAM =="
+            $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+            if (Test-Path $kits) { Get-ChildItem $kits -Directory | ForEach-Object { Write-Host "SDK $($_.Name)" } }
+            else { Write-Host "Windows Kits Include not found" }
+            if (Test-Path $vswhere) {
+              $atl = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+              Write-Host "VS with ATL/MFC (Chromium requires it): $atl"
+            }
+            $os = Get-CimInstance Win32_OperatingSystem
+            Write-Host ("RAM free {0} GiB of {1} GiB" -f [math]::Round($os.FreePhysicalMemory/1MB,1), [math]::Round($os.TotalVisibleMemorySize/1MB,1))
             Write-Host "== Pins and patch stacks =="
             python scripts/brave_sync.py --pins
             if ('<< parameters.require-disk >>' -eq 'true' -and $freeGiB -lt 100) {
@@ -260,6 +321,8 @@ jobs:
           no_output_timeout: 120m
           command: |
             $ErrorActionPreference = 'Stop'
+            $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
+            $env:DEPOT_TOOLS_UPDATE = '0'
             $root = (Get-Location).Path
             $braveDir = Join-Path $root 'browser\worktree\src\brave'
             $braveRev = (Get-Content 'browser\config\brave-core.rev' -Raw).Trim()
@@ -339,7 +402,8 @@ jobs:
                 Start-Sleep -Seconds 60
                 $lines = @(Get-Content "$root\brave-init.log" -ErrorAction SilentlyContinue)
                 if ($lines.Count -gt $shown) { $lines[$shown..($lines.Count-1)] | ForEach-Object { Write-Host $_ }; $shown = $lines.Count }
-                else { Write-Host "[heartbeat] brave init still running $(Get-Date -Format HH:mm:ss)" }
+                $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+                Write-Host "[heartbeat] brave init still running $(Get-Date -Format HH:mm:ss), $freeGiB GiB free on C:"
               }
               Get-Content "$root\brave-init.err.log" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
               # WaitForExit + Refresh: after the HasExited polling loop
@@ -368,37 +432,85 @@ jobs:
             python scripts/brave_sync.py --apply --receipt build\circleci-brave-sync-receipt.json
             if ($LASTEXITCODE -ne 0) { throw 'brave_sync --apply failed; a rerun resumes from the applied patch prefix' }
 
-      # Windows equivalent of brave-toolchain.sh gen + build: gn from the
-      # Chromium checkout, component build, symbols off (fast-browser-builds).
+      # Brave's own prepare stage creates the component GN args
+      # (args_generated.gni importing brave_defaults, is_debug=false,
+      # branding/policy copies into the Chromium tree) - the same stage
+      # scripts/build-integrated-brave.sh runs on macOS before compiling.
+      # A hand-rolled `gn gen --args=is_component_build=true ...` would
+      # silently produce an is_debug=true build without Brave defaults:
+      # far more disk, DCHECKs on, wrong channel. After prepare, append
+      # the symbol_level=0 overrides fast-browser-builds.md prescribes to
+      # the user-editable args.gn (Brave regenerates args_generated.gni
+      # on build but preserves args.gn overrides).
       - run:
-          name: gn gen out\Component_x64
+          name: Brave prepare (component GN args) + symbol_level=0
           no_output_timeout: 60m
           command: |
             $ErrorActionPreference = 'Stop'
-            $src = Join-Path (Get-Location).Path 'browser\worktree\src'
-            $gn = Join-Path $src 'buildtools\win\gn.exe'
-            if (-not (Test-Path $gn)) { throw "gn.exe missing at $gn; init did not finish the Chromium checkout" }
-            Push-Location $src
+            $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
+            $env:DEPOT_TOOLS_UPDATE = '0'
+            $root = (Get-Location).Path
+            $braveDir = Join-Path $root 'browser\worktree\src\brave'
+            Push-Location $braveDir
             try {
-              & $gn gen 'out\Component_x64' '--args=is_component_build=true symbol_level=0 target_cpu="x64"'
-              if ($LASTEXITCODE -ne 0) { throw "gn gen failed with exit code $LASTEXITCODE" }
+              corepack pnpm run build -- Component --target_os=win --target_arch=x64 --prepare_only
+              if ($LASTEXITCODE -ne 0) { throw "brave prepare failed with exit code $LASTEXITCODE" }
             } finally { Pop-Location }
+            $src = Join-Path $root 'browser\worktree\src'
+            $outDir = @('out\Component_x64', 'out\Component') |
+              Where-Object { Test-Path (Join-Path $src "$_\args.gn") } |
+              Select-Object -First 1
+            if (-not $outDir) {
+              Get-ChildItem (Join-Path $src 'out') -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host "out candidate: $($_.Name)" }
+              throw 'prepare did not create out/Component_x64/args.gn (or out/Component)'
+            }
+            Write-Host "Brave output directory: $outDir"
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            Set-Content -Path build\out-dir.txt -Value $outDir
+            $generated = Join-Path $src "$outDir\args_generated.gni"
+            if (Test-Path $generated) {
+              Write-Host "== args_generated.gni =="
+              Get-Content $generated | ForEach-Object { Write-Host $_ }
+              if ((Get-Content $generated -Raw) -match 'is_debug\s*=\s*true') {
+                throw 'generated args say is_debug=true; refusing a debug build (disk/time)'
+              }
+            } else { Write-Host "WARNING: no args_generated.gni in $outDir" }
+            $argsGn = Join-Path $src "$outDir\args.gn"
+            $argsText = Get-Content $argsGn -Raw
+            foreach ($override in @('symbol_level = 0', 'blink_symbol_level = 0', 'v8_symbol_level = 0')) {
+              $key = $override.Split(' ')[0]
+              if ($argsText -notmatch "(?m)^$key\s*=") {
+                Add-Content -Path $argsGn -Value $override
+                Write-Host "args.gn override: $override"
+              }
+            }
+            Write-Host "== args.gn =="
+            Get-Content $argsGn | ForEach-Object { Write-Host $_ }
 
+      # Full component build through Brave's own build command (apply
+      # patches check, gn gen with the prepared args, autoninja with the
+      # default brave target) - mirroring brave-toolchain.sh build on
+      # macOS instead of hand-rolling gn/autoninja invocations.
+      # SISO_LIMITS=local=4 caps parallel clang/lld on 4 vCPU / 16 GB RAM;
+      # uncapped, link steps are the OOM risk.
       - run:
-          name: Build Brave component (autoninja)
+          name: Build Brave component (pnpm run build)
           no_output_timeout: 180m
           command: |
             $ErrorActionPreference = 'Stop'
+            $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
+            $env:DEPOT_TOOLS_UPDATE = '0'
+            $env:SISO_LIMITS = 'local=4'
             $root = (Get-Location).Path
-            $src = Join-Path $root 'browser\worktree\src'
-            $autoninja = Join-Path $src 'brave\vendor\depot_tools\autoninja.bat'
-            if (-not (Test-Path $autoninja)) { $autoninja = 'autoninja' }
-            Push-Location $src
+            $braveDir = Join-Path $root 'browser\worktree\src\brave'
+            $started = Get-Date
+            Push-Location $braveDir
             try {
-              # autoninja is a .bat shim; same Start-Process limitation as
-              # corepack above, so launch it through cmd.exe as well.
+              # corepack is a .cmd shim; Start-Process cannot exec it
+              # directly, so launch through cmd.exe (same as init).
               $build = Start-Process -FilePath $env:ComSpec `
-                -ArgumentList @('/c', "`"$autoninja`" -C out\Component_x64 brave") `
+                -ArgumentList @('/c', 'corepack pnpm run build -- Component --target_os=win --target_arch=x64') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
               $shown = 0
               while (-not $build.HasExited) {
@@ -408,48 +520,87 @@ jobs:
                   $tail = $lines[[math]::Max($shown, $lines.Count - 5)..($lines.Count - 1)]
                   $tail | ForEach-Object { Write-Host $_ }
                   $shown = $lines.Count
-                } else { Write-Host "[heartbeat] brave build still running $(Get-Date -Format HH:mm:ss)" }
+                }
+                $elapsed = [math]::Round(((Get-Date) - $started).TotalMinutes)
+                $freeGiB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+                Write-Host "[heartbeat] brave build ${elapsed}m elapsed, $freeGiB GiB free on C:"
+                if ($freeGiB -lt 5) { Write-Host "WARNING: disk nearly full; build will likely fail" }
               }
               Get-Content "$root\brave-build.err.log" -Tail 50 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
               $build.WaitForExit()
               $build.Refresh()
               $buildCode = $build.ExitCode
               if ($null -eq $buildCode) { $buildCode = -1 }
-              Write-Host "autoninja exit code: $buildCode"
-              if ($buildCode -ne 0) { throw "autoninja failed with exit code $buildCode; see brave-build logs" }
+              Write-Host "brave build exit code: $buildCode"
+              if ($buildCode -ne 0) { throw "brave build failed with exit code $buildCode; see brave-build logs" }
             } finally { Pop-Location }
-            $exe = Join-Path $src 'out\Component_x64\brave.exe'
+            $outDir = (Get-Content build\out-dir.txt -Raw).Trim()
+            $exe = Join-Path $root "browser\worktree\src\$outDir\brave.exe"
             if (-not (Test-Path $exe)) { throw "Build finished but brave.exe is missing at $exe" }
             Write-Host "Built $exe"
 
       - run:
           name: Package component build zip
+          no_output_timeout: 60m
           command: |
             $ErrorActionPreference = 'Stop'
-            $out = 'browser\worktree\src\out\Component_x64'
+            $outDir = (Get-Content build\out-dir.txt -Raw).Trim()
+            $out = "browser\worktree\src\$outDir"
             $stage = 'build\brave-windows-component'
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
-            Copy-Item "$out\brave.exe" $stage
-            Copy-Item "$out\*.dll" $stage -ErrorAction SilentlyContinue
-            Copy-Item "$out\*.pak" $stage -ErrorAction SilentlyContinue
-            Copy-Item "$out\*.dat" $stage -ErrorAction SilentlyContinue
-            Copy-Item "$out\*.bin" $stage -ErrorAction SilentlyContinue
-            if (Test-Path "$out\locales") { Copy-Item "$out\locales" $stage -Recurse }
+            foreach ($pattern in @('*.exe', '*.dll', '*.pak', '*.dat', '*.bin', '*.json')) {
+              Copy-Item "$out\$pattern" $stage -ErrorAction SilentlyContinue
+            }
+            # Runtime subdirectories a component build expects next to the
+            # exe (GPU fallback, locales, preloaded data); copy what exists.
+            foreach ($dir in @('locales', 'swiftshader', 'angledata', 'MEIPreload',
+                               'PrivacySandboxAttestationsPreloaded', 'segmentation_platform',
+                               'hyphen-data', 'ZxcvbnData', 'FirstPartySetsPreloaded',
+                               'WidevineCdm', 'on_device_model')) {
+              if (Test-Path "$out\$dir") { Copy-Item "$out\$dir" $stage -Recurse }
+            }
             if (Test-Path 'build\circleci-brave-sync-receipt.json') {
               Copy-Item 'build\circleci-brave-sync-receipt.json' $stage
             }
-            Compress-Archive -Path "$stage\*" -DestinationPath 'build\brave-windows-component.zip' -Force
-            Get-Item 'build\brave-windows-component.zip' | Format-List Name, Length
+            if (-not (Test-Path "$stage\brave.exe")) { throw 'brave.exe missing from package stage' }
+            $zip = 'build\brave-windows-component.zip'
+            # bsdtar (ships with Windows) zips gigabytes far faster than
+            # Compress-Archive; fall back if it is absent.
+            if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+              tar.exe -a -cf $zip -C $stage .
+              if ($LASTEXITCODE -ne 0) { throw "tar zip failed with exit code $LASTEXITCODE" }
+            } else {
+              Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+            }
+            $item = Get-Item $zip
+            Write-Host ("{0}: {1} MiB" -f $item.Name, [math]::Round($item.Length / 1MB, 1))
+            Write-Host "SHA256: $((Get-FileHash $zip -Algorithm SHA256).Hash)"
 
       - store_artifacts:
           path: build/brave-windows-component.zip
           destination: brave-windows-component.zip
+      # Logs on failure too: without when:always a failed init/build
+      # leaves nothing to debug from but the step tail.
       - store_artifacts:
           path: brave-init.log
           destination: logs/brave-init.log
+          when: always
+      - store_artifacts:
+          path: brave-init.err.log
+          destination: logs/brave-init.err.log
+          when: always
       - store_artifacts:
           path: brave-build.log
           destination: logs/brave-build.log
+          when: always
+      - store_artifacts:
+          path: brave-build.err.log
+          destination: logs/brave-build.err.log
+          when: always
+      - store_artifacts:
+          path: build/circleci-brave-sync-receipt.json
+          destination: logs/circleci-brave-sync-receipt.json
+          when: always
 
 workflows:
   brave-windows:

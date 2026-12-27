@@ -1,4 +1,4 @@
-*.patch -whitespace
+*.patch text eol=lf -whitespace
 # Byte-identical upstream copies; see apps/origin-trace-backend/vendor/README.md.
 apps/origin-trace-backend/vendor/** -whitespace
 # An event stream ends its last event with a blank line.
