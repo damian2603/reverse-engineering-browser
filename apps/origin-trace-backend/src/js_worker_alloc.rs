@@ -120,7 +120,18 @@ fn contain_network() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows containment is assigned by the parent at `CreateProcessW` time
+/// (AppContainer `reb.js-worker.v1`, zero capabilities; see
+/// `windows_platform::spawn_contained_worker`), so the worker only
+/// verifies its token here and fails closed when it was spawned any other
+/// way. Exit codes at the call sites are unchanged (70 graph layout, 74
+/// classify/format, mapped to HTTP 503 by the parent).
+#[cfg(windows)]
+fn contain_network() -> std::io::Result<()> {
+    crate::windows_platform::verify_js_worker_containment()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn contain_network() -> std::io::Result<()> {
     Err(std::io::Error::other(
         "Worker sandbox unavailable on this platform",
@@ -281,14 +292,16 @@ unsafe impl GlobalAlloc for JavaScriptWorkerAllocator {
 #[cfg(all(test, windows))]
 mod tests {
     #[test]
-    fn contain_fails_closed_on_windows_until_network_sandbox_exists() {
+    fn contain_fails_closed_outside_the_appcontainer_on_windows() {
         let error = super::contain().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert!(
             error.to_string().contains("unavailable"),
             "unexpected error: {error}"
         );
-        // Callers map worker containment refusal to HTTP 503 DependencyUnavailable.
+        // This process was not spawned through spawn_contained_worker,
+        // so verification must refuse. Callers map worker containment
+        // refusal to HTTP 503 DependencyUnavailable.
         assert_eq!(crate::graph_layout::worker_main(), 70);
     }
 }
