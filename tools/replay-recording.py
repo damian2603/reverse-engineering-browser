@@ -526,11 +526,13 @@ def _windows_user_only(path):
     reachable by nobody else."""
     api = _win32()
     ctypes = api.ctypes
-    size = 8 + 8 - 4 + api.advapi32.GetLengthSid(api.user_sid)
+    # An ACL header, and one allowed ACE: its header and mask, then the SID.
+    size = 8 + 8 + api.advapi32.GetLengthSid(api.user_sid)
     acl = (ctypes.c_uint64 * ((size + 7) // 8))()
     if (not api.advapi32.InitializeAcl(acl, size, 2) or
             not api.advapi32.AddAccessAllowedAceEx(acl, 2, _INHERIT, _FILE_ALL_ACCESS, api.user_sid)):
-        raise Refused(f"{path}: Windows cannot make it a folder of this user alone")
+        raise Refused(f"{path}: Windows cannot make it a folder of this user alone "
+                      f"(error {ctypes.get_last_error()})")
     status = api.advapi32.SetNamedSecurityInfoW(
         str(path), 1, 0x00000004 | 0x80000000, None, None, acl, None)  # DACL, protected
     if status != 0:
@@ -1201,14 +1203,22 @@ def new_folder(replays):
     except FileExistsError:
         made = False
     if WINDOWS and made:
-        _windows_user_only(replays)
+        try:
+            _windows_user_only(replays)
+        except Refused:
+            replays.rmdir()
+            raise
     private_folder(replays, "place for a replay")
     number = max((int(entry.name) for entry in replays.iterdir() if entry.name.isdecimal()), default=0) + 1
     while True:
         try:
             (replays / str(number)).mkdir(mode=0o700)
             if WINDOWS:
-                _windows_user_only(replays / str(number))
+                try:
+                    _windows_user_only(replays / str(number))
+                except Refused:
+                    (replays / str(number)).rmdir()
+                    raise
             return replays / str(number)
         except FileExistsError:
             number += 1
