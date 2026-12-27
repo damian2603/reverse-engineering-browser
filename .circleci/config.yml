@@ -302,8 +302,10 @@ jobs:
             try {
               # Heartbeat: gclient sync can be silent for long stretches and
               # CircleCI kills steps with no output (see no_output_timeout).
-              $init = Start-Process -FilePath 'corepack' `
-                -ArgumentList @('pnpm','run','init','--target_os=win','--target_arch=x64','--no-history') `
+              # corepack is a .cmd shim; Start-Process cannot exec it directly
+              # ("%1 is not a valid Win32 application"), so go through cmd.exe.
+              $init = Start-Process -FilePath $env:ComSpec `
+                -ArgumentList @('/c', 'corepack pnpm run init --target_os=win --target_arch=x64 --no-history') `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-init.log" -RedirectStandardError "$root\brave-init.err.log"
               $shown = 0
               while (-not $init.HasExited) {
@@ -357,8 +359,10 @@ jobs:
             if (-not (Test-Path $autoninja)) { $autoninja = 'autoninja' }
             Push-Location $src
             try {
-              $build = Start-Process -FilePath $autoninja `
-                -ArgumentList @('-C','out\Component_x64','brave') `
+              # autoninja is a .bat shim; same Start-Process limitation as
+              # corepack above, so launch it through cmd.exe as well.
+              $build = Start-Process -FilePath $env:ComSpec `
+                -ArgumentList @('/c', "`"$autoninja`" -C out\Component_x64 brave") `
                 -NoNewWindow -PassThru -RedirectStandardOutput "$root\brave-build.log" -RedirectStandardError "$root\brave-build.err.log"
               $shown = 0
               while (-not $build.HasExited) {
