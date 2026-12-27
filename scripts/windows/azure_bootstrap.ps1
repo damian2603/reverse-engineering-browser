@@ -317,6 +317,148 @@ function Ensure-WindowsSdk {
   return $script:SdkVersion
 }
 
+
+function Get-ToolchainMissing {
+  # Full Chromium 157 / Brave Windows prerequisite audit (docs:
+  # windows_build_instructions.md): VS 2026 + Desktop development
+  # with C++ (NativeDesktop) + MFC/ATL + SDK 10.0.28000 + SDK
+  # Debugging Tools. The bootstrap installed only the VCTools
+  # workload, which can leave DIA SDK / x86 VC libs / redist out,
+  # and SDK verification checked Include only - so build died one
+  # missing piece at a time (SDK include, then dbghelp.dll,
+  # 2026-12-27). Check everything vs_toolchain/setup_toolchain
+  # will touch, in one list, before prepare/build.
+  $missing = @()
+  $vs = Get-VsPath
+  if (-not $vs) { return @('VS with ATL/MFC (vswhere)') }
+  $msvcRoot = Join-Path $vs 'VC\Tools\MSVC'
+  $msvc = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1
+  if (-not $msvc) { $missing += 'VC tools (VC\Tools\MSVC\<version>)' }
+  else {
+    foreach ($rel in @(
+        'bin\Hostx64\x64\cl.exe', 'bin\Hostx64\x64\link.exe',
+        'bin\Hostx64\x64\lib.exe', 'bin\Hostx64\x64\dumpbin.exe',
+        'include\vector', 'lib\x64\msvcprt.lib', 'lib\x86\msvcprt.lib',
+        'atlmfc\include\atlbase.h', 'atlmfc\lib\x64\atls.lib',
+        'atlmfc\lib\x86\atls.lib')) {
+      if (-not (Test-Path (Join-Path $msvc.FullName $rel))) {
+        $missing += "VC $rel"
+      }
+    }
+    Write-Log "VC tools: $($msvc.Name) at $($msvc.FullName)"
+  }
+  foreach ($rel in @('DIA SDK\bin\amd64\msdia140.dll',
+                     'DIA SDK\include\dia2.h',
+                     'DIA SDK\lib\amd64\diaguids.lib')) {
+    if (-not (Test-Path (Join-Path $vs $rel))) { $missing += $rel }
+  }
+  $redist = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory `
+    -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
+    Select-Object -First 1
+  $crt = $null
+  if ($redist) {
+    $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory `
+      -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+      Select-Object -First 1
+  }
+  if (-not $crt -or -not (Test-Path (Join-Path $crt.FullName 'msvcp140.dll'))) {
+    $missing += 'VC redist x64 CRT (msvcp140.dll)'
+  }
+  $sdk = $script:SdkVersion
+  if (-not $sdk) { $sdk = '10.0.28000.0' }
+  $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+  foreach ($rel in @("Include\$sdk\um\windows.h",
+                     "Include\$sdk\shared\winerror.h",
+                     "Include\$sdk\ucrt\stdio.h",
+                     "Lib\$sdk\um\x64\kernel32.lib",
+                     "Lib\$sdk\um\x86\kernel32.lib",
+                     "Lib\$sdk\ucrt\x64\ucrt.lib",
+                     "bin\$sdk\x64\rc.exe", "bin\$sdk\x64\mt.exe",
+                     'Debuggers\x64\dbghelp.dll',
+                     'Debuggers\x64\dbgcore.dll',
+                     'Debuggers\x64\symsrv.dll',
+                     'Debuggers\x64\cdb.exe')) {
+    if (-not (Test-Path (Join-Path $kits $rel))) { $missing += "SDK $rel" }
+  }
+  return $missing
+}
+
+function Ensure-ToolchainPrereqs {
+  $missing = @(Get-ToolchainMissing)
+  if ($missing.Count -eq 0) {
+    Write-Log 'toolchain prerequisites OK: VC tools x64+x86, ATL/MFC, DIA SDK, VC redist, SDK include/lib/bin, Debugging Tools'
+    return
+  }
+  Write-Log "toolchain prerequisites missing: $($missing -join '; ')"
+  $vs = Get-VsPath
+  if ($vs) {
+    $bootstrapper = Join-Path $WorkDir 'vs_BuildTools.exe'
+    if (-not (Test-Path $bootstrapper)) {
+      Invoke-Download 'https://aka.ms/vs/18/release.ltsc.18.11/vs_BuildTools.exe' $bootstrapper
+    }
+    # NativeDesktop is the documented Chromium workload; VCTools
+    # alone is what left pieces out. Modify is idempotent.
+    Invoke-LoggedCommand -Name 'VS modify NativeDesktop+ATLMFC+SDK' `
+      -CommandLine "`"$bootstrapper`" modify --installPath `"$vs`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
+      -WorkingDirectory $WorkDir -LogBase 'vs-nativedesktop' `
+      -AllowedExitCodes @(0, 3010, 1641)
+    Ensure-DebuggingTools
+  }
+  $missing = @(Get-ToolchainMissing)
+  if ($missing.Count -gt 0) {
+    throw "toolchain prerequisites still missing after VS modify: $($missing -join '; ')"
+  }
+  Write-Log 'toolchain prerequisites OK after VS modify'
+}
+
+function Test-HostTools {
+  # Host tools are skipped with the tools phase on rerun; verify
+  # versions every run so a half-installed tool fails fast here,
+  # not inside pnpm/gclient hours later. Tree tools (clang/lld/gn/
+  # ninja/siso/rust) come from depot_tools/gclient hooks during
+  # init and are only warned about: their exact paths are Brave's
+  # layout, not a host prerequisite.
+  $git = 'C:\Program Files\Git\cmd\git.exe'
+  if (-not (Test-Path $git)) { throw 'git.exe missing; rerun -FromPhase tools' }
+  $gitVer = (& $git --version)
+  if ($gitVer -notmatch 'git version (2\.(4[1-9]|[5-9][0-9])|[3-9]\.)') {
+    throw "git >= 2.41 required by depot_tools; found $gitVer"
+  }
+  if (-not (Test-Path $script:Python)) {
+    throw 'C:\Python312\python.exe missing; rerun -FromPhase tools'
+  }
+  $nodeDir = Get-ChildItem 'C:\reb-tools' -Directory -Filter 'node-v24*-win-x64' `
+    -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $nodeDir) { throw 'Node 24 missing under C:\reb-tools; rerun -FromPhase tools' }
+  $nodeVer = (& (Join-Path $nodeDir.FullName 'node.exe') --version)
+  if ($nodeVer -notmatch '^v24\.(1[6-9]|[2-9][0-9])\.') {
+    throw "Node >=24.16 <25 required by Brave; found $nodeVer"
+  }
+  if (-not (Test-Path (Join-Path $nodeDir.FullName 'corepack.cmd'))) {
+    throw 'corepack.cmd missing next to node.exe'
+  }
+  $longPaths = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' `
+    -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
+  if ($longPaths -ne 1) { throw 'LongPathsEnabled != 1; Chromium checkout needs long paths' }
+  $unlock = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' `
+    -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+  if ($unlock -ne 1) { throw 'Developer Mode not enabled (AppModelUnlock); symlink creation would fail' }
+  $fs = (Get-Volume -DriveLetter C -ErrorAction SilentlyContinue).FileSystem
+  if ($fs -and $fs -ne 'NTFS') { throw "C: is $fs; Chromium requires NTFS" }
+  Write-Log "host tools OK: $gitVer, python $(& $script:Python --version), node $nodeVer, long paths + dev mode on, C: $fs"
+  $src = Join-Path $Root 'browser\worktree\src'
+  if (Test-Path $src) {
+    foreach ($rel in @('third_party\llvm-build\Release+Asserts\bin\clang-cl.exe',
+                       'third_party\llvm-build\Release+Asserts\bin\lld-link.exe',
+                       'buildtools\win\gn.exe')) {
+      if (-not (Test-Path (Join-Path $src $rel))) {
+        Write-Log "WARNING: tree tool not present yet (init/gclient hooks fetch it): $rel"
+      }
+    }
+  }
+}
+
 function Test-CaBundle([string]$Path) {
   if (-not (Test-Path $Path)) { return $false }
   $item = Get-Item $Path
@@ -431,6 +573,8 @@ function Set-BuildEnv {
     throw 'VS with ATL/MFC not found (vswhere); gn toolchain detection would fail obscurely'
   }
   [void](Ensure-WindowsSdk)
+  Ensure-ToolchainPrereqs
+  Test-HostTools
   if ($vs) {
     # Chromium 157 toolchain detection keys off vs2022_install even
     # though the proven install is VS 18.11 (CircleCI pipeline #4).
@@ -528,7 +672,7 @@ function Install-Tools {
     $bootstrapper = Join-Path $WorkDir 'vs_BuildTools.exe'
     Invoke-Download 'https://aka.ms/vs/18/release.ltsc.18.11/vs_BuildTools.exe' $bootstrapper
     Invoke-LoggedCommand -Name 'VS2026 BuildTools install' `
-      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
+      -CommandLine "`"$bootstrapper`" --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Component.VC.ATLMFC --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --includeRecommended" `
       -WorkingDirectory $WorkDir -LogBase 'vs-install' `
       -AllowedExitCodes @(0, 3010, 1641)  # 3010/1641: reboot advised, install complete
   }
