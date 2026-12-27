@@ -2545,7 +2545,7 @@ mod tests {
     /// load by `BLOCK_NON_MICROSOFT_BINARIES` shows up here as a non-zero
     /// exit with no probe marker — that is the assessment signal, so this
     /// helper reports instead of asserting.
-    fn run_mitigation_probe(assessment_bits: u64) -> (i32, String, String) {
+    fn run_mitigation_probe(assessment_bits: u64) -> (u32, String, String) {
         use std::io::Read as _;
         let exe = std::env::current_exe().unwrap();
         let mut child = spawn_contained_worker_with_assessment(
