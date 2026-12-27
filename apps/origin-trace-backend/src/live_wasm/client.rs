@@ -4,22 +4,25 @@
 use super::{
     MAGIC, MAX_ARGS, MAX_NAME_BYTES, MAX_PAYLOAD, MEMORY_SLICE, NEXT_REQUEST, OP_CALL_EXPORT,
     OP_CALL_FUNCTION, OP_LIST, OP_READ, OP_WRITE, REQUEST_HEADER, RESPONSE_HEADER, Status, VERSION,
-    silence_sigpipe, unavailable, uncertain, write_msg,
+    unavailable, uncertain,
 };
+#[cfg(unix)]
+use super::{silence_sigpipe, write_msg};
 use crate::{
     error::{Cause, Error, Result},
     validation,
 };
 use serde_json::{Value, json};
 use std::{
-    io::Read,
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::UnixStream,
-    },
+    io::{Read, Write},
     path::Path,
     sync::atomic::Ordering,
     time::Duration,
+};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    net::UnixStream,
 };
 
 pub(super) fn encode_action(action: &str, value: &Value) -> Result<(u16, Vec<u8>)> {
@@ -134,19 +137,7 @@ pub(super) fn exchange(
     epoch: u64,
     payload: &[u8],
 ) -> Result<Value> {
-    trusted_socket(socket)?;
-    let mut stream = UnixStream::connect(socket).map_err(|_| {
-        unavailable(
-            "The live Wasm command peer is not available. No memory was read or written and no function was entered.",
-        )
-    })?;
-    silence_sigpipe(&stream);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| unavailable("The live Wasm command peer could not be timed."))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| unavailable("The live Wasm command peer could not be timed."))?;
+    let mut stream = connect(socket)?;
     let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let mut request = Vec::with_capacity(REQUEST_HEADER + payload.len());
     request.extend_from_slice(&MAGIC.to_le_bytes());
@@ -161,7 +152,7 @@ pub(super) fn exchange(
     request.extend_from_slice(&len.to_le_bytes());
     request.extend_from_slice(&0u32.to_le_bytes());
     request.extend_from_slice(payload);
-    write_msg(&mut stream, &request).map_err(|_| {
+    write_request(&mut stream, &request).map_err(|_| {
         uncertain(
             Cause::Disconnected,
             "The live Wasm command peer disconnected after the command was sent. Whether it ran is unknown.",
@@ -281,6 +272,7 @@ fn decode_response(bytes: &[u8]) -> Option<ResponseHeader> {
     })
 }
 
+#[cfg(unix)]
 fn trusted_socket(path: &Path) -> Result<()> {
     let parent = path
         .parent()
@@ -307,4 +299,49 @@ fn trusted_socket(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// One bounded connection to the peer, verified before anything is
+/// written. Unix: a private user socket in a private directory. Windows:
+/// the named pipe for the socket path, peer-SID and DACL verified by
+/// `local_pipe` with zero bytes sent to an unverified peer and no token
+/// or hello in this protocol to leak (GEMINI-NEXT slice 3).
+#[cfg(unix)]
+fn connect(socket: &Path) -> Result<UnixStream> {
+    trusted_socket(socket)?;
+    let stream = UnixStream::connect(socket).map_err(|_| {
+        unavailable(
+            "The live Wasm command peer is not available. No memory was read or written and no function was entered.",
+        )
+    })?;
+    silence_sigpipe(&stream);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| unavailable("The live Wasm command peer could not be timed."))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| unavailable("The live Wasm command peer could not be timed."))?;
+    Ok(stream)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> Result<crate::local_pipe::PipeStream> {
+    crate::local_pipe::connect_verified(socket, Duration::from_secs(2)).map_err(|_| {
+        unavailable(
+            "The live Wasm command peer is not available. No memory was read or written and no function was entered.",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn write_request(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    write_msg(stream, bytes)
+}
+
+#[cfg(windows)]
+fn write_request(
+    stream: &mut crate::local_pipe::PipeStream,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    stream.write_all(bytes)
 }
