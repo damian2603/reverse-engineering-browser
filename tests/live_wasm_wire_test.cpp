@@ -412,6 +412,41 @@ void Registry() {
   Expect(!registry.Unregister(reb::NativeLiveWasmAttachment{99, 3, 4, 5}),
          "stale identity cannot unregister");
   Expect(registry.Unregister(attachment), "own identity unregisters");
+
+  // Memory/exports entry: invalid refused, valid list is ready, known
+  // names still unavailable (nothing entered), unknown/signature exact.
+  reb::NativeLiveWasmEntry entry;
+  entry.attachment = attachment;
+  entry.memories = {{"m", 64, false}};
+  entry.exports = {{"f", false, {1}, {1}}, {"m", true, {}, {}}};
+  entry.functions = {{0, {1}, {1}, "f"}};
+  Expect(registry.RegisterEntry(entry), "entry registers");
+  NativeLiveWasmRequest list;
+  list.operation = NativeLiveWasmOperation::kList;
+  list.request_id = 8;
+  const auto ready = reb::NativeLiveWasmAnswerJudged(registry, list, {}, std::nullopt);
+  Expect(ready.status == NativeLiveWasmStatus::kOk &&
+             ready.payload.find("\"availability\":\"ready\"") != std::string::npos &&
+             ready.payload.find("\"byte_length\":64") != std::string::npos,
+         "list with entry is ready");
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, request, payload, std::nullopt)
+                 .status == NativeLiveWasmStatus::kUnavailable,
+         "known memory read stays unavailable, not invented");
+  NativeLiveWasmRequest oob = request;
+  const std::vector<std::byte> oob_payload = {
+      std::byte{1}, std::byte{0}, std::byte{'m'}, std::byte{64}, std::byte{0},
+      std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0}, std::byte{0},
+      std::byte{0}};
+  oob.payload_size = static_cast<std::uint32_t>(oob_payload.size());
+  Expect(reb::NativeLiveWasmAnswerJudged(registry, oob, oob_payload, std::nullopt)
+                 .status == NativeLiveWasmStatus::kOutOfBounds,
+         "slice past entry memory is out_of_bounds");
+  reb::NativeLiveWasmEntry bad = entry;
+  bad.memories = {{"m", 2097152, false}};
+  Expect(!registry.RegisterEntry(bad), "oversize memory entry refused");
+  Expect(registry.entry().has_value() &&
+             registry.entry()->memories[0].byte_length == 64,
+         "refused entry changes nothing");
 }
 
 }  // namespace

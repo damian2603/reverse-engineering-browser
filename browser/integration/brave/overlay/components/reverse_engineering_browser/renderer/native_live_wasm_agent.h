@@ -34,9 +34,22 @@ class NativeLiveWasmAgent final : public content::RenderFrameObserver,
   // the real instance. Null when the experiment is off for this frame.
   static NativeLiveWasmRegistry* RegistryForFrame(content::RenderFrame* frame);
 
+  // The dispatch hook's registration: it knows the frame id, instance and
+  // document token of the instance it is attached to; the agent supplies
+  // its document epoch. False when no agent owns the frame (experiment
+  // off) -- registration then simply does not happen.
+  static bool RegisterDispatchInstance(std::uint64_t frame_id,
+                                       std::uint64_t instance_id,
+                                       std::uint64_t document_token_high,
+                                       std::uint64_t document_token_low);
+  // The memory/exports/functions entry for the attached instance.
+  static bool RegisterInstanceEntry(std::uint64_t frame_id,
+                                    const NativeLiveWasmEntry& entry);
+
  private:
   explicit NativeLiveWasmAgent(content::RenderFrame* frame);
   void OnDestruct() override;
+  void DidCommitProvisionalLoad(ui::PageTransition transition) override;
   void Bind(mojo::PendingAssociatedReceiver<mojom::NativeLiveWasmAgent> receiver);
   void Command(std::uint16_t operation,
                std::uint64_t instance_id,
@@ -48,6 +61,7 @@ class NativeLiveWasmAgent final : public content::RenderFrameObserver,
                CommandCallback callback) override;
 
   NativeLiveWasmRegistry registry_;
+  std::uint64_t document_epoch_ = 1;
   mojo::AssociatedReceiver<mojom::NativeLiveWasmAgent> receiver_{this};
 };
 

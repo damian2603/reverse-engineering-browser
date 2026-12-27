@@ -30,6 +30,11 @@ std::map<content::RenderFrame*, NativeLiveWasmAgent*>& Agents() {
   return agents;
 }
 
+std::map<std::uint64_t, NativeLiveWasmAgent*>& AgentsByFrameId() {
+  static std::map<std::uint64_t, NativeLiveWasmAgent*> agents;
+  return agents;
+}
+
 std::mutex& AgentsMutex() {
   static std::mutex mutex;
   return mutex;
@@ -63,10 +68,42 @@ NativeLiveWasmRegistry* NativeLiveWasmAgent::RegistryForFrame(
   return found == Agents().end() ? nullptr : &found->second->registry_;
 }
 
+bool NativeLiveWasmAgent::RegisterDispatchInstance(
+    const std::uint64_t frame_id,
+    const std::uint64_t instance_id,
+    const std::uint64_t document_token_high,
+    const std::uint64_t document_token_low) {
+  const std::lock_guard<std::mutex> lock(AgentsMutex());
+  // The hook's frame id is the probe's, not a routing id; with more than
+  // one agent the owning frame is ambiguous and registration refuses
+  // rather than attaching the instance to the wrong document.
+  (void)frame_id;
+  if (Agents().size() != 1) {
+    return false;
+  }
+  NativeLiveWasmAgent* agent = Agents().begin()->second;
+  return agent->registry_.Register(NativeLiveWasmAttachment{
+      instance_id, document_token_high, document_token_low,
+      agent->document_epoch_});
+}
+
+bool NativeLiveWasmAgent::RegisterInstanceEntry(
+    const std::uint64_t frame_id,
+    const NativeLiveWasmEntry& entry) {
+  const std::lock_guard<std::mutex> lock(AgentsMutex());
+  (void)frame_id;
+  if (Agents().size() != 1 ||
+      entry.attachment.document_epoch != Agents().begin()->second->document_epoch_) {
+    return false;
+  }
+  return Agents().begin()->second->registry_.RegisterEntry(entry);
+}
+
 NativeLiveWasmAgent::NativeLiveWasmAgent(content::RenderFrame* frame)
     : content::RenderFrameObserver(frame) {
   const std::lock_guard<std::mutex> lock(AgentsMutex());
   Agents()[frame] = this;
+  AgentsByFrameId()[static_cast<std::uint64_t>(frame->GetRoutingID())] = this;
   frame->GetAssociatedInterfaceRegistry()
       ->AddInterface<mojom::NativeLiveWasmAgent>(
           base::BindRepeating(&NativeLiveWasmAgent::Bind,
@@ -79,8 +116,20 @@ void NativeLiveWasmAgent::OnDestruct() {
   {
     const std::lock_guard<std::mutex> lock(AgentsMutex());
     Agents().erase(render_frame());
+    AgentsByFrameId().erase(
+        static_cast<std::uint64_t>(render_frame()->GetRoutingID()));
   }
   delete this;
+}
+
+void NativeLiveWasmAgent::DidCommitProvisionalLoad(
+    ui::PageTransition /*transition*/) {
+  // A new document detaches the old instance: epoch moves, entry clears,
+  // commands naming the old document earn stale_document/unavailable.
+  ++document_epoch_;
+  if (const auto attachment = registry_.attachment()) {
+    registry_.Unregister(*attachment);
+  }
 }
 
 void NativeLiveWasmAgent::Bind(

@@ -31,9 +31,15 @@ renderers and creates the agent, `native_live_wasm.mojom` carries the
 command hop, and the attachment registry
 (`native_live_wasm_registry.h`) judges identity before it —
 `stale_document` before `instance_mismatch`, a stale identity cannot
-unregister its replacement. What is still missing is the capture hook
-registering a real instance and the agent entering it, so the host still
-has nothing to enter. A list therefore returns
+unregister its replacement. The dispatch hook now registers the
+instance identity it is attached to (`RegisterDispatchInstance`, refused
+when the owning frame is ambiguous), and the agent accepts a validated
+memory/exports/functions entry (`RegisterInstanceEntry`): with an entry a
+list returns the ready state, unknown names, out-of-bounds slices and
+signature mismatches are refused exactly, and known actions still stay
+`unavailable` with `entered: false`. What is still missing is the hook
+supplying that entry from the real instance and the agent entering it, so
+no memory is read or written and no function is called yet. A list therefore returns
 `availability: unsupported` and `reason: browser_command_unsupported`, with
 null budget and counters and no attachments — the same state the backend
 reports when `--live-wasm-socket` is unset. A well-formed action is refused
