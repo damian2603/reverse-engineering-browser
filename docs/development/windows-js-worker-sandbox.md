@@ -19,12 +19,23 @@ travels in argv (flag, or the exact `__reb_javascript_worker_*` libtest
 entry in a harness), never in the environment. Test un-gating (section
 8.4) is done: every test gated only because `contain()` failed closed
 now runs on Windows (lib 1453 -> 1553 passed, Windows Rust run
-52074156309 green), including the graph layout tests. Still gated are
-the Unix-only fault-injection tests (`timeout`/`crash`/`protocol`/
-`capabilities`, graph faults), whose fault travels in the environment a
-contained worker does not inherit; they need Windows equivalents.
-Mitigation policies, LPAC and job memory/CPU backstops remain slice-3
-hardening, still unmeasured. Two operational notes from the un-gating:
+52074156309 green), including the graph layout tests. Slice 3 has
+also landed (2026-12-27, Windows Rust run 52140174937 green: lib 1557
+passed, 1843 total, 0 failed): the fault-injection tests are un-gated
+with the fault travelling in argv (`reb-js-test-fault=...` /
+`reb-graph-test-fault=...`, no leading dashes because libtest rejects
+unknown options but accepts an extra filter pattern), mitigation
+policies are on (extension points disabled, no remote-device or
+low-label images; `BLOCK_NON_MICROSOFT_BINARIES` and dynamic-code
+prohibition stay off until proven against the real DLL set), and job
+memory/CPU backstops are set (memory at the allocator ceiling plus
+4 GiB so the `REBJSOOM` refusal fires first, CPU at eight times the
+wall-clock deadline). LPAC was evaluated and rejected for now: the
+ALL APPLICATION PACKAGES opt-out breaks `WSAStartup` inside the
+worker (`WSASYSCALLFAILURE` 10107, run 52125675657), and the
+contained probe needs Winsock initialized to observe the loopback
+denial. The Unix-only `capabilities` fault test stays Unix; its
+Windows analogue is the contained probe. Two operational notes from the un-gating:
 fixture sources named by digest need `eol=lf` pinned in
 `.gitattributes` or a Windows checkout rewrites them CRLF, and contained
 spawns under parallel load race on profile creation / the exe ACL
