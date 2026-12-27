@@ -1,7 +1,7 @@
 # Windows live-session launcher (draft)
 
 `run_live_session.py` is the Windows counterpart of
-`scripts/run-live-session.sh`, drafted in a prep clone and not yet landed.
+`scripts/run-live-session.sh`, landed on `windows-port-jaga`.
 Python over PowerShell: pure logic is unit-testable anywhere
 (`test_run_live_session.py`), Win32 parts are small `ctypes` calls, and
 argument quoting is `subprocess` list form instead of shell strings.
@@ -14,10 +14,20 @@ readiness (never a probe connect), one Job Object with
 opened `EVENT_MODIFY_STATE`-only, fail-closed startup with reverse-order
 stop.
 
-Not yet: Brave launch/profile/flags, Shields lists, VM analyzer, native
-Console binding read, session summary, recorder drain/verify on stop.
-Those land with the overlay and launcher slices that own them; the backend
-must also be green on Windows (PR #2) before this starts a real session.
+Brave starts last (after the backend endpoint), when `--brave-binary` is
+given: profile defaults to a fresh user-only `brave-profile/` inside the
+session directory (`--brave-profile` for a shared one), switches mirror
+`scripts/live-session/browser.sh` including the identical `--reb-*-socket`
+strings, recording mode adds `--reb-complete-recording` +
+`--reb-recorder-socket` + `--v8-cache-options=none`, `--native-console`
+adds the console switches, and `--start-url` opens one page.
+`--shields-lists` loads lists already in the profile: the component
+updater is pointed at an unused loopback port and startup waits up to 30s
+for both compiled adblock engines, reporting `loaded` or explicitly
+`not_confirmed`. Installing/updating Shields lists is not ported yet.
+
+Not yet: Shields list installation, VM analyzer, native Console binding
+read, session summary, recorder drain/verify on stop.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`. The Win32 layer
@@ -37,11 +47,8 @@ python scripts/windows/test_launcher_smoke.py build-windows/Release
 python scripts/windows/test_launcher_smoke.py build-windows/Release --check-plan
 ```
 
-To wire it into Windows CI, add this step to
-`.github/workflows/windows.yml` after the existing end-to-end step
-(workflow edits are Damian/Gemini's; Jaga's GitHub app gets 403 there).
-Also add `scripts/windows/**` to the push `paths:` filters so launcher
-changes trigger the workflow:
+Wired into Windows CI by Gemini (launcher smoke step + `scripts/windows/**`
+path filter in `.github/workflows/windows.yml`):
 
 ```yaml
       - name: Run the Windows launcher smoke test

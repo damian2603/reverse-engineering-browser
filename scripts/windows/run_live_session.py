@@ -24,8 +24,16 @@ Contract, mirrored from scripts/run-live-session.sh + live-session/*.sh:
   * any failure before Brave starts stops everything already started and
     exits non-zero: fail closed, no partial session.
 
-Not yet: Brave launch/profile/flags, Shields lists, VM analyzer, summary.
-Those stay with the overlay/launcher slices that own them.
+Brave starts last, after the backend endpoint is ready, with the macOS
+switch contract (scripts/live-session/browser.sh): user-data-dir profile,
+background networking/sync/component-update off, and the --reb-* capture
+switches carrying the identical socket strings. Shields lists already in
+the profile stay loadable by pointing the component updater at an unused
+loopback port and waiting for the compiled adblock engines, exactly as on
+macOS; installing/updating the lists themselves is not ported yet.
+
+Not yet: Shields list installation, VM analyzer, summary, console binding
+read. Those stay with the slices that own them.
 """
 
 from __future__ import annotations
@@ -137,6 +145,10 @@ class SessionPaths:
         return self.session_dir / "broker.token"
 
     @property
+    def brave_profile(self) -> Path:
+        return self.session_dir / "brave-profile"
+
+    @property
     def endpoint_file(self) -> Path:
         return self.session_dir / "research-ui.endpoint"
 
@@ -210,6 +222,9 @@ class Options:
     disk_reserve_mib: int | None = None
     brave_binary: Path | None = None
     brave_profile: Path | None = None
+    start_url: str | None = None
+    shields_lists: bool = False
+    native_console: bool = False
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -218,6 +233,12 @@ class Options:
             raise LauncherError("category mask / duration out of range")
         if self.disk_reserve_mib is not None and self.disk_reserve_mib < 0:
             raise LauncherError("disk reserve out of range")
+        if self.brave_profile is not None and not self.brave_profile.is_absolute():
+            raise LauncherError("Brave profile must be an absolute path")
+        if self.start_url is not None and not self.start_url.startswith(
+            ("http://", "https://", "about:")
+        ):
+            raise LauncherError(f"start URL scheme refused: {self.start_url!r}")
 
 
 def broker_command(binaries: Binaries, paths: SessionPaths, options: Options) -> list[str]:
@@ -310,6 +331,73 @@ def backend_command(
         command += ["--session-light-recording",
                     "--recording-directory", str(paths.recording_dir)]
     return command
+
+
+def brave_profile_dir(paths: SessionPaths, options: Options) -> Path:
+    """Explicit shared profile, else a fresh one inside the session dir."""
+    return options.brave_profile or paths.brave_profile
+
+
+def brave_command(
+    binaries: Binaries, paths: SessionPaths, options: Options
+) -> list[str]:
+    """Brave argv, mirroring scripts/live-session/browser.sh.
+
+    Socket switches carry the identical strings the helpers listen on;
+    spelling drift would derive a different pipe name and fail closed.
+    """
+    if options.brave_binary is None:
+        raise LauncherError("Brave launch requested without --brave-binary")
+    command = [
+        str(options.brave_binary),
+        f"--user-data-dir={brave_profile_dir(paths, options)}",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--no-default-browser-check",
+        "--no-first-run",
+        "--hide-crash-restore-bubble",
+        f"--reb-broker-socket={paths.broker_socket}",
+        f"--reb-artifact-socket={paths.artifact_socket}",
+        f"--reb-broker-token-file={paths.token_file}",
+        f"--reb-session-id={paths.session_id}",
+        f"--reb-category-mask={options.category_mask}",
+        f"--reb-duration-seconds={options.duration_seconds}",
+    ]
+    # --disable-component-update also stops Brave reading lists the profile
+    # already holds; with lists, point the updater at an unused loopback
+    # port instead (browser.sh does the same).
+    if options.shields_lists:
+        command.append("--component-updater=url-source=http://127.0.0.1:9/")
+    else:
+        command.append("--disable-component-update")
+    if options.recording_mode != "off":
+        # Same switch for light and complete; V8 flags say which. No code
+        # cache: a shared profile could hold bytecode numbered by an
+        # earlier recording.
+        command += [
+            "--reb-complete-recording",
+            f"--reb-recorder-socket={paths.recorder_socket}",
+            "--v8-cache-options=none",
+        ]
+    if options.native_console:
+        command += [
+            "--reb-native-console",
+            "--reb-native-console-live-binding",
+            f"--reb-native-console-socket={paths.console_socket}",
+            f"--reb-native-console-token-file={paths.token_file}",
+            f"--reb-native-console-session-id={paths.session_id}",
+        ]
+    if options.start_url:
+        command.append(options.start_url)
+    return command
+
+
+def shields_engines_compiled(profile: Path) -> bool:
+    cache = profile / "Default" / "adblock_cache"
+    return all(
+        (cache / name).is_file() and (cache / name).stat().st_size > 0
+        for name in ("engine0.dat", "engine1.dat")
+    )
 
 
 # Listening lines, verbatim from the services (grep-verified):
@@ -481,6 +569,7 @@ class Session:
     paths: SessionPaths
     job: JobObject | None = None
     children: list[Child] = field(default_factory=list)
+    shields_lists_state: str = "off"  # off | loaded | not_confirmed
 
     def start(self, name: str, command: list[str]) -> Child:
         log_path = self.paths.log(name)
@@ -523,6 +612,36 @@ class Session:
             f"See: {child.log_path}"
         )
 
+    def wait_brave_started(self, child: Child, options: Options) -> None:
+        """Early-exit check plus Shields engine wait, as browser.sh.
+
+        A page opened before both engines compile is not blocked by both
+        lists, so readiness waits up to 30s; on timeout the session opens
+        with the lists explicitly not confirmed, never silently assumed.
+        """
+        time.sleep(0.25)
+        if child.process.poll() is not None:
+            raise LauncherError(
+                f"Brave stopped during startup (exit "
+                f"{child.process.returncode}). See: {child.log_path}"
+            )
+        if not options.shields_lists:
+            self.shields_lists_state = "off"
+            return
+        profile = brave_profile_dir(self.paths, options)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if shields_engines_compiled(profile):
+                self.shields_lists_state = "loaded"
+                return
+            if child.process.poll() is not None:
+                raise LauncherError(
+                    f"Brave stopped while compiling Shields lists. "
+                    f"See: {child.log_path}"
+                )
+            time.sleep(0.1)
+        self.shields_lists_state = "not_confirmed"
+
     def stop_all(self, grace_seconds: float = 10.0) -> None:
         # Reverse start order: backend/console first, recorder last among
         # helpers is wrong for evidence (recorder drains after Brave), but
@@ -551,6 +670,8 @@ def launch(
 ) -> Session:
     _require_windows()
     options.validate()
+    if options.brave_binary is not None and not options.brave_binary.is_file():
+        raise LauncherError(f"Brave binary not found: {options.brave_binary}")
     missing = binaries.missing()
     if missing:
         raise LauncherError(
@@ -619,6 +740,25 @@ def launch(
             raise LauncherError(
                 f"backend endpoint did not become ready. See: {backend.log_path}"
             )
+
+        if options.brave_binary is not None:
+            profile = brave_profile_dir(paths, options)
+            if not profile.exists():
+                # Session-local profile inherits the user-only DACL rule;
+                # an explicit shared profile is the operator's, left as is.
+                create_user_only_directory(profile)
+            elif not profile.is_dir():
+                raise LauncherError(f"Brave profile is not a directory: {profile}")
+            brave = session.start(
+                "brave", brave_command(binaries, paths, options)
+            )
+            session.wait_brave_started(brave, options)
+            provenance = paths.artifact_store / "capture-provenance-v1.json"
+            provenance.write_text(
+                '{"contract_version":1,"sessions":[{"session_id":"%s",'
+                '"capture_mode":"native-stealth"}]}\n' % paths.session_id,
+                encoding="utf-8",
+            )
     except BaseException:
         session.stop_all()
         raise
@@ -639,6 +779,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disk-reserve-mib", type=int)
     parser.add_argument("--brave-binary", type=Path)
     parser.add_argument("--brave-profile", type=Path)
+    parser.add_argument("--start-url")
+    parser.add_argument("--shields-lists", action="store_true",
+                        help="load Shields lists already in the profile")
+    parser.add_argument("--native-console", action="store_true")
     parser.add_argument("--capture-stop-socket",
                         help="signal capture-stop for this socket string and exit")
     args = parser.parse_args(argv)
@@ -658,6 +802,9 @@ def main(argv: list[str] | None = None) -> int:
                 disk_reserve_mib=args.disk_reserve_mib,
                 brave_binary=args.brave_binary,
                 brave_profile=args.brave_profile,
+                start_url=args.start_url,
+                shields_lists=args.shields_lists,
+                native_console=args.native_console,
             ),
         )
     except LauncherError as error:
@@ -666,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"session {session.paths.session_id} at {session.paths.session_dir}")
     print(f"endpoint file: {session.paths.endpoint_file}")
+    print(f"shields lists: {session.shields_lists_state}")
     try:
         while all(child.process.poll() is None for child in session.children):
             time.sleep(0.25)

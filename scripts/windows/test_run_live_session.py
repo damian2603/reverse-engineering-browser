@@ -138,5 +138,57 @@ class LauncherSmokePlanTest(unittest.TestCase):
             smoke.resolve_binaries(Path("/nonexistent-build-dir"))
 
 
+class BraveCommandTest(unittest.TestCase):
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def test_switches_carry_identical_socket_strings(self):
+        options = launcher.Options(
+            category_mask=512, recording_mode="light", native_console=True,
+            brave_binary=Path("/brave/brave.exe"),
+            start_url="https://example.test/")
+        command = launcher.brave_command(self.binaries, self.paths, options)
+        self.assertIn(f"--reb-broker-socket={self.paths.broker_socket}", command)
+        self.assertIn(
+            f"--reb-artifact-socket={self.paths.artifact_socket}", command)
+        self.assertIn(
+            f"--reb-recorder-socket={self.paths.recorder_socket}", command)
+        self.assertIn(
+            f"--reb-native-console-socket={self.paths.console_socket}", command)
+        self.assertIn("--reb-complete-recording", command)
+        self.assertIn("--v8-cache-options=none", command)
+        self.assertIn("--disable-component-update", command)
+        self.assertIn(
+            f"--user-data-dir={self.paths.brave_profile}", command)
+        self.assertEqual(command[-1], "https://example.test/")
+        for switch in command:
+            if "-socket=" in switch:
+                self.assertNotIn("/", switch.split("=", 1)[1])
+
+    def test_shields_lists_keep_component_updater_local(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"), shields_lists=True,
+            brave_profile=Path("/profiles/research"))
+        command = launcher.brave_command(self.binaries, self.paths, options)
+        self.assertIn(
+            "--component-updater=url-source=http://127.0.0.1:9/", command)
+        self.assertNotIn("--disable-component-update", command)
+        self.assertIn("--user-data-dir=/profiles/research", command)
+        self.assertNotIn("--reb-complete-recording", command)
+
+    def test_brave_command_requires_binary(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.brave_command(
+                self.binaries, self.paths, launcher.Options())
+
+    def test_options_refuse_bad_url_and_relative_profile(self):
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(start_url="file:///etc/passwd").validate()
+        with self.assertRaises(launcher.LauncherError):
+            launcher.Options(brave_profile=Path("relative")).validate()
+
+
 if __name__ == "__main__":
     unittest.main()
