@@ -59,6 +59,7 @@ source_set("live_wasm_protocol") {
     "common/native_live_wasm.h",
     "common/native_live_wasm_access.h",
     "common/native_live_wasm_entry.h",
+    "common/native_live_wasm_executor.h",
     "common/native_live_wasm_registry.h",
   ]
 }

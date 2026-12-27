@@ -7,7 +7,9 @@
 // See protocol/live-wasm-instance-v1.md.
 #include <array>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
+#include <optional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -16,6 +18,7 @@
 #include "components/reverse_engineering_browser/common/native_live_wasm.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_access.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_entry.h"
+#include "components/reverse_engineering_browser/common/native_live_wasm_executor.h"
 #include "components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 
 namespace {
@@ -791,6 +794,84 @@ void AccessPlans() {
          "calling a memory export refuses");
 }
 
+void Executor() {
+  reb::NativeLiveWasmRegistry registry;
+  reb::NativeLiveWasmEntry entry;
+  entry.attachment = {kInstance, kHigh, kLow, kEpoch};
+  entry.memories = {{"memory", 8, false}};
+  entry.exports = {{"memory", true, {}, {}}, {"add", false, {1, 1}, {1}}};
+  entry.functions = {{0, {1, 1}, {1}, std::string("add")}};
+  Expect(registry.RegisterEntry(entry), "executor fixture entry registers");
+  std::vector<std::uint8_t> memory = {1, 2, 3, 4, 5, 6, 7, 8};
+  reb::NativeLiveWasmExecutor executor;
+  executor.live_byte_length = [&memory](const std::string& name)
+      -> std::optional<std::uint64_t> {
+    return name == "memory" ? std::optional<std::uint64_t>(memory.size())
+                            : std::nullopt;
+  };
+  executor.read_memory = [&memory](const std::string&, std::uint64_t offset,
+                                   std::uint32_t length)
+      -> std::optional<std::vector<std::uint8_t>> {
+    if (offset + length > memory.size()) return std::nullopt;
+    return std::vector<std::uint8_t>(memory.begin() + offset,
+                                     memory.begin() + offset + length);
+  };
+  executor.write_memory = [&memory](const std::string&, std::uint64_t offset,
+                                    const std::vector<std::uint8_t>& bytes) {
+    if (offset + bytes.size() > memory.size()) return false;
+    std::copy(bytes.begin(), bytes.end(), memory.begin() + offset);
+    return true;
+  };
+  executor.call_function = [](std::uint32_t index,
+                              const std::vector<NativeLiveWasmCommand::Argument>& args) {
+    reb::NativeLiveWasmCallOutcome outcome;
+    if (index != 0) return outcome;
+    outcome.entered = true;
+    outcome.results = {{1, args[0].bits + args[1].bits}};
+    return outcome;
+  };
+  const auto run = [&registry](const std::vector<std::byte>& wire,
+                               const reb::NativeLiveWasmExecutor* exec) {
+    return reb::ExecuteNativeLiveWasm(registry, HeaderOf(wire), PayloadOf(wire),
+                                      exec);
+  };
+  auto read_payload = NamePayload("memory");
+  PushU32(read_payload, 2); PushU32(read_payload, 3);
+  const auto read = ClientRequest(2, 1, kInstance, kHigh, kLow, kEpoch, read_payload);
+  const auto read_answer = run(read, &executor);
+  Expect(read_answer.status == NativeLiveWasmStatus::kOk && !read_answer.entered &&
+             read_answer.payload.find("\"bytes\":[3,4,5]") != std::string::npos,
+         "executor reads the live slice");
+  Expect(run(read, nullptr).status == NativeLiveWasmStatus::kUnavailable,
+         "no executor stays unavailable");
+  auto write_payload = NamePayload("memory");
+  PushU32(write_payload, 0); PushU32(write_payload, 2);
+  write_payload.push_back(std::byte{9}); write_payload.push_back(std::byte{10});
+  const auto write = ClientRequest(3, 2, kInstance, kHigh, kLow, kEpoch, write_payload);
+  const auto write_answer = run(write, &executor);
+  Expect(write_answer.status == NativeLiveWasmStatus::kOk &&
+             memory[0] == 9 && memory[1] == 10 &&
+             write_answer.payload.find("\"bytes\":[9,10]") != std::string::npos,
+         "executor writes and reads back");
+  // The live memory shrank since the entry: bounds re-judged at entry.
+  memory.resize(4);
+  Expect(run(read, &executor).status == NativeLiveWasmStatus::kOutOfBounds,
+         "shrunk live memory refuses out_of_bounds");
+  memory.resize(8);
+  auto call_payload = NamePayload("add");
+  call_payload.push_back(std::byte{2}); call_payload.push_back(std::byte{0});
+  call_payload.push_back(std::byte{0}); call_payload.push_back(std::byte{0});
+  PushArgument(call_payload, 1, 2); PushArgument(call_payload, 1, 3);
+  const auto call = ClientRequest(4, 3, kInstance, kHigh, kLow, kEpoch, call_payload);
+  const auto call_answer = run(call, &executor);
+  Expect(call_answer.status == NativeLiveWasmStatus::kOk && call_answer.entered &&
+             call_answer.payload.find("\"bits\":\"5\"") != std::string::npos,
+         "executor enters and reports results");
+  const auto stale = ClientRequest(4, 4, kInstance, kHigh, kLow, kEpoch + 1, call_payload);
+  Expect(run(stale, &executor).status == NativeLiveWasmStatus::kStaleDocument,
+         "stale document never reaches the executor");
+}
+
 }  // namespace
 
 int main() {
@@ -801,6 +882,7 @@ int main() {
   Registry();
   ModuleEntry();
   AccessPlans();
+  Executor();
   if (failures != 0) {
     std::cerr << failures << " live wasm wire checks failed\n";
     return 1;

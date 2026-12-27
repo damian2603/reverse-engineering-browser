@@ -1292,5 +1292,46 @@ class ShieldsListsInstallTest(unittest.TestCase):
                  if ".tmp." in p.name], [])
 
 
+class ProfileClaimTest(unittest.TestCase):
+    def claim(self, profile, **kwargs):
+        return launcher.ProfileClaim(profile).claim(
+            wait_seconds=kwargs.pop("wait_seconds", 0.3), **kwargs)
+
+    def test_claim_release_and_stale_takeover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory)
+            first = self.claim(profile)
+            self.assertTrue(first.claim_path.is_file())
+            self.assertTrue(first.lock_path.is_file())
+            # A live holder refuses a second launch by PID.
+            with self.assertRaises(launcher.LauncherError) as refused:
+                self.claim(profile, own_identity="424242@1")
+            self.assertIn(str(os.getpid()), str(refused.exception))
+            first.release()
+            self.assertFalse(first.claim_path.exists())
+            self.assertTrue(first.lock_path.is_file())
+            # A claim whose launcher is gone is taken over.
+            (profile / launcher.PROFILE_CLAIM_NAME).write_text(
+                "999999@1\n", encoding="utf-8")
+            second = self.claim(
+                profile,
+                identity_of=lambda pid: (
+                    launcher.process_start_identity(pid)
+                    if pid == os.getpid() else None))
+            second.release()
+            # Release removes only its own claim.
+            third = self.claim(profile)
+            third.claim_path.write_text("999999@1\n", encoding="utf-8")
+            third.release()
+            self.assertTrue(third.claim_path.is_file())
+
+    def test_foreign_claim_path_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory)
+            (profile / launcher.PROFILE_CLAIM_NAME).mkdir()
+            with self.assertRaises(launcher.LauncherError):
+                self.claim(profile)
+
+
 if __name__ == "__main__":
     unittest.main()

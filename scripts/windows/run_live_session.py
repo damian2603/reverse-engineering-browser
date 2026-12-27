@@ -626,6 +626,191 @@ def shields_engines_compiled(profile: Path) -> bool:
     )
 
 
+
+# --------------------------------------------------------------------------
+# Profile claim (scripts/live-session/shields-lists.sh claim_profile)
+#
+# One launch at a time holds a profile. The claim is a file
+# <profile>/.origin-trace-launch naming its launcher's PID and start
+# time; a launch reads it and takes it as one step under a kernel lock
+# on the file beside it, so no two launches ever find a profile free,
+# or its launcher gone, at once. The lock file stays: removed, two
+# launches could each lock one of the same name. A claim whose launcher
+# is gone (or whose PID was reused by another process) is taken over;
+# a live holder is waited for, bounded, then refused by name.
+# --------------------------------------------------------------------------
+
+PROFILE_CLAIM_NAME = ".origin-trace-launch"
+PROFILE_CLAIM_WAIT_SECONDS = 10.0
+_CLAIM_IDENTITY = re.compile(r"^([1-9][0-9]*)@(.+)$")
+
+
+def process_start_identity(pid: int) -> str | None:
+    """`pid@start` for a live process, or None when it is gone.
+
+    A PID is reused once its process exits, so a launcher is its PID
+    and start time together, as launcher_identity on macOS.
+    """
+    if sys.platform == "win32":
+        return _windows_process_start_identity(pid)
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    # Field 22 (starttime); comm in parentheses may hold spaces.
+    fields = stat_text.rsplit(")", 1)[-1].split()
+    if len(fields) < 20:
+        return None
+    return f"{pid}@{fields[19]}"
+
+
+def _windows_process_start_identity(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    process = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+    if not process:
+        return None
+    try:
+        creation = wintypes.FILETIME()
+        rest = (wintypes.FILETIME * 3)()
+        if not kernel32.GetProcessTimes(
+                process, ctypes.byref(creation),
+                ctypes.byref(rest[0]), ctypes.byref(rest[1]),
+                ctypes.byref(rest[2])):
+            return None
+        ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+        return f"{pid}@{ticks}"
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def _try_lock_file(handle) -> bool:
+    """One non-blocking kernel lock on an open file; False when held."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock_file(handle) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@dataclass
+class ProfileClaim:
+    """This launch's hold on one Brave profile, released at stop."""
+
+    profile: Path
+    identity: str = ""
+
+    @property
+    def claim_path(self) -> Path:
+        return self.profile / PROFILE_CLAIM_NAME
+
+    @property
+    def lock_path(self) -> Path:
+        return self.profile / (PROFILE_CLAIM_NAME + ".lock")
+
+    def _refuse_foreign(self) -> None:
+        for path in (self.claim_path, self.lock_path):
+            if _is_link_or_reparse(path) or (
+                    _lexists(path) and not path.is_file()):
+                raise LauncherError(
+                    f"{path} was not made by a live session, so this "
+                    f"one could not reserve the browser profile. Move "
+                    f"it away, or start with a fresh profile "
+                    f"(--brave-profile elsewhere)")
+
+    def claim(self, wait_seconds: float = PROFILE_CLAIM_WAIT_SECONDS,
+              identity_of=process_start_identity,
+              own_identity: str | None = None,
+              sleep=time.sleep) -> "ProfileClaim":
+        own = own_identity or identity_of(os.getpid())
+        if own is None:
+            raise LauncherError(
+                "could not name this launcher process, so the browser "
+                "profile could not be reserved")
+        self.identity = own
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            self._refuse_foreign()
+            try:
+                handle = open(self.lock_path, "a+b")
+            except OSError as error:
+                raise LauncherError(
+                    f"could not write to the browser profile "
+                    f"{self.profile} ({error}). Check its permissions "
+                    f"and free disk space") from error
+            holder = ""
+            try:
+                if _try_lock_file(handle):
+                    try:
+                        holder = self.claim_path.read_text(
+                            encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        holder = ""
+                    match = _CLAIM_IDENTITY.match(holder)
+                    alive = bool(match) and identity_of(
+                        int(match.group(1))) == holder
+                    if not alive or holder == own:
+                        self.claim_path.write_text(
+                            own + "\n", encoding="utf-8")
+                        return self
+                # Another launch is at this step, or holds the profile.
+            finally:
+                _unlock_file(handle)
+                handle.close()
+            if time.monotonic() >= deadline:
+                match = _CLAIM_IDENTITY.match(holder)
+                who = f" (PID {match.group(1)})" if match else ""
+                raise LauncherError(
+                    f"another live session{who} uses the browser "
+                    f"profile {self.profile}, so this one could not "
+                    f"open it. End that session, or start with a "
+                    f"fresh profile (--brave-profile elsewhere)")
+            sleep(0.1)
+
+    def release(self) -> None:
+        """Remove the claim only while it still names this launcher."""
+        if not self.identity:
+            return
+        try:
+            handle = open(self.lock_path, "a+b")
+        except OSError:
+            return
+        try:
+            if _try_lock_file(handle):
+                try:
+                    holder = self.claim_path.read_text(
+                        encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    holder = ""
+                if holder == self.identity:
+                    self.claim_path.unlink(missing_ok=True)
+        finally:
+            _unlock_file(handle)
+            handle.close()
+        self.identity = ""
+
+
 # --------------------------------------------------------------------------
 # Shields filter lists (scripts/live-session/shields-lists.sh)
 #
@@ -1897,6 +2082,7 @@ class Session:
     # only drain, and says so instead of claiming a verdict.
     binaries: Binaries | None = None
     options: Options = field(default_factory=Options)
+    profile_claim: ProfileClaim | None = None
     recorder_exit_status: int | None = None
     recorder_restarts: int = 0
     recording_finished: bool = False
@@ -2294,6 +2480,9 @@ class Session:
             self._wait_group(children, min(grace_seconds, 5.0))
         if self.job is not None:
             self.job.close()
+        if self.profile_claim is not None:
+            self.profile_claim.release()
+            self.profile_claim = None
 
 
 def launch(
@@ -2319,39 +2508,55 @@ def launch(
     resolved_id = session_id or new_session_id()
     paths = SessionPaths(session_root / str(resolved_id), resolved_id)
 
-    # The lists are validated and checked against the profile before
-    # the session folder exists or the profile is touched, so a folder
-    # Brave would load nothing from refuses the start whole
-    # (shields-lists.sh validates, then claims the profile, then
-    # checks; this launcher has no profile claim yet).
+    # shields-lists.sh order: validate the folder, claim the profile,
+    # then check the lists against it -- all before the session folder
+    # exists, so a refusal starts nothing and touches nothing but the
+    # claim of a profile this launch then releases again.
     own_filters = (0, 0)
+    profile_claim: ProfileClaim | None = None
     if options.brave_binary is not None:
-        own_filters = shields_preflight(
-            binaries, options, brave_profile_dir(paths, options))
+        profile = brave_profile_dir(paths, options)
+        if options.brave_components is not None:
+            validate_brave_components(options.brave_components)
+        if not _lexists(profile):
+            # Session-local profile inherits the user-only DACL rule;
+            # an explicit shared profile is the operator's, left as
+            # is once it exists.
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            create_user_only_directory(profile)
+        elif not profile.is_dir():
+            raise LauncherError(
+                f"Brave profile is not a directory: {profile}")
+        profile_claim = ProfileClaim(profile).claim()
+        try:
+            if options.brave_components is not None:
+                own_filters = check_filter_lists(
+                    binaries, options.brave_components, profile)
+        except BaseException:
+            profile_claim.release()
+            raise
 
-    session_root.mkdir(parents=True, exist_ok=True)
-    create_user_only_directory(paths.session_dir)
-    for sub in (paths.artifact_store, paths.native_console_dir):
-        create_user_only_directory(sub)
-    if paths.token_file.exists():
-        raise LauncherError(
-            f"token file already exists in a fresh session directory: "
-            f"{paths.token_file}; refusing a stale secret"
-        )
+    try:
+        session_root.mkdir(parents=True, exist_ok=True)
+        create_user_only_directory(paths.session_dir)
+        for sub in (paths.artifact_store, paths.native_console_dir):
+            create_user_only_directory(sub)
+        if paths.token_file.exists():
+            raise LauncherError(
+                f"token file already exists in a fresh session "
+                f"directory: {paths.token_file}; refusing a stale secret"
+            )
+    except BaseException:
+        if profile_claim is not None:
+            profile_claim.release()
+        raise
 
     session = Session(paths=paths, job=JobObject(),
-                      binaries=binaries, options=options)
+                      binaries=binaries, options=options,
+                      profile_claim=profile_claim)
     try:
         if options.brave_binary is not None:
             profile = brave_profile_dir(paths, options)
-            if not _lexists(profile):
-                # Session-local profile inherits the user-only DACL
-                # rule; an explicit shared profile is the operator's,
-                # left as is once it exists.
-                create_user_only_directory(profile)
-            elif not profile.is_dir():
-                raise LauncherError(
-                    f"Brave profile is not a directory: {profile}")
             # Before the broker and Brave, as on macOS: the earlier
             # session's lists go, this session's are installed, and
             # the configuration naming them is stored.

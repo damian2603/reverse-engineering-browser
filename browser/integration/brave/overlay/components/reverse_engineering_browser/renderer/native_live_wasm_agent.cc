@@ -106,6 +106,17 @@ bool NativeLiveWasmAgent::RegisterInstanceEntry(
   return agent->registry_.RegisterEntry(named);
 }
 
+bool NativeLiveWasmAgent::RegisterInstanceExecutor(
+    const std::uint64_t frame_id, const NativeLiveWasmExecutor& executor) {
+  const std::lock_guard<std::mutex> lock(AgentsMutex());
+  (void)frame_id;
+  if (Agents().size() != 1 || !executor.complete()) {
+    return false;
+  }
+  Agents().begin()->second->executor_ = executor;
+  return true;
+}
+
 NativeLiveWasmAgent::NativeLiveWasmAgent(content::RenderFrame* frame)
     : content::RenderFrameObserver(frame) {
   const std::lock_guard<std::mutex> lock(AgentsMutex());
@@ -134,6 +145,7 @@ void NativeLiveWasmAgent::DidCommitProvisionalLoad(
   // A new document detaches the old instance: epoch moves, entry clears,
   // commands naming the old document earn stale_document/unavailable.
   ++document_epoch_;
+  executor_ = NativeLiveWasmExecutor();
   if (const auto attachment = registry_.attachment()) {
     registry_.Unregister(*attachment);
   }
@@ -167,9 +179,9 @@ void NativeLiveWasmAgent::Command(std::uint16_t operation,
                        MonotonicUs() > expires_at_monotonic_us;
   const NativeLiveWasmAnswer answer =
       expired ? NativeLiveWasmAnswer()
-              : NativeLiveWasmAnswerJudged(
-                    registry_, request,
-                    std::as_bytes(std::span(payload)), std::nullopt);
+              : ExecuteNativeLiveWasm(
+                    registry_, request, std::as_bytes(std::span(payload)),
+                    executor_.complete() ? &executor_ : nullptr);
   std::move(callback).Run(static_cast<std::uint16_t>(answer.status),
                           answer.entered, answer.samples_consumed,
                           answer.budget_gap, answer.payload);

@@ -42,8 +42,14 @@ from the real instance's module bytes (memories, exports and functions
 parsed from the module the dispatch is attached to; an oversize or
 malformed module registers no entry), and the browser host hops each
 command over Mojo to the shown frames' agents, judged again there.
-What is still missing is the agent entering the instance, so
-no memory is read or written and no function is called yet. A list therefore returns
+The agent now enters through a registered executor
+(`native_live_wasm_executor.h`, `RegisterInstanceExecutor`): identity,
+target, signature and the slice against the memory's live byte length
+are judged again at entry time, a write is read back, and `entered`
+is reported only when the executor says the function was entered.
+What is still missing is the capture hook registering that executor
+against the real instance, so in a built Brave no memory is read or
+written and no function is called yet. A list therefore returns
 `availability: unsupported` and `reason: browser_command_unsupported`, with
 null budget and counters and no attachments — the same state the backend
 reports when `--live-wasm-socket` is unset. A well-formed action is refused

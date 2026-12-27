@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "brave/components/reverse_engineering_browser/common/native_live_wasm.mojom.h"
+#include "brave/components/reverse_engineering_browser/common/native_live_wasm_executor.h"
 #include "brave/components/reverse_engineering_browser/common/native_live_wasm_registry.h"
 #include "content/public/renderer/render_frame_observer.h"
 #include "mojo/public/cpp/bindings/associated_receiver.h"
@@ -52,6 +53,12 @@ class NativeLiveWasmAgent final : public content::RenderFrameObserver,
                                     std::uint64_t document_token_high,
                                     std::uint64_t document_token_low,
                                     const NativeLiveWasmEntry& entry);
+  // The executor of the hook that owns the live instance: the only code
+  // that may read or write its memory or enter a function. Without one
+  // every action stays unavailable, entered false. An incomplete
+  // executor is refused whole, never partly entered through.
+  static bool RegisterInstanceExecutor(
+      std::uint64_t frame_id, const NativeLiveWasmExecutor& executor);
 
  private:
   explicit NativeLiveWasmAgent(content::RenderFrame* frame);
@@ -68,6 +75,7 @@ class NativeLiveWasmAgent final : public content::RenderFrameObserver,
                CommandCallback callback) override;
 
   NativeLiveWasmRegistry registry_;
+  NativeLiveWasmExecutor executor_;
   std::uint64_t document_epoch_ = 1;
   mojo::AssociatedReceiver<mojom::NativeLiveWasmAgent> receiver_{this};
 };

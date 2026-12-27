@@ -17,8 +17,28 @@ use std::{io::ErrorKind, path::Path};
 const CATALOG: &str = "gkboaolpopklhgplhaaiboijnklogmbc";
 /// Brave's name for its default ad and tracker list.
 const DEFAULT_LIST: &str = "default";
-/// `kCurrentPlatform` of a Brave for macOS, the only one a session starts.
+/// `kCurrentPlatform` of the Brave a session starts on this system, in the
+/// catalog's spelling (`platforms` in list_catalog.json: the one list that
+/// names its systems names ANDROID, LINUX, MAC and WINDOWS). A system no
+/// session starts on names none, so only a list for every system counts.
+#[cfg(target_os = "windows")]
+const PLATFORM: &str = "WINDOWS";
+#[cfg(target_os = "macos")]
 const PLATFORM: &str = "MAC";
+#[cfg(target_os = "linux")]
+const PLATFORM: &str = "LINUX";
+#[cfg(target_os = "android")]
+const PLATFORM: &str = "ANDROID";
+#[cfg(target_os = "ios")]
+const PLATFORM: &str = "IOS";
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+const PLATFORM: &str = "";
 /// Lists a switch of brave://settings/socialBlocking turns on, and whether the
 /// switch is on in a new profile.
 const SWITCHED: [(&str, &str, bool); 3] = [
@@ -90,7 +110,7 @@ pub fn check(folder: &Path, profile: &Path) -> Result<OwnFilters, String> {
                 "The catalog of filter lists has Brave's default list for {} only",
                 default.platforms.join(", ")
             ),
-            "Prepare the folder again on a Mac",
+            &format!("Prepare the folder again for {PLATFORM}"),
         );
     }
     if !default.default_enabled {
@@ -380,6 +400,27 @@ mod tests {
             Some("iodkpdagapdfkphljnddpjlldadblomo")
         );
         assert_eq!(component_id("not base64!"), None);
+    }
+
+    #[test]
+    fn the_platform_is_the_catalogs_spelling_for_this_system() {
+        // list_catalog.json names ANDROID, LINUX, MAC and WINDOWS; a list
+        // for this system only is waited for, one for another is not.
+        #[cfg(target_os = "windows")]
+        assert_eq!(PLATFORM, "WINDOWS");
+        #[cfg(target_os = "macos")]
+        assert_eq!(PLATFORM, "MAC");
+        #[cfg(target_os = "linux")]
+        assert_eq!(PLATFORM, "LINUX");
+        let prepared = Prepared::new();
+        let mut catalog = brave_catalog();
+        catalog[3]["default_enabled"] = json!(true);
+        catalog[3]["platforms"] = json!([PLATFORM]);
+        prepared.catalog(&catalog.to_string());
+        prepared.refused("Missing: A Region (");
+        catalog[3]["platforms"] = json!(["PLAN9"]);
+        prepared.catalog(&catalog.to_string());
+        assert_eq!(prepared.check(), Ok(NONE));
     }
 
     #[test]

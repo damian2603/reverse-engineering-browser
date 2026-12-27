@@ -50,8 +50,14 @@ profile's own custom/subscribed filter counts are stored as
 the broker starts, rewritten with Brave's answer) and named in the
 start summary. `--shields-lists` alone keeps its earlier meaning:
 load whatever lists the profile already holds, uninstalled and
-unnamed. There is no profile claim yet, so two launchers on one
-shared profile are not kept apart the way macOS keeps them.
+unnamed. The profile claim mirrors macOS: the folder is validated,
+then the profile is claimed (`.origin-trace-launch` naming the
+launcher's PID and start time, taken under a kernel lock on
+`.origin-trace-launch.lock`; a live holder is waited for up to 10s
+and then refused by PID, a stale claim is taken over), then the
+analyzer checks the lists against the claimed profile. The claim is
+released when the session stops, and only while it still names this
+launcher.
 
 The start summary mirrors `scripts/live-session/summary.sh` for the
 switches this launcher owns: session id, the four stores, Brave and its
@@ -107,8 +113,8 @@ session like on macOS (`--follow <launcher pid>`); it stops with the
 middle group so its last look reads the final events, and the launcher
 refuses to start without it.
 
-Not yet: native Console binding read, recorder restart while Brave
-runs, and the macOS profile claim.
+Not yet: native Console binding read and recorder restart while
+Brave runs.
 
 Validation so far: pure-logic unit tests on Linux, including the pinned
 capture-stop hash vectors from `tests/local_ipc_test.cpp`, the summary and
