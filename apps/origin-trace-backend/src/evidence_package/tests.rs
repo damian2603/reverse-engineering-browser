@@ -788,7 +788,7 @@ fn legacy_nulls_native_ranges_and_registry_stay_source_owned() {
         assert!(sources.contains(operation), "{operation}");
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn export_requests_of_any_size_parse_and_cancellation_stops_them() {
     let empty = json!({"protocol_version":1,"selection":{"events":[],"artifacts":[]}});
@@ -837,7 +837,7 @@ fn export_requests_of_any_size_parse_and_cancellation_stops_them() {
         );
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn source_operation_projection_uses_exact_full_registry_and_historical_nulls() {
     let source = include_bytes!("../../assets/evidence-packages/source-v1/events.jsonl");

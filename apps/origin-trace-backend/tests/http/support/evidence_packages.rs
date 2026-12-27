@@ -38,21 +38,27 @@ pub(crate) async fn validate_package_http(server: &Server, bytes: &[u8], status:
     .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const EXPORT_PACKAGE_ROUTE: &str = "/api/evidence/packages/export";
 
 /// The guard files a stopped store has, without which nothing is exported.
-#[cfg(unix)]
+/// On Unix each guard is mode 0600; on Windows it inherits the session
+/// folder's DACL, which the export holds to the strict guard reading
+/// (this user and the trusted principals only).
+#[cfg(any(unix, windows))]
 pub(crate) fn guard_stores(server: &Server) {
-    use std::os::unix::fs::PermissionsExt;
     for name in ["events.jsonl.reb-lock-v1", "artifacts/evidence.reb-lock-v1"] {
         server.file(name, b"REB_EVIDENCE_GUARD_V1\n");
-        let path = server.root.path().join(name);
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = server.root.path().join(name);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn prepare_export_fixture(server: &Server) -> Value {
     server.file(
         "events.jsonl",

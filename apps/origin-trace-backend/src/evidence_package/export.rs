@@ -1,6 +1,6 @@
 //! Export of an explicitly selected package from the configured stopped
 //! stores: the request, the cooperative store reads and the finished package.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::{AUDIO_OPERATIONS, Key, signed, unsigned};
 use super::{
     Budget, CancellableWriter, EXCLUDED_SECTIONS, REDACTION_PROFILE, SEMANTICS_PROFILE,
@@ -12,10 +12,10 @@ use super::{
 };
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::{
     collections::BTreeMap,
     sync::{LazyLock, atomic::AtomicBool},
@@ -135,11 +135,11 @@ pub(super) fn export_with_budget(
     {
         return finish_export(package, budget);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         stored_export(package, events, artifacts, budget)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (events, artifacts);
         Err(
@@ -149,7 +149,7 @@ pub(super) fn export_with_budget(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn source_event(value: &Value, budget: &Budget) -> Result<(Key, Value, Vec<u8>, bool)> {
     fn malformed() -> Error {
         Error::protocol("The evidence source has an unsupported or malformed record")
@@ -282,7 +282,7 @@ pub(super) fn source_event(value: &Value, budget: &Budget) -> Result<(Key, Value
     }
     Ok((k, projected, payload, gap))
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_artifact(value: &mut Value) -> Result<(Key, Value)> {
     let k = key("artifact", value)
         .ok_or_else(|| Error::protocol("The artifact source contains a malformed record"))?;
@@ -318,11 +318,11 @@ fn source_artifact(value: &mut Value) -> Result<(Key, Value)> {
 /// closes. A store of any length is checked for duplicate and conflicting
 /// identities this way, in the memory of SQLite's page cache rather than one
 /// entry per row.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Seen {
     connection: rusqlite::Connection,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Seen {
     fn new() -> Result<Self> {
         // An empty name is a temporary database on disk, removed on close.
@@ -403,7 +403,7 @@ impl Seen {
         Ok(())
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn stored_export(
     mut package: Value,
     events: &std::path::Path,
@@ -672,7 +672,7 @@ fn stored_export(
     frozen::check(&budget.cancelled)?;
     Ok(bytes)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn push_gap(package: &mut Value, gap: Value) {
     package["gaps"].as_array_mut().unwrap().push(gap);
 }

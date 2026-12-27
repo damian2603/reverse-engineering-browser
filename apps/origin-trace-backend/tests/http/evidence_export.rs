@@ -1,11 +1,16 @@
 //! Guarded evidence export: canonical round trips, stores of any size and
 //! selection guards.
+#[cfg(unix)]
 use crate::support::evidence_packages::{
-    EVIDENCE_PACKAGE_ROUTE, EXPORT_PACKAGE_ROUTE, PACKAGE_WAIT, assert_untrusted_package_result,
-    compare_package_http, comparison_body, prepare_export_fixture, validate_package_http,
+    EVIDENCE_PACKAGE_ROUTE, PACKAGE_WAIT, assert_untrusted_package_result, compare_package_http,
+    comparison_body, validate_package_http,
 };
-use crate::support::{Server, assert_contract_response, jsonl, snapshot};
+use crate::support::evidence_packages::{EXPORT_PACKAGE_ROUTE, prepare_export_fixture};
+use crate::support::{Server, assert_contract_response};
+#[cfg(unix)]
+use crate::support::{jsonl, snapshot};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::Digest;
 use std::process::Command;
 
@@ -510,4 +515,105 @@ async fn guarded_export_selection_guards_privacy_conflicts_and_missing_sources_f
             "unknown"
         );
     }
+}
+
+/// The Windows reading of the same guarded export: the canonical package
+/// round-trips from the stopped stores, and a guard whose DACL widens, a
+/// missing guard and a missing blob each refuse the whole export with
+/// nothing of the source in the answer.
+#[cfg(windows)]
+#[tokio::test]
+async fn guarded_export_round_trips_and_fails_closed_on_windows() {
+    let server = Server::start().await;
+    let selection = prepare_export_fixture(&server);
+    let bytes = assert_contract_response(
+        server.action(EXPORT_PACKAGE_ROUTE, selection.clone()).await,
+        "post",
+        EXPORT_PACKAGE_ROUTE,
+        200,
+    )
+    .await;
+    let package: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        package,
+        serde_json::from_slice::<Value>(include_bytes!(
+            "../../assets/evidence-packages/exported-v1.json"
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        package["provenance"]["consistency"],
+        "cooperative_stopped_store_v1"
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("CANARY"));
+    let assert_unavailable = |response: reqwest::Response| async move {
+        let bytes = assert_contract_response(response, "post", EXPORT_PACKAGE_ROUTE, 503).await;
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["code"], "dependency_unavailable");
+        assert_eq!(value["details"], json!({}));
+        assert!(!String::from_utf8_lossy(&bytes).contains("CANARY"));
+    };
+    let icacls = |path: &std::path::Path, args: &[&str]| {
+        let status = Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {args:?} on {path:?}");
+    };
+    // The guard is strict on Windows too: read access for Everyone (by
+    // SID, so the test does not depend on the runner locale) refuses.
+    let guard = server.root.path().join("events.jsonl.reb-lock-v1");
+    icacls(&guard, &["/grant", "*S-1-1-0:R"]);
+    assert_unavailable(server.action(EXPORT_PACKAGE_ROUTE, selection.clone()).await).await;
+    icacls(&guard, &["/remove", "*S-1-1-0"]);
+    assert_eq!(
+        server
+            .action(EXPORT_PACKAGE_ROUTE, selection.clone())
+            .await
+            .status(),
+        200
+    );
+    // A missing artifact guard and a missing selected blob refuse alike.
+    let artifact_guard = server.root.path().join("artifacts/evidence.reb-lock-v1");
+    std::fs::remove_file(&artifact_guard).unwrap();
+    assert_unavailable(server.action(EXPORT_PACKAGE_ROUTE, selection.clone()).await).await;
+    server.file("artifacts/evidence.reb-lock-v1", b"REB_EVIDENCE_GUARD_V1\n");
+    let manifest =
+        std::fs::read_to_string(server.root.path().join("artifacts/manifest.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(manifest.lines().next().unwrap()).unwrap();
+    let blob = server
+        .root
+        .path()
+        .join("artifacts")
+        .join(first["content_path"].as_str().unwrap());
+    let blob_bytes = std::fs::read(&blob).unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    assert_unavailable(server.action(EXPORT_PACKAGE_ROUTE, selection.clone()).await).await;
+    std::fs::write(&blob, blob_bytes).unwrap();
+    // An event-only selection must not inspect the artifact store, and an
+    // empty selection reads no store at all.
+    let mut event_only = selection;
+    event_only["selection"]["artifacts"] = json!([]);
+    let event_package: Value = server
+        .action(EXPORT_PACKAGE_ROUTE, event_only)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        event_package["coverage"]["artifacts"]["source_scan"],
+        "not_read"
+    );
+    let empty = json!({"protocol_version":1,"selection":{"events":[],"artifacts":[]}});
+    let empty_package: Value = server
+        .action(EXPORT_PACKAGE_ROUTE, empty)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_package["provenance"]["consistency"],
+        "empty_selection"
+    );
 }

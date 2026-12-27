@@ -547,6 +547,9 @@ fn skip_line(reader: &mut impl BufRead) -> std::io::Result<(u64, bool)> {
 #[cfg(unix)]
 pub(crate) mod frozen;
 #[cfg(windows)]
+#[path = "evidence/windows_frozen.rs"]
+pub(crate) mod frozen;
+#[cfg(windows)]
 mod windows_clear;
 
 /// Event clear participates in the same lifetime lease as both export and the

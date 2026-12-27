@@ -451,7 +451,7 @@ async fn capture_clear_that_cannot_remove_the_index_says_so_and_finishes_when_re
 
 /// An evidence package is made of events and artifacts the selection names;
 /// a recording in the same session folder is not in it.
-// Guarded evidence export uses Unix-only evidence::frozen.
+// Uses the Unix helper-canary fixtures.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_evidence_package_never_holds_the_recording() {

@@ -45,7 +45,7 @@ use windows_sys::Win32::{
         SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
         TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
         TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
@@ -248,10 +248,16 @@ fn is_trusted_sid(sid: PSID) -> bool {
     if is_current_user_sid(sid) {
         return true;
     }
+    // OWNER RIGHTS is not a principal: an ACE for it applies to whoever
+    // owns the entry, and ownership is validated separately (the exact
+    // user for files, a trusted principal for directory roots). Temp
+    // folders on Windows carry such an ACE by default, as the C++
+    // evidence guard notes where it makes the same allowance.
     // SAFETY: `sid` is a valid SID from a kernel-returned security descriptor.
     unsafe {
         IsWellKnownSid(sid, WinLocalSystemSid) != FALSE
             || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE
+            || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != FALSE
     }
 }
 

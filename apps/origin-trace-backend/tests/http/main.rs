@@ -23,10 +23,11 @@ mod deobfuscator_worker;
 mod error_codes;
 mod events;
 mod evidence_comparison;
-// Guarded evidence export uses Unix-only evidence::frozen.
-#[cfg(unix)]
+// Guarded evidence export reads through evidence::frozen.
+#[cfg(any(unix, windows))]
 mod evidence_export;
-// Guarded evidence export uses Unix-only evidence::frozen.
+// Uses Unix symlink and permission fixtures; Windows export integrity is
+// covered by the windows_frozen unit tests and the Windows export test.
 #[cfg(unix)]
 mod evidence_export_integrity;
 mod evidence_package;
