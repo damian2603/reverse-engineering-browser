@@ -14,25 +14,21 @@
 //! both sides share, `engine` the contract peer's fixture document, and `peer`
 //! the socket server that hosts it.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::error::Cause;
 use crate::error::{Code, Error, Result};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::{error::Reason, validation};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicU64;
+#[cfg(any(unix, windows))]
+use std::{io::Read, path::Path, sync::atomic::Ordering, time::Duration};
 #[cfg(unix)]
-use std::{
-    io::Read,
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::UnixStream,
-    },
-    path::Path,
-    sync::atomic::Ordering,
-    time::Duration,
+use std::os::unix::{
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    net::UnixStream,
 };
 
 mod engine;
@@ -48,11 +44,13 @@ pub use engine::{
 #[cfg(unix)]
 pub use peer::Peer;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use wire::{
     MAGIC, MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, OP_STATE, REQUEST_HEADER, RESPONSE_HEADER,
-    Status, VERSION, operation, silence_sigpipe, write_all,
+    Status, VERSION, operation, write_all,
 };
+#[cfg(unix)]
+use wire::silence_sigpipe;
 
 pub const LEASE_LIMIT_MS: u64 = 60_000;
 /// The request-stack bound, so one reader fits a pause stack and a request
@@ -90,7 +88,7 @@ fn unsupported_state(reason: &str) -> Value {
 
 /// The pausing half when the browser took the read and gave no answer that can
 /// be read. Nothing here is a fact about the page, so nothing says it runs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unread_state() -> Value {
     let mut state = unsupported_state("peer_not_answering");
     state["availability"] = json!("unknown");
@@ -121,7 +119,7 @@ impl NativeDebuggerPause {
         let Some(socket) = &self.socket else {
             return unsupported_state("browser_debugger_unsupported");
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         match exchange(socket, OP_STATE, 0, 0, &[]) {
             Ok(reply) => available_state(reply).unwrap_or_else(unread_state),
             // Refused before anything was sent: nothing serves the socket.
@@ -130,7 +128,7 @@ impl NativeDebuggerPause {
             }
             Err(_) => unread_state(),
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = socket;
             unsupported_state("peer_unavailable")
@@ -141,7 +139,7 @@ impl NativeDebuggerPause {
     /// nothing was sent; an interrupted exchange says the outcome is unknown
     /// and is never retried.
     pub fn action(&self, value: &Value) -> Result<Value> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = value;
             Err(Error::new(
@@ -150,7 +148,7 @@ impl NativeDebuggerPause {
             )
             .with_code(Code::DependencyUnavailable))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let action = value["action"].as_str().unwrap_or_default();
             let Some(op) = operation(action) else {
@@ -212,7 +210,7 @@ impl NativeDebuggerPause {
 /// A `state` reply must not claim it changed anything, and it must carry the
 /// pausing fields. Anything else is a peer that cannot be read, not an idle
 /// debugger with no breakpoints.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn available_state(reply: Reply) -> Option<Value> {
     if reply.status != Status::Ok || reply.resumed {
         return None;
@@ -260,12 +258,12 @@ fn available_state(reply: Reply) -> Option<Value> {
     Some(body)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unavailable(message: &str) -> Error {
     Error::new(503, message).with_code(Code::DependencyUnavailable)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn uncertain(cause: Cause, message: &str) -> Error {
     let status = if matches!(cause, Cause::Timeout) {
         504
@@ -275,7 +273,7 @@ fn uncertain(cause: Cause, message: &str) -> Error {
     Error::new(status, message).with_reason(Reason::uncertain(cause))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Reply {
     status: wire::Status,
     paused: bool,
@@ -283,22 +281,12 @@ struct Reply {
     body: Value,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> Result<Reply> {
-    trusted_socket(socket)?;
-    let mut stream = UnixStream::connect(socket).map_err(|_| {
-        unavailable(
-            "The native debugger peer is not available. Nothing was sent; no page paused, stepped or resumed.",
-        )
-    })?;
-    silence_sigpipe(&stream);
-    let timed = stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))));
-    timed.map_err(|_| unavailable("The native debugger peer could not be timed."))?;
+    let mut stream = connect(socket)?;
     let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let mut request = Vec::with_capacity(REQUEST_HEADER + payload.len());
     request.extend_from_slice(&MAGIC.to_le_bytes());
@@ -379,7 +367,7 @@ fn exchange(socket: &Path, op: u16, target: u64, lease: u64, payload: &[u8]) -> 
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct ResponseHeader {
     id: u64,
     status: Status,
@@ -388,7 +376,7 @@ struct ResponseHeader {
     payload_len: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
     let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
     let version = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
@@ -418,6 +406,36 @@ fn decode_response(bytes: &[u8; RESPONSE_HEADER]) -> Option<ResponseHeader> {
         paused,
         resumed: flags == 1,
         payload_len,
+    })
+}
+
+/// One bounded connection to the peer, verified before anything is
+/// written. Unix: a private user socket in a private directory. Windows:
+/// the named pipe for the socket path, peer-SID and DACL verified by
+/// `local_pipe` with zero bytes sent to an unverified peer and no token
+/// or hello in this protocol to leak (GEMINI-NEXT slice 3).
+#[cfg(unix)]
+fn connect(socket: &Path) -> Result<UnixStream> {
+    trusted_socket(socket)?;
+    let stream = UnixStream::connect(socket).map_err(|_| {
+        unavailable(
+            "The native debugger peer is not available. Nothing was sent; no page paused, stepped or resumed.",
+        )
+    })?;
+    silence_sigpipe(&stream);
+    let timed = stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))));
+    timed.map_err(|_| unavailable("The native debugger peer could not be timed."))?;
+    Ok(stream)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> Result<crate::local_pipe::PipeStream> {
+    crate::local_pipe::connect_verified(socket, Duration::from_secs(2)).map_err(|_| {
+        unavailable(
+            "The native debugger peer is not available. Nothing was sent; no page paused, stepped or resumed.",
+        )
     })
 }
 
