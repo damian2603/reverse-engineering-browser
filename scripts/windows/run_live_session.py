@@ -81,8 +81,16 @@ fatal and grants nothing: capture starts without the switches and
 the summary says so, never with socket/token/session values the
 launcher guessed itself.
 
-Not yet: recorder restart while Brave runs. That stays with the
-slice that owns it.
+A recorder that dies while Brave runs is started again with the
+identical arguments, as on macOS (session-end.sh
+restart_dead_recorder): it maps the rings its producers still hold
+and goes on, which is why the arguments never change. At most
+three restarts, never after a clean end (status 0) or a full disk
+(status 3), and a restart that cannot be recorded in the session's
+recorder-restarts provenance or cannot become ready inside the
+producers' wait ends the session instead of leaving Brave running
+unrecorded: fail closed. The end summary names how many times the
+recorder had to be started again.
 """
 
 from __future__ import annotations
@@ -238,6 +246,14 @@ class SessionPaths:
         # browser writes it beside the socket name it was given, which on
         # Windows is this absolute path string inside the session directory.
         return Path(self.recorder_socket + ".browser-status")
+
+    @property
+    def recorder_restarts_file(self) -> Path:
+        # Provenance of every recorder restart attempt this session
+        # made (see Session.restart_dead_recorder), beside the
+        # recording it describes. Written before the replacement
+        # recorder starts, so it never under-reports a restart.
+        return self.session_dir / "recorder-restarts-v1.json"
 
     # Socket strings are identifiers, not files, on Windows: the pipe name
     # derives from the absolute path. One spelling, built once, shared by
@@ -1781,6 +1797,44 @@ def recording_needs_recovery(recorder_exit_status: int | None) -> bool:
     return recorder_exit_status is not None and recorder_exit_status not in (0, 3)
 
 
+# session-end.sh restart_dead_recorder: at most three restarts, which
+# is a recorder that cannot stay up. Page threads wait for a recorder
+# up to 10 seconds before giving up (services/recorder/README.md), so
+# a replacement that is not listening inside that wait has already
+# lost its producers and the session ends instead.
+RECORDER_MAX_RESTARTS = 3
+RECORDER_RESTART_READY_SECONDS = 10.0
+
+
+def recorder_restart_allowed(
+    recorder_exit_status: int | None, recorder_restarts: int
+) -> bool:
+    """Whether a dead recorder may be started again. Not when it
+    ended by itself (status 0, a closed recording), not when the
+    disk filled (status 3, restarting stores nothing more), and not
+    past the restart bound."""
+    return (
+        recorder_exit_status is not None
+        and recorder_exit_status not in (0, 3)
+        and recorder_restarts < RECORDER_MAX_RESTARTS
+    )
+
+
+def recorder_restarts_provenance(
+    session_id: int, events: list[dict]
+) -> str:
+    """The recorder-restarts-v1.json text: one event per restart
+    attempt, in order, each naming the exit it answered."""
+    return json.dumps(
+        {
+            "contract_version": 1,
+            "session_id": str(session_id),
+            "recorder_restarts": events,
+        },
+        sort_keys=True,
+    ) + "\n"
+
+
 def parse_recording_summary(
     report_text: str,
     *,
@@ -2235,6 +2289,7 @@ class Session:
     profile_claim: ProfileClaim | None = None
     recorder_exit_status: int | None = None
     recorder_restarts: int = 0
+    recorder_restart_events: list[dict] = field(default_factory=list)
     recording_finished: bool = False
     recording_summary: str = ""
 
@@ -2270,7 +2325,13 @@ class Session:
             self.job.assign(process)
         return child
 
-    def wait_listening(self, child: Child, timeout_seconds: float = 30.0) -> None:
+    def wait_listening(
+        self, child: Child, timeout_seconds: float = 30.0,
+        *, log_offset: int = 0,
+    ) -> None:
+        # log_offset is where this child's own log output begins. A
+        # restarted recorder appends to the dead one's log, whose old
+        # listening line must not pass for the replacement's readiness.
         needle = LISTENING_LINES[child.name]
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
@@ -2280,9 +2341,9 @@ class Session:
                     f"(exit {child.process.returncode}). See: {child.log_path}"
                 )
             try:
-                if needle in child.log_path.read_text(
-                    encoding="utf-8", errors="replace"
-                ):
+                if needle in child.log_path.read_bytes()[
+                    log_offset:
+                ].decode(encoding="utf-8", errors="replace"):
                     return
             except FileNotFoundError:
                 pass
@@ -2329,6 +2390,138 @@ class Session:
 
     def child(self, name: str) -> Child | None:
         return next((c for c in self.children if c.name == name), None)
+
+    def _record_recorder_restart(self, exit_status: int) -> bool:
+        """Count one restart attempt and persist its provenance
+        before the replacement starts. False (and nothing counted)
+        when the provenance cannot be written: a restart nobody
+        recorded must not happen."""
+        event = {
+            "restart": self.recorder_restarts + 1,
+            "previous_exit_status": exit_status,
+            "attempted_at_unix": int(time.time()),
+        }
+        events = [*self.recorder_restart_events, event]
+        target = self.paths.recorder_restarts_file
+        temporary = target.with_name(target.name + ".tmp")
+        try:
+            temporary.write_text(
+                recorder_restarts_provenance(
+                    self.paths.session_id, events),
+                encoding="utf-8",
+            )
+            os.replace(temporary, target)
+        except OSError as error:
+            temporary.unlink(missing_ok=True)
+            print(
+                "Live session: cannot record the recorder restart "
+                f"in {target} ({error}); not starting it again.",
+                file=sys.stderr,
+            )
+            return False
+        self.recorder_restart_events = events
+        self.recorder_restarts += 1
+        return True
+
+    def restart_dead_recorder(
+        self, *, ready_seconds: float = RECORDER_RESTART_READY_SECONDS
+    ) -> bool:
+        """The recorder died while Brave runs (session-end.sh
+        restart_dead_recorder). Started again with the identical
+        arguments it maps the rings it left and goes on without
+        losing a word, and the page threads wait for it up to 10
+        seconds, so this answers at once, with no backoff. True
+        when a recorder runs again; False when the session must
+        end instead -- a clean end, a full disk, the restart
+        bound, Brave or another child already gone, or a
+        replacement that could not start or become ready -- with
+        the dead recorder back in place for finish_recording to
+        recover and verify, and its exit status kept."""
+        recorder = self.child("recorder")
+        if recorder is None or recorder.process.poll() is None:
+            return recorder is not None
+        exit_status = recorder.process.returncode
+        self.recorder_exit_status = exit_status
+        brave = self.child("brave")
+        if (
+            self.options.recording_mode == "off"
+            or self.binaries is None
+            or brave is None
+            or brave.process.poll() is not None
+            or any(
+                child.process.poll() is not None
+                for child in self.children
+                if child is not recorder
+            )
+            or not recorder_restart_allowed(
+                exit_status, self.recorder_restarts)
+        ):
+            return False
+        if not self._record_recorder_restart(exit_status):
+            return False
+        print(
+            f"Live session: the recorder exited with status "
+            f"{exit_status}; starting it again (restart "
+            f"{self.recorder_restarts} of {RECORDER_MAX_RESTARTS}).",
+            file=sys.stderr,
+        )
+        try:
+            log_offset = recorder.log_path.stat().st_size
+        except OSError:
+            log_offset = 0
+        index = self.children.index(recorder)
+        del self.children[index]
+        replacement = None
+        try:
+            replacement = self.start(
+                "recorder",
+                recorder_command(self.binaries, self.paths, self.options),
+            )
+            self.wait_listening(
+                replacement, timeout_seconds=ready_seconds,
+                log_offset=log_offset,
+            )
+        except (OSError, LauncherError) as error:
+            print(f"Live session: {error}", file=sys.stderr)
+            # start() appends before the job assignment can fail, so
+            # a replacement may be in the list without being returned.
+            if replacement is None:
+                replacement = self.child("recorder")
+            if replacement is not None:
+                if replacement in self.children:
+                    self.children.remove(replacement)
+                if replacement.process.poll() is None:
+                    replacement.process.kill()
+                    try:
+                        replacement.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self.children.insert(index, recorder)
+            return False
+        # start() appended it; the recorder keeps its place, so the
+        # stop order and child("recorder") see exactly one recorder.
+        self.children.remove(replacement)
+        self.children.insert(index, replacement)
+        return True
+
+    def wait_for_session_end(self, poll_seconds: float = 0.25) -> None:
+        """Wait until Brave or a helper ends the session. A recorder
+        that dies alone while Brave runs is restarted in place
+        (restart_dead_recorder); anything else that stops, or a
+        recorder that may not be started again, ends the wait and
+        the caller's stop_all closes the session in order."""
+        while True:
+            dead = [
+                child for child in self.children
+                if child.process.poll() is not None
+            ]
+            if not dead:
+                time.sleep(poll_seconds)
+                continue
+            if [child.name for child in dead] == ["recorder"] and \
+                    self.restart_dead_recorder():
+                continue
+            return
 
     @staticmethod
     def _signal_graceful(child: Child) -> None:
@@ -2925,8 +3118,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Session folder: {session.paths.session_dir}")
     print(f"Endpoint file: {session.paths.endpoint_file}")
     try:
-        while all(child.process.poll() is None for child in session.children):
-            time.sleep(0.25)
+        session.wait_for_session_end()
     except KeyboardInterrupt:
         pass
     finally:

@@ -1075,6 +1075,250 @@ class FinishRecordingFakeHelpersTest(unittest.TestCase):
             self.assertIn("Recording EMPTY", summary)
 
 
+
+class RecorderRestartDecisionTest(unittest.TestCase):
+    """restart_dead_recorder's bound, mirrored from session-end.sh:
+    at most three restarts, never after a clean end or a full disk."""
+
+    def test_allowed_only_for_a_crash_inside_the_bound(self):
+        self.assertEqual(launcher.RECORDER_MAX_RESTARTS, 3)
+        self.assertTrue(launcher.recorder_restart_allowed(7, 0))
+        self.assertTrue(launcher.recorder_restart_allowed(-9, 2))
+        self.assertFalse(launcher.recorder_restart_allowed(7, 3))
+        self.assertFalse(launcher.recorder_restart_allowed(0, 0))
+        self.assertFalse(launcher.recorder_restart_allowed(3, 0))
+        self.assertFalse(launcher.recorder_restart_allowed(None, 0))
+
+    def test_provenance_text_names_every_attempt(self):
+        events = [{"restart": 1, "previous_exit_status": 7,
+                   "attempted_at_unix": 1700000000}]
+        record = json.loads(
+            launcher.recorder_restarts_provenance(42, events))
+        self.assertEqual(record, {
+            "contract_version": 1,
+            "session_id": "42",
+            "recorder_restarts": events,
+        })
+        paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.assertEqual(
+            paths.recorder_restarts_file.name,
+            "recorder-restarts-v1.json")
+
+
+@unittest.skipIf(sys.platform == "win32", "fake helpers speak POSIX signals")
+class RecorderRestartFakeHelpersTest(unittest.TestCase):
+    """restart_dead_recorder against a stand-in recorder, as
+    tools/check-recorder-launch.mjs checks the macOS launcher:
+    killed, ended on its own, never ready again."""
+
+    _PREFIX = (
+        "import json, pathlib, signal, sys, time\n"
+        "here = pathlib.Path(__file__).parent\n"
+        "if '--recover-only' in sys.argv: sys.exit(9)\n"
+        "count_file = here / 'recorder-count'\n"
+        "count = int(count_file.read_text()) + 1 "
+        "if count_file.exists() else 1\n"
+        "count_file.write_text(str(count))\n"
+        "(here / f'recorder-argv-{count}.json').write_text("
+        "json.dumps(sys.argv[1:]))\n")
+
+    def _fake(self, directory, name, body):
+        path = Path(directory) / name
+        path.write_text("#!/usr/bin/env python3\n" + body)
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        return path
+
+    def _session(self, directory, recorder_body):
+        recorder = self._fake(
+            directory, "reb-recorder", self._PREFIX + recorder_body)
+        verifier = self._fake(directory, "reb-recording-verify", (
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "open(args[args.index('--json-out') + 1], 'w').write('{}\\n')\n"
+            "print('  1 of 1 streams are whole')\n"
+            "print('  result: COMPLETE')\n"))
+        session_dir = Path(directory) / "42"
+        (session_dir / "recording").mkdir(parents=True)
+        paths = launcher.SessionPaths(session_dir, 42)
+        binaries = launcher.Binaries(
+            broker=recorder, artifact_receiver=recorder,
+            recorder=recorder, console=recorder, backend=recorder,
+            decoder=recorder, recording_verify=verifier)
+        session = launcher.Session(
+            paths=paths, binaries=binaries,
+            options=launcher.Options(recording_mode="light"))
+        self.addCleanup(self._cleanup, session)
+        return session, paths
+
+    @staticmethod
+    def _cleanup(session):
+        for child in session.children:
+            if child.process.poll() is None:
+                child.process.kill()
+        for child in session.children:
+            try:
+                child.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _start_brave(self, session, seconds=30):
+        return session.start("brave", [
+            sys.executable, "-c",
+            f"import time; time.sleep({seconds})"])
+
+    def _start_recorder(self, session):
+        return session.start("recorder", launcher.recorder_command(
+            session.binaries, session.paths, session.options))
+
+    def _count(self, directory):
+        return (Path(directory) / "recorder-count").read_text()
+
+    def test_killed_recorder_restarts_with_identical_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, (
+                "if count == 1:\n"
+                "    print('Recorder listening on x', flush=True)\n"
+                "    time.sleep(30)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "print('Recorder listening on x', flush=True)\n"
+                "time.sleep(30)\n"))
+            brave = self._start_brave(session)
+            recorder = self._start_recorder(session)
+            session.wait_listening(recorder, timeout_seconds=5)
+            recorder.process.kill()
+            recorder.process.wait(timeout=5)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertTrue(
+                    session.restart_dead_recorder(ready_seconds=5))
+            self.assertIn("restart 1 of 3", stderr.getvalue())
+            self.assertEqual(session.recorder_restarts, 1)
+            replacement = session.child("recorder")
+            self.assertIsNot(replacement, recorder)
+            self.assertIsNone(replacement.process.poll())
+            self.assertEqual(
+                [child.name for child in session.children],
+                ["brave", "recorder"])
+            self.assertIsNone(brave.process.poll())
+            # The arguments never change: the replacement maps the
+            # rings the dead recorder left in the same folder.
+            argv = [json.loads(
+                (Path(directory) / f"recorder-argv-{n}.json").read_text())
+                for n in (1, 2)]
+            self.assertEqual(argv[0], argv[1])
+            record = json.loads(
+                paths.recorder_restarts_file.read_text())
+            self.assertEqual(record["session_id"], "42")
+            self.assertEqual(len(record["recorder_restarts"]), 1)
+            event = record["recorder_restarts"][0]
+            self.assertEqual(event["restart"], 1)
+            self.assertEqual(event["previous_exit_status"], -9)
+            self.assertIsInstance(event["attempted_at_unix"], int)
+            # The end summary names the restart, and the replacement
+            # drains cleanly, so no recovery runs.
+            brave.process.kill()
+            brave.process.wait(timeout=5)
+            summary = session.finish_recording(drain_seconds=5)
+            self.assertEqual(session.recorder_exit_status, 0)
+            self.assertIn("started again 1 time", summary)
+
+    def test_replacement_never_ready_ends_the_session(self):
+        # The dead recorder's listening line is already in the log;
+        # it must not pass for the replacement's readiness.
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, (
+                "if count == 1:\n"
+                "    print('Recorder listening on x', flush=True)\n"
+                "time.sleep(30)\n"))
+            self._start_brave(session)
+            recorder = self._start_recorder(session)
+            session.wait_listening(recorder, timeout_seconds=5)
+            recorder.process.kill()
+            recorder.process.wait(timeout=5)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(
+                    session.restart_dead_recorder(ready_seconds=0.5))
+            # The attempt is counted and recorded, the unready
+            # replacement is gone, and the dead recorder is back in
+            # place for finish_recording to recover and verify.
+            self.assertEqual(session.recorder_restarts, 1)
+            self.assertTrue(paths.recorder_restarts_file.is_file())
+            self.assertIs(session.child("recorder"), recorder)
+            self.assertEqual(session.recorder_exit_status, -9)
+            self.assertEqual(self._count(directory), "2")
+
+    def test_clean_end_and_full_disk_are_not_restarted(self):
+        for status in (0, 3):
+            with self.subTest(status=status), \
+                    tempfile.TemporaryDirectory() as directory:
+                session, paths = self._session(
+                    directory, f"sys.exit({status})\n")
+                self._start_brave(session)
+                recorder = self._start_recorder(session)
+                recorder.process.wait(timeout=5)
+                self.assertFalse(session.restart_dead_recorder())
+                self.assertEqual(session.recorder_restarts, 0)
+                self.assertEqual(session.recorder_exit_status, status)
+                self.assertFalse(paths.recorder_restarts_file.exists())
+                self.assertEqual(self._count(directory), "1")
+
+    def test_restart_bound_and_dead_brave_are_not_restarted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, "sys.exit(7)\n")
+            self._start_brave(session)
+            session.recorder_restarts = launcher.RECORDER_MAX_RESTARTS
+            recorder = self._start_recorder(session)
+            recorder.process.wait(timeout=5)
+            self.assertFalse(session.restart_dead_recorder())
+            self.assertFalse(paths.recorder_restarts_file.exists())
+            self.assertEqual(self._count(directory), "1")
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, "sys.exit(7)\n")
+            brave = session.start(
+                "brave", [sys.executable, "-c", "pass"])
+            brave.process.wait(timeout=5)
+            recorder = self._start_recorder(session)
+            recorder.process.wait(timeout=5)
+            self.assertFalse(session.restart_dead_recorder())
+            self.assertEqual(session.recorder_restarts, 0)
+            self.assertEqual(self._count(directory), "1")
+
+    def test_unrecordable_restart_does_not_start(self):
+        # Provenance first, fail closed: if the attempt cannot be
+        # recorded, no replacement runs unrecorded.
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, "sys.exit(7)\n")
+            self._start_brave(session)
+            paths.recorder_restarts_file.mkdir()
+            recorder = self._start_recorder(session)
+            recorder.process.wait(timeout=5)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(session.restart_dead_recorder())
+            self.assertEqual(session.recorder_restarts, 0)
+            self.assertEqual(session.recorder_restart_events, [])
+            self.assertEqual(self._count(directory), "1")
+
+    def test_wait_restarts_recorder_then_brave_ends_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session, paths = self._session(directory, (
+                "if count == 1:\n"
+                "    print('Recorder listening on x', flush=True)\n"
+                "    time.sleep(0.2)\n"
+                "    sys.exit(7)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "print('Recorder listening on x', flush=True)\n"
+                "time.sleep(30)\n"))
+            recorder = self._start_recorder(session)
+            session.wait_listening(recorder, timeout_seconds=5)
+            brave = self._start_brave(session, seconds=1.5)
+            with contextlib.redirect_stderr(io.StringIO()):
+                session.wait_for_session_end(poll_seconds=0.05)
+            self.assertEqual(session.recorder_restarts, 1)
+            self.assertIsNotNone(brave.process.poll())
+            self.assertIsNone(session.child("recorder").process.poll())
+            self.assertTrue(paths.recorder_restarts_file.is_file())
+
+
 class ShieldsListsInstallTest(unittest.TestCase):
     """--brave-components parity with shields-lists.sh: validate the
     catalog and default list, ask the VM analyzer, clear the earlier
