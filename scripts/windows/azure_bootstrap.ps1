@@ -44,7 +44,11 @@ param(
   # Force rerun of phases from this one onward (comma list not needed:
   # state for this and later phases is cleared).
   [ValidateSet('', 'tools', 'clone', 'init', 'sync', 'prepare', 'build', 'package')]
-  [string]$FromPhase = ''
+  [string]$FromPhase = '',
+  # Stop after this phase (azure_official_build.ps1 -Fresh runs
+  # tools..sync here, then builds Release itself - no Component build).
+  [ValidateSet('', 'tools', 'clone', 'init', 'sync', 'prepare', 'build', 'package')]
+  [string]$ToPhase = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1114,6 +1118,7 @@ try {
         Write-Log 'phase tools marked done but no usable Windows SDK; redoing tools'
       } else {
         Write-Log "phase $phase already done; skipping (use -FromPhase $phase to redo)"
+        if ($ToPhase -and $phase -eq $ToPhase) { break }
         continue
       }
     }
@@ -1121,10 +1126,16 @@ try {
     Write-Status 'RUNNING' "phase $phase"
     & $actions[$phase]
     Set-PhaseDone $phase
+    if ($ToPhase -and $phase -eq $ToPhase) { break }
   }
   $script:CurrentPhase = 'done'
-  Write-Status 'DONE' 'brave.exe built and packaged; download ZIP, then deallocate/delete VM'
-  Write-Log 'DONE: download C:\reb-build\brave-windows-component.zip, then Stop (deallocate) or Delete the VM in the portal'
+  if ($ToPhase -and $ToPhase -ne 'package') {
+    Write-Status 'DONE' "stopped after phase $ToPhase (-ToPhase); caller continues"
+    Write-Log "DONE: stopped after phase $ToPhase (-ToPhase)"
+  } else {
+    Write-Status 'DONE' 'brave.exe built and packaged; download ZIP, then deallocate/delete VM'
+    Write-Log 'DONE: download C:\reb-build\brave-windows-component.zip, then Stop (deallocate) or Delete the VM in the portal'
+  }
 } catch {
   Write-Status 'FAILED' $_.Exception.Message
   Write-Log "FAILED in phase ${script:CurrentPhase}: $($_.Exception.Message)"

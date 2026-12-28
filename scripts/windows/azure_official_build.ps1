@@ -31,6 +31,13 @@
   COST: VM bills ~$0.45/h while running. When OFFICIAL-STATUS.txt
   says DONE or FAILED, download the ZIP, then Stop (deallocate) or
   Delete the VM in the portal.
+
+  FRESH VM (-Fresh): no component tree needed. Phases become
+  bootstrap/services/prepare/build/package: azure_bootstrap.ps1 runs
+  tools..sync only (-ToPhase sync, no Component build), services +
+  Rust backend are built here (cmake/cargo, like vm_acceptance.ps1),
+  then Release builds directly. Download BOTH scripts by commit SHA
+  to C:\reb-build first (raw branch URLs are cached by GitHub).
 #>
 [CmdletBinding()]
 param(
@@ -38,18 +45,25 @@ param(
   [string]$Root = 'C:\reb',
   [string]$WorkDir = 'C:\reb-build',
   [string]$Version = '0.1.1',
-  [ValidateSet('', 'prepare', 'build', 'package')]
+  [ValidateSet('', 'bootstrap', 'services', 'prepare', 'build', 'package')]
   [string]$FromPhase = '',
   # Copy out\Component objects into out\Release first (default).
   # Incremental and resumable; see Invoke-ObjectReuseCopy.
-  [switch]$NoReuseObjects
+  [switch]$NoReuseObjects,
+  # Fresh VM: bootstrap tools..sync + services/backend first (above).
+  [switch]$Fresh,
+  [string]$BootstrapScript = 'C:\reb-build\azure_bootstrap.ps1'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$script:Phases = @('prepare', 'build', 'package')
+$script:Phases = if ($Fresh) {
+  @('bootstrap', 'services', 'prepare', 'build', 'package')
+} else {
+  @('prepare', 'build', 'package')
+}
 $script:StateFile = Join-Path $WorkDir 'official-state.json'
 $script:StatusFile = Join-Path $WorkDir 'OFFICIAL-STATUS.txt'
 $script:LogFile = Join-Path $WorkDir 'official-build-main.log'
@@ -185,10 +199,15 @@ function Set-BuildEnv {
   }
   $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
   $env:DEPOT_TOOLS_UPDATE = '0'
-  # 16 GiB: the monolithic chrome.dll link is the RAM peak. local=2
-  # halves parallel compiles so the link is not competing for RAM;
-  # slower compile, far lower OOM risk than local=4.
-  $env:SISO_LIMITS = 'local=2'
+  # The monolithic chrome.dll link is the RAM peak. 16 GiB: local=2
+  # so the link is not competing for RAM. 32 GiB (D8s_v6 fresh VM):
+  # local=4, still leaving headroom for the link.
+  $ramGiB = 0
+  try {
+    $ramGiB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+  } catch { }
+  $env:SISO_LIMITS = if ($ramGiB -ge 28) { 'local=4' } else { 'local=2' }
+  Write-Log "RAM ${ramGiB} GiB -> SISO_LIMITS=$env:SISO_LIMITS"
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
   if (Test-Path $vswhere) {
     $vs = & $vswhere -latest -products * `
@@ -333,14 +352,82 @@ function Invoke-ObjectReuseCopy {
   }
 }
 
+function Invoke-Bootstrap {
+  # Fresh VM: tools/clone/init/sync from the proven component
+  # bootstrap, stopping before its Component prepare/build/package.
+  if (-not (Test-Path $BootstrapScript)) {
+    $url = "https://raw.githubusercontent.com/damian2603/" +
+      "reverse-engineering-browser/$Branch/scripts/windows/azure_bootstrap.ps1"
+    Write-Log "bootstrap script missing; downloading branch copy: $url"
+    Invoke-WebRequest -UseBasicParsing $url -OutFile $BootstrapScript
+  }
+  Invoke-LoggedCommand -Name 'azure_bootstrap -ToPhase sync' `
+    -CommandLine "powershell.exe -ExecutionPolicy Bypass -File `"$BootstrapScript`" -Branch $Branch -Root `"$Root`" -WorkDir `"$WorkDir`" -ToPhase sync" `
+    -WorkingDirectory $WorkDir -LogBase 'official-bootstrap'
+}
+
+function Invoke-Services {
+  # Standalone services + Rust backend, same builds vm_acceptance.ps1
+  # proved on the component VM; package_zip.py requires both.
+  Set-BuildEnv
+  $cmake = $null
+  $cmd = Get-Command cmake -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { $cmake = $cmd.Source }
+  if (-not $cmake -and $env:vs2022_install) {
+    $candidate = Join-Path $env:vs2022_install `
+      'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    if (Test-Path $candidate) { $cmake = $candidate }
+  }
+  if (-not $cmake) {
+    Write-Log 'cmake not found locally - downloading portable cmake 3.31.6'
+    $zip = Join-Path $WorkDir 'cmake-3.31.6-windows-x86_64.zip'
+    Invoke-WebRequest -UseBasicParsing `
+      'https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip' `
+      -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $WorkDir 'cmake-extract') -Force
+    $found = Get-ChildItem (Join-Path $WorkDir 'cmake-extract') -Recurse `
+      -Filter cmake.exe | Select-Object -First 1
+    if ($found) { $cmake = $found.FullName }
+  }
+  if (-not $cmake) { throw 'cmake not found in PATH, Visual Studio, or download' }
+  Write-Log "cmake: $cmake"
+  Invoke-LoggedCommand -Name 'cmake configure services' `
+    -CommandLine "`"$cmake`" -S `"$Root`" -B `"$Root\build-windows`" -A x64" `
+    -WorkingDirectory $Root -LogBase 'official-cmake-configure'
+  Invoke-LoggedCommand -Name 'cmake build services Release' `
+    -CommandLine "`"$cmake`" --build `"$Root\build-windows`" --config Release --parallel" `
+    -WorkingDirectory $Root -LogBase 'official-cmake-build'
+  # SYSTEM profile is a poor rustup home; keep the toolchain in WorkDir.
+  $env:RUSTUP_HOME = Join-Path $WorkDir 'rustup'
+  $env:CARGO_HOME = Join-Path $WorkDir 'cargo'
+  $cargo = Join-Path $env:CARGO_HOME 'bin\cargo.exe'
+  if (-not (Test-Path $cargo)) {
+    $userCargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+    if (Test-Path $userCargo) { $cargo = $userCargo }
+  }
+  if (-not (Test-Path $cargo)) {
+    Write-Log 'cargo missing - installing rustup (stable, MSVC)'
+    $rustup = Join-Path $WorkDir 'rustup-init.exe'
+    Invoke-WebRequest -UseBasicParsing 'https://win.rustup.rs/x86_64' -OutFile $rustup
+    Invoke-LoggedCommand -Name 'rustup install' `
+      -CommandLine "`"$rustup`" -y --default-toolchain stable --profile minimal" `
+      -WorkingDirectory $WorkDir -LogBase 'official-rustup'
+  }
+  if (-not (Test-Path $cargo)) { throw "cargo still missing: $cargo" }
+  Invoke-LoggedCommand -Name 'cargo build backend + vm analyzer' `
+    -CommandLine "`"$cargo`" build --release --locked --manifest-path `"$Root\apps\origin-trace-backend\Cargo.toml`" --bin origin-trace-backend --bin origin-trace-vm" `
+    -WorkingDirectory $Root -LogBase 'official-cargo'
+}
+
 function Invoke-Prepare {
   Set-BuildEnv
   Sync-RepoAndOverlay
-  if (-not (Test-Path (Join-Path $script:ComponentDir 'brave.exe'))) {
-    throw 'out\Component\brave.exe missing; this script reuses the component tree - run azure_bootstrap first'
+  if (-not $Fresh -and
+      -not (Test-Path (Join-Path $script:ComponentDir 'brave.exe'))) {
+    throw 'out\Component\brave.exe missing; this script reuses the component tree - run azure_bootstrap first, or use -Fresh on a new VM'
   }
   if ((Get-FreeGiB) -lt 60) {
-    throw "only $(Get-FreeGiB) GiB free; Release out + object copy needs ~60 GiB"
+    throw "only $(Get-FreeGiB) GiB free; Release out needs ~60 GiB headroom"
   }
   # Reuse objects: seed out\Release from out\Component so ninja keeps
   # every action whose command line is unchanged by the component flip.
@@ -460,6 +547,8 @@ try {
     Write-Log "state cleared from phase $FromPhase onward"
   }
   $runners = @{
+    bootstrap = { Invoke-Bootstrap }
+    services  = { Invoke-Services }
     prepare = { Invoke-Prepare }
     build   = { Invoke-Build }
     package = { Invoke-Package }
