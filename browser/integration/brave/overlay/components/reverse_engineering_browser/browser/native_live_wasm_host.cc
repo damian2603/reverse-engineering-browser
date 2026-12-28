@@ -177,10 +177,8 @@ class Hop final : public std::enable_shared_from_this<Hop> {
       }
       agent_.set_disconnect_handler(
           base::BindOnce(&Hop::OnGone, shared_from_this(), generation));
-      const std::span<const std::byte> payload_bytes =
-          std::as_bytes(std::span(payload_));
-      const std::vector<std::uint8_t> payload(payload_bytes.begin(),
-                                              payload_bytes.end());
+      const std::vector<std::uint8_t> payload(payload_.begin(),
+                                              payload_.end());
       agent_->Command(
           static_cast<std::uint16_t>(header_.operation), header_.instance_id,
           header_.document_token_high, header_.document_token_low,
