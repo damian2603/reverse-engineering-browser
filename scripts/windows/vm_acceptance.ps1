@@ -13,6 +13,8 @@
 # CI publishes no artifacts for the services/backend, so they are built
 # here from the same branch the Brave build came from. Re-running is
 # cheap: cmake/cargo are incremental and a new session directory is made.
+# -SkipBuild skips only the builds; the repo update above always runs so
+# launcher fixes reach the VM on a rerun.
 
 param(
     [string]$Repo = "C:\reb",
@@ -39,23 +41,23 @@ if (-not (Test-Path $Python)) {
     $Python = $cmd.Source
 }
 
-if (-not $SkipBuild) {
-    Step "Update repo to windows-port-jaga head (worktree/out untouched)"
-    # The bootstrap cloned $Repo as SYSTEM (scheduled task), so git run
-    # interactively as azureuser refuses it: "detected dubious ownership".
-    # Trust exactly this repo (idempotent), never '*'.
-    $safeDir = $Repo.Replace("\", "/")
-    $knownSafe = @(git config --global --get-all safe.directory 2>$null)
-    if ($knownSafe -notcontains $safeDir) {
-        git config --global --add safe.directory $safeDir
-        if ($LASTEXITCODE -ne 0) { Fail "git config safe.directory failed" }
-    }
-    git -C $Repo fetch origin windows-port-jaga
-    if ($LASTEXITCODE -ne 0) { Fail "git fetch failed" }
-    git -C $Repo reset --hard origin/windows-port-jaga
-    if ($LASTEXITCODE -ne 0) { Fail "git reset failed" }
-    git -C $Repo log --oneline -1
+Step "Update repo to windows-port-jaga head (worktree/out untouched)"
+# The bootstrap cloned $Repo as SYSTEM (scheduled task), so git run
+# interactively as azureuser refuses it: "detected dubious ownership".
+# Trust exactly this repo (idempotent), never '*'.
+$safeDir = $Repo.Replace("\", "/")
+$knownSafe = @(git config --global --get-all safe.directory 2>$null)
+if ($knownSafe -notcontains $safeDir) {
+    git config --global --add safe.directory $safeDir
+    if ($LASTEXITCODE -ne 0) { Fail "git config safe.directory failed" }
+}
+git -C $Repo fetch origin windows-port-jaga
+if ($LASTEXITCODE -ne 0) { Fail "git fetch failed" }
+git -C $Repo reset --hard origin/windows-port-jaga
+if ($LASTEXITCODE -ne 0) { Fail "git reset failed" }
+git -C $Repo log --oneline -1
 
+if (-not $SkipBuild) {
     Step "Build standalone services (CMake + MSVC, Release)"
     # Robust cmake discovery: vswhere -latest can return nothing for a
     # BuildTools-only install in an interactive session (observed on the
@@ -152,12 +154,18 @@ $server = Start-Process -FilePath $Python -PassThru -WindowStyle Hidden `
 Start-Sleep 2
 if ($server.HasExited) { Fail "fixture server exited (port $FixturePort busy?)" }
 
+# Unique session root per run: a rerun must never collide with (or be
+# mistaken for) an earlier session under the shared root.
+$RunRoot = Join-Path $SessionRoot ("run-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $RunRoot -Force | Out-Null
+Write-Host "Session root for this run: $RunRoot"
+
 try {
     Step "Capture session (gate 2) - browse, then close Brave or Ctrl+C here"
     Write-Host "Start page: http://127.0.0.1:$FixturePort/plain.html"
     Write-Host "Also try:   js-vm.html  wasm-vm.html  dom.html  fetch.html  worker.html  iframe.html"
     & $Python (Join-Path $Repo "scripts\windows\run_live_session.py") `
-        --session-root $SessionRoot `
+        --session-root $RunRoot `
         --build-dir $services `
         --backend $backend `
         --brave-binary $Brave `
@@ -170,9 +178,9 @@ try {
 }
 
 Step "Evidence check"
-$session = Get-ChildItem $SessionRoot -Directory |
+$session = Get-ChildItem $RunRoot -Directory |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $session) { Fail "no session directory under $SessionRoot" }
+if (-not $session) { Fail "no session directory under $RunRoot" }
 Write-Host "Session: $($session.FullName)"
 Get-ChildItem $session.FullName | Sort-Object Name |
     Format-Table Name, Length, LastWriteTime -AutoSize

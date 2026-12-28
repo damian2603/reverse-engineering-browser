@@ -2908,6 +2908,7 @@ def launch(
     # claim of a profile this launch then releases again.
     own_filters = (0, 0)
     profile_claim: ProfileClaim | None = None
+    session_dir_created = False
     if options.brave_binary is not None:
         profile = brave_profile_dir(paths, options)
         if options.brave_components is not None:
@@ -2915,8 +2916,16 @@ def launch(
         if not _lexists(profile):
             # Session-local profile inherits the user-only DACL rule;
             # an explicit shared profile is the operator's, left as
-            # is once it exists.
-            profile.parent.mkdir(parents=True, exist_ok=True)
+            # is once it exists. The session-local profile's parent is
+            # the session directory itself: create it user-only here
+            # (a plain mkdir would make the later user-only creation
+            # fail with ERROR_ALREADY_EXISTS, 183, on every launch).
+            if profile.parent == paths.session_dir:
+                session_root.mkdir(parents=True, exist_ok=True)
+                create_user_only_directory(paths.session_dir)
+                session_dir_created = True
+            else:
+                profile.parent.mkdir(parents=True, exist_ok=True)
             create_user_only_directory(profile)
         elif not profile.is_dir():
             raise LauncherError(
@@ -2932,7 +2941,8 @@ def launch(
 
     try:
         session_root.mkdir(parents=True, exist_ok=True)
-        create_user_only_directory(paths.session_dir)
+        if not session_dir_created:
+            create_user_only_directory(paths.session_dir)
         for sub in (paths.artifact_store, paths.native_console_dir):
             create_user_only_directory(sub)
         if paths.token_file.exists():
