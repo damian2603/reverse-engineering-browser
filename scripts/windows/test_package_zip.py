@@ -63,6 +63,9 @@ class PackageZipTest(unittest.TestCase):
             self.assertIn("reb-windows-0.1.0/brave/locales/en-US.pak", names)
             self.assertNotIn("reb-windows-0.1.0/brave/brave.exe.pdb", names)
             self.assertIn("reb-windows-0.1.0/bin/reb-recorder.exe", names)
+            self.assertIn(
+                "reb-windows-0.1.0/bin/reb-recording-verify.exe", names
+            )
             self.assertIn("reb-windows-0.1.0/bin/reb-decoder.exe", names)
             self.assertIn(
                 "reb-windows-0.1.0/licenses/zlib-LICENSE.txt", names

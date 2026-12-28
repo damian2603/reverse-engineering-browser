@@ -6,7 +6,8 @@ Layout inside the archive (single top-level directory):
     reb-windows-<version>/
       brave/                  Brave component build (brave.exe + DLLs + data)
       bin/                    reb-event-broker.exe, reb-artifact-receiver.exe,
-                              reb-recorder.exe, reb-console.exe,
+                              reb-recorder.exe, reb-recording-verify.exe,
+                              reb-console.exe,
                               reb-decoder.exe, reb-windows-host.exe,
                               origin-trace-backend.exe, origin-trace-vm.exe
       launcher/               run_live_session.py
@@ -51,6 +52,7 @@ SERVICES = (
     "reb-event-broker.exe",
     "reb-artifact-receiver.exe",
     "reb-recorder.exe",
+    "reb-recording-verify.exe",
     "reb-console.exe",
     "reb-decoder.exe",
     "reb-windows-host.exe",
