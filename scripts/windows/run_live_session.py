@@ -751,11 +751,23 @@ def brave_command(
     if options.recording_mode != "off":
         # Same switch for light and complete; V8 flags say which. No code
         # cache: a shared profile could hold bytecode numbered by an
-        # earlier recording.
+        # earlier recording. A recording keeps request content
+        # (options.sh refuses either kind without it), and the overlay
+        # only starts the recorder relay beside
+        # --reb-capture-request-content (native_probe_session.cc), so
+        # both switches travel together; without them Brave records
+        # nothing and the verdict is NOT COMPLETE with zero streams.
+        # The V8 flag is what makes every isolate write its stream
+        # (preflight.sh add_native_js_flag): complete writes every
+        # step, light the outside inputs alone.
         command += [
+            "--reb-capture-request-content",
             "--reb-complete-recording",
             f"--reb-recorder-socket={paths.recorder_socket}",
             "--v8-cache-options=none",
+            "--js-flags=--reb-recording"
+            if options.recording_mode == "complete"
+            else "--js-flags=--reb-recording-inputs",
         ]
     if options.native_console and native_console_binding is not None:
         # Only the binding the backend published (browser.sh): its
@@ -1578,7 +1590,7 @@ def capture_configuration_record(
             options.duration_seconds if duration_limited else None),
         "shields_lists": shields.record(),
         "captures": {
-            "request_content": False,
+            "request_content": options.recording_mode != "off",
             "canvas_images": False,
             "wasm_dispatch": False,
             "wasm_call_indirect": False,

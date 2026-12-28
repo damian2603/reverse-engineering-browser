@@ -200,6 +200,11 @@ class BraveCommandTest(unittest.TestCase):
         self.assertNotIn(
             f"--reb-native-console-socket={self.paths.console_socket}", command)
         self.assertIn("--reb-complete-recording", command)
+        # Recording keeps request content, and the overlay starts the
+        # recorder relay only beside that switch; the V8 flag makes
+        # isolates write their stream (light: inputs alone).
+        self.assertIn("--reb-capture-request-content", command)
+        self.assertIn("--js-flags=--reb-recording-inputs", command)
         self.assertIn("--v8-cache-options=none", command)
         self.assertIn("--disable-component-update", command)
         self.assertIn(
@@ -219,6 +224,17 @@ class BraveCommandTest(unittest.TestCase):
         self.assertNotIn("--disable-component-update", command)
         self.assertIn(f"--user-data-dir={Path('/profiles/research')}", command)
         self.assertNotIn("--reb-complete-recording", command)
+        self.assertNotIn("--reb-capture-request-content", command)
+        self.assertFalse(
+            any(c.startswith("--js-flags=") for c in command))
+
+    def test_complete_recording_js_flag(self):
+        options = launcher.Options(
+            category_mask=4095, recording_mode="complete",
+            brave_binary=Path("/brave/brave.exe"))
+        command = launcher.brave_command(self.binaries, self.paths, options)
+        self.assertIn("--js-flags=--reb-recording", command)
+        self.assertIn("--reb-capture-request-content", command)
 
     def test_brave_command_requires_binary(self):
         with self.assertRaises(launcher.LauncherError):
