@@ -41,6 +41,15 @@ if (-not (Test-Path $Python)) {
 
 if (-not $SkipBuild) {
     Step "Update repo to windows-port-jaga head (worktree/out untouched)"
+    # The bootstrap cloned $Repo as SYSTEM (scheduled task), so git run
+    # interactively as azureuser refuses it: "detected dubious ownership".
+    # Trust exactly this repo (idempotent), never '*'.
+    $safeDir = $Repo.Replace("\", "/")
+    $knownSafe = @(git config --global --get-all safe.directory 2>$null)
+    if ($knownSafe -notcontains $safeDir) {
+        git config --global --add safe.directory $safeDir
+        if ($LASTEXITCODE -ne 0) { Fail "git config safe.directory failed" }
+    }
     git -C $Repo fetch origin windows-port-jaga
     if ($LASTEXITCODE -ne 0) { Fail "git fetch failed" }
     git -C $Repo reset --hard origin/windows-port-jaga
