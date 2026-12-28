@@ -975,6 +975,17 @@ function Invoke-Build {
   # refuses a non-prefix stack. Textual fixups above are the only
   # worktree change; ninja resumes against the tree as synced.
   Write-Log 'skipping brave_sync resync on build resume (stack may have grown); fixups only'
+  # Overlay fixes pushed after sync (e.g. native_local_ipc_client.cc
+  # exit-time destructors / unsafe buffers / span signature, Azure
+  # 2026-12-28) must reach the worktree: copy the overlay component
+  # tree over src\brave\components. New unreferenced files are inert;
+  # the patch stack itself is not re-applied.
+  $overlaySrc = Join-Path $Root 'browser\integration\brave\overlay\components\reverse_engineering_browser'
+  $overlayDst = Join-Path $Root 'browser\worktree\src\brave\components\reverse_engineering_browser'
+  if ((Test-Path $overlaySrc) -and (Test-Path $overlayDst)) {
+    Copy-Item -Path (Join-Path $overlaySrc '*') -Destination $overlayDst -Recurse -Force
+    Write-Log 'overlay copy applied to worktree on build resume'
+  }
   if ((Get-FreeGiB) -lt 40) {
     throw "only $(Get-FreeGiB) GiB free before build; component out needs ~30-50 GiB"
   }
