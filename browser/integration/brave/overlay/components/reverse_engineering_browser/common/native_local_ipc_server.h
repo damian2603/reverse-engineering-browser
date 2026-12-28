@@ -119,7 +119,7 @@ inline const std::vector<std::byte>& CurrentUserSid() {
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
     if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
-      const auto* user = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
+      const auto* user = UNSAFE_BUFFERS(reinterpret_cast<const TOKEN_USER*>(buffer.data()));
       const DWORD sid_size = GetLengthSid(user->User.Sid);
       const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
       const std::span<const std::byte> sid_bytes(begin, sid_size);
@@ -144,14 +144,14 @@ class UserOnlySecurity final {
     }
     const DWORD acl_size =
         static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-                           GetLengthSid(const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))));
+                           GetLengthSid(UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))));
     acl_.resize(acl_size);
-    auto* acl = reinterpret_cast<ACL*>(acl_.data());
+    auto* acl = UNSAFE_BUFFERS(reinterpret_cast<ACL*>(acl_.data()));
     if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
         AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS,
-                            const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) == FALSE ||
+                            UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))) == FALSE ||
         InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) == FALSE ||
-        SetSecurityDescriptorOwner(&descriptor_, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data())), FALSE) ==
+        SetSecurityDescriptorOwner(&descriptor_, UNSAFE_BUFFERS(const_cast<std::byte*>(user.data())), FALSE) ==
             FALSE ||
         SetSecurityDescriptorDacl(&descriptor_, TRUE, acl, FALSE) == FALSE ||
         SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED) ==
@@ -382,9 +382,9 @@ inline bool NativeLocalIpcProcessIsCurrentUser(const std::uint32_t pid) noexcept
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
     if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
-      const auto* peer = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
+      const auto* peer = UNSAFE_BUFFERS(reinterpret_cast<const TOKEN_USER*>(buffer.data()));
       current = GetLengthSid(peer->User.Sid) != 0 &&
-                EqualSid(peer->User.Sid, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE;
+                EqualSid(peer->User.Sid, UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))) != FALSE;
     }
     CloseHandle(token);
   }

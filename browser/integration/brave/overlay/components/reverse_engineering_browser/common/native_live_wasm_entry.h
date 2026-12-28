@@ -142,7 +142,7 @@ class Reader final {
     if (!U32(length) || length > remaining()) {
       return false;
     }
-    name = std::string_view(reinterpret_cast<const char*>(UNSAFE_BUFFERS(bytes_.data() + pos_)),
+    name = std::string_view(UNSAFE_BUFFERS(reinterpret_cast<const char*>(bytes_.data() + pos_)),
                             length);
     pos_ += length;
     return native_live_wasm_detail::IsUtf8(name);

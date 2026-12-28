@@ -261,7 +261,7 @@ const std::vector<std::byte>& ConsoleCurrentUserSid() {
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
     if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
-      const auto* user = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
+      const auto* user = UNSAFE_BUFFERS(reinterpret_cast<const TOKEN_USER*>(buffer.data()));
       const DWORD sid_size = GetLengthSid(user->User.Sid);
       const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
       const std::span<const std::byte> sid_bytes(begin, sid_size);
@@ -275,7 +275,7 @@ const std::vector<std::byte>& ConsoleCurrentUserSid() {
 
 bool ConsoleSidIsCurrentUser(const PSID sid) noexcept {
   const std::vector<std::byte>& user = ConsoleCurrentUserSid();
-  return !user.empty() && EqualSid(sid, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE;
+  return !user.empty() && EqualSid(sid, UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))) != FALSE;
 }
 
 // The trusted set an ACE may name, as in slice A and the evidence store.
