@@ -409,7 +409,8 @@ std::shared_ptr<Stream> Recorder::CreateRing(const std::uint64_t owner,
   const std::uint64_t bytes = RingView::FileBytes(capacity);
   const int descriptor =
       detail::OpenFile(path, detail::OpenOptions{detail::FileAccess::kReadWrite, /*create=*/true,
-                                                 /*exclusive=*/true});
+                                                 /*exclusive=*/true, /*truncate=*/false,
+                                                 /*no_follow=*/false, /*no_execute=*/true});
   if (descriptor < 0) {
     error = "cannot create " + path + ": " + std::strerror(errno);
     return nullptr;

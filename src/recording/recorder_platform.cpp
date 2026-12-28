@@ -180,7 +180,7 @@ int OpenFile(const std::string& path, const OpenOptions& options) noexcept {
   } else if (options.truncate) {
     disposition = TRUNCATE_EXISTING;
   }
-  evidence_detail::UserOnlySecurity security;
+  evidence_detail::UserOnlySecurity security(options.no_execute);
   if (options.create && !security.valid()) {
     errno = EACCES;
     return -1;

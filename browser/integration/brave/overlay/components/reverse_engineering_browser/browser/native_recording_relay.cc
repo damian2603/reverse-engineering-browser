@@ -53,6 +53,9 @@
 #include "base/posix/unix_domain_socket.h"
 #endif
 #include "base/task/thread_pool.h"
+#if BUILDFLAG(IS_WIN)
+#include "base/win/security_util.h"
+#endif
 #include "brave/components/reverse_engineering_browser/browser/native_local_ipc_client.h"
 
 namespace reb {
@@ -99,6 +102,34 @@ bool ReadExactNativeLocalIpc(const int descriptor,
   return true;
 }
 
+// A writable ring handle may only cross Mojo to the untrusted renderer if
+// the file cannot be opened with FILE_EXECUTE; otherwise Mojo's handle
+// check is fatal in the browser. The recorder marks rings no-execute at
+// creation, and this is the same deny ACE base::PreventExecuteMapping adds
+// -- spelled through DenyAccessToPath because PreventExecuteMapping (and
+// File::FLAG_WIN_NO_EXECUTE) DCHECK on paths outside temp/the user data
+// dir, and a session directory is neither (the MHTML manager's pattern).
+// False means the grant is refused whole, never sent to crash the browser.
+bool DenyExecuteOnRing(const HANDLE handle) {
+  const DWORD needed = UNSAFE_BUFFERS(
+      GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED));
+  if (needed == 0) {
+    return false;
+  }
+  std::wstring path(needed, L'\0');
+  const DWORD written = UNSAFE_BUFFERS(GetFinalPathNameByHandleW(
+      handle, path.data(), needed, FILE_NAME_NORMALIZED));
+  if (written == 0 || written >= needed) {
+    return false;
+  }
+  path.resize(written);
+  static constexpr wchar_t kEveryoneSid[] = L"WD";
+  const auto sids = base::win::Sid::FromSddlStringVector({kEveryoneSid});
+  return sids.has_value() &&
+         base::win::DenyAccessToPath(base::FilePath(path), *sids, FILE_EXECUTE,
+                                     /*NO_INHERITANCE=*/0, /*recursive=*/false);
+}
+
 // Takes ownership of the HANDLE values a grant trailed its reply with, as
 // the base::File of each ring. Every value is validated before any is
 // wrapped -- present, not INVALID_HANDLE_VALUE, no wider than a HANDLE,
@@ -124,6 +155,9 @@ bool WrapGrantedHandles(const std::span<const std::uint64_t> values,
       continue;
     }
     handles[taken++] = handle;
+  }
+  for (std::size_t index = 0; whole && index < taken; ++index) {
+    whole = DenyExecuteOnRing(handles[index]);
   }
   if (!whole) {
     // Every distinct valid handle the recorder duplicated into this process

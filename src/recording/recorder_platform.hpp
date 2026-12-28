@@ -47,6 +47,10 @@ struct OpenOptions final {
   bool exclusive = false;  // with create: fail when the file already exists
   bool truncate = false;   // cut an existing file to nothing on open
   bool no_follow = false;  // refuse a link (symlink / reparse point) itself
+  // With create on Windows: deny FILE_EXECUTE in the creation DACL. Ring
+  // files are handed writable to an untrusted renderer over Mojo, whose
+  // handle check kills the browser if the file can be opened executable.
+  bool no_execute = false;
 };
 
 // Opens a regular file. -1 with errno set on failure; a directory is refused

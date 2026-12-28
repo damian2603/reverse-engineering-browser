@@ -367,20 +367,43 @@ inline bool ValidateHandleSecurity(const HANDLE handle,
 
 // A protected DACL granting the current user full access and nobody else
 // anything: the creation mode 0600 (files) / 0700 (directories) of Windows.
+// With `deny_execute`, a deny ACE for Everyone's FILE_EXECUTE comes first and
+// the user's grant omits it: a writable ring file the browser passes to an
+// untrusted renderer over Mojo must not be openable with FILE_EXECUTE, or
+// Mojo's handle check kills the browser (the deny ACE
+// base::PreventExecuteMapping would add, which only allows temp/user-data
+// paths, so the recorder marks the ring at creation instead).
 class UserOnlySecurity final {
  public:
-  UserOnlySecurity() noexcept {
+  explicit UserOnlySecurity(const bool deny_execute = false) noexcept {
     const std::vector<std::byte>& user = CurrentUserSid();
     if (user.empty()) {
       return;
     }
-    const DWORD acl_size =
-        static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-                           GetLengthSid(const_cast<std::byte*>(user.data())));
+    PSID everyone = nullptr;
+    if (deny_execute) {
+      SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
+      if (AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0,
+                                   &everyone) == FALSE) {
+        return;
+      }
+    }
+    const DWORD acl_size = static_cast<DWORD>(
+        sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
+        GetLengthSid(const_cast<std::byte*>(user.data())) +
+        (deny_execute ? sizeof(ACCESS_DENIED_ACE) - sizeof(DWORD) + GetLengthSid(everyone) : 0));
     acl_.resize(acl_size);
     auto* acl = reinterpret_cast<ACL*>(acl_.data());
-    if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
-        AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS,
+    const bool initialized = InitializeAcl(acl, acl_size, ACL_REVISION) != FALSE;
+    const bool denied = initialized && (!deny_execute ||
+                                        AddAccessDeniedAce(acl, ACL_REVISION, FILE_EXECUTE,
+                                                           everyone) != FALSE);
+    if (everyone != nullptr) {
+      FreeSid(everyone);
+    }
+    if (!denied ||
+        AddAccessAllowedAce(acl, ACL_REVISION,
+                            deny_execute ? (FILE_ALL_ACCESS & ~FILE_EXECUTE) : FILE_ALL_ACCESS,
                             const_cast<std::byte*>(user.data())) == FALSE ||
         InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) == FALSE ||
         SetSecurityDescriptorOwner(&descriptor_, const_cast<std::byte*>(user.data()), FALSE) ==
