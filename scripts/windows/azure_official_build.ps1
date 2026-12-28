@@ -40,8 +40,8 @@ param(
   [string]$Version = '0.1.1',
   [ValidateSet('', 'prepare', 'build', 'package')]
   [string]$FromPhase = '',
-  # Copy out\Component objects into out\Release first (default). The
-  # copy is skipped when out\Release already has a build.ninja.
+  # Copy out\Component objects into out\Release first (default).
+  # Incremental and resumable; see Invoke-ObjectReuseCopy.
   [switch]$NoReuseObjects
 )
 
@@ -255,6 +255,84 @@ $script:GnOverrides = @(
   'use_thin_lto = false'
 )
 
+function Invoke-ObjectReuseCopy {
+  # Seed out\Release from out\Component. Robocopy exit codes are a
+  # bitmask, not a plain failure: 0-7 = success (1 copied, 2 extra,
+  # 4 mismatched), 8 = some files failed to copy, 16 = fatal. Exit 9
+  # (copied + copy errors) killed prepare on 2026-12-28 with the
+  # output discarded, so the failing files were never named. Now:
+  # the full robocopy log lands in official-robocopy.log, error lines
+  # are echoed to the main log, one retry pass runs (transient locks
+  # from Defender or a still-running component Brave usually clear),
+  # and a second failure does NOT fail prepare - reuse is only an
+  # optimization, so partial destination files named in the log are
+  # deleted (ninja must never trust a truncated object) and the
+  # build continues; ninja rebuilds whatever is missing.
+  $log = Join-Path $WorkDir 'official-robocopy.log'
+  New-Item -ItemType Directory -Force -Path $script:OutDir | Out-Null
+  $braveProcs = @(Get-Process brave -ErrorAction SilentlyContinue)
+  if ($braveProcs.Count -gt 0) {
+    Write-Log "note: $($braveProcs.Count) brave process(es) running; exe/dll are excluded from the copy, so they cannot block it"
+  }
+  # exe/dll/pdb/ilk/exp: component binaries are deleted after the
+  # copy anyway and are the files a running Brave or Defender locks.
+  # args/build.ninja: regenerated for Release by prepare_only, and
+  # excluding build.ninja keeps a rerun after a failed copy resuming
+  # the copy instead of mistaking the copied file for a generated one.
+  $robocopyArgs = @(
+    '/E', '/XJ', '/NFL', '/NDL', '/NJH', '/NP',
+    '/R:2', '/W:2', '/MT:8',
+    '/XD', 'siso_output',
+    '/XF', '*.exe', '*.dll', '*.pdb', '*.ilk', '*.exp',
+           'args.gn', 'args_generated.gni',
+           'build.ninja', 'build.ninja.d', 'toolchain.ninja',
+    "/LOG:$log"
+  )
+  for ($pass = 1; $pass -le 2; $pass++) {
+    Write-Log "copying out\Component -> out\Release for object reuse (robocopy pass $pass, log $log)"
+    Write-Status 'RUNNING' "robocopy object reuse pass $pass"
+    robocopy $script:ComponentDir $script:OutDir @robocopyArgs | Out-Null
+    $code = $LASTEXITCODE
+    Write-Log "robocopy pass $pass exit code: $code (0-7 ok, 8+ copy errors)"
+    if ($code -lt 8) { return }
+    $errorLines = @(Select-String -Path $log -Pattern 'ERROR \d+' `
+      -ErrorAction SilentlyContinue | ForEach-Object { $_.Line.Trim() })
+    $errorLines | Select-Object -First 30 |
+      ForEach-Object { Write-Log "  robocopy: $_" }
+    if ($pass -eq 1) {
+      Write-Log 'retrying the copy once; already-copied files are skipped'
+      Start-Sleep -Seconds 10
+      continue
+    }
+    # Second failure: delete the destination counterpart of every
+    # source file robocopy named, so no partial copy survives, then
+    # continue degraded instead of failing the whole build.
+    $removed = 0
+    $unmapped = 0
+    $named = @()
+    foreach ($line in $errorLines) {
+      if ($line -match '(?:Copying File|Copying Directory|Accessing Source Directory|Accessing Destination Directory)\s+(.+?)\s*$') {
+        $named += $Matches[1]
+      } else {
+        $unmapped++
+      }
+    }
+    foreach ($src in @($named | Select-Object -Unique)) {
+      if ($src.StartsWith($script:ComponentDir,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        $dst = $script:OutDir + $src.Substring($script:ComponentDir.Length)
+        if (Test-Path $dst -PathType Leaf) {
+          Remove-Item $dst -Force -ErrorAction SilentlyContinue
+          $removed++
+        }
+      } else {
+        $unmapped++
+      }
+    }
+    Write-Log "WARNING: robocopy still exit $code after retry; removed $removed partial destination file(s), $unmapped error line(s) not mapped to a file; continuing without full reuse - ninja rebuilds anything missing (full log: $log)"
+  }
+}
+
 function Invoke-Prepare {
   Set-BuildEnv
   Sync-RepoAndOverlay
@@ -266,13 +344,13 @@ function Invoke-Prepare {
   }
   # Reuse objects: seed out\Release from out\Component so ninja keeps
   # every action whose command line is unchanged by the component flip.
-  if (-not $NoReuseObjects -and
-      -not (Test-Path (Join-Path $script:OutDir 'build.ninja')) -and
-      (Test-Path $script:ComponentDir)) {
-    Write-Log 'copying out\Component -> out\Release for object reuse (robocopy)'
-    New-Item -ItemType Directory -Force -Path $script:OutDir | Out-Null
-    robocopy $script:ComponentDir $script:OutDir /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "robocopy object reuse failed: $LASTEXITCODE" }
+  # Runs on every prepare (not only when build.ninja is absent): the
+  # copy is incremental, build.ninja/args are excluded from it, and a
+  # rerun after a failed copy must resume naming/deleting the files
+  # that failed instead of trusting the partial tree. Prepare itself
+  # is skipped once marked done, so this never runs beside a build.
+  if (-not $NoReuseObjects -and (Test-Path $script:ComponentDir)) {
+    Invoke-ObjectReuseCopy
     # Stale component binaries must not survive into the package; the
     # Release link recreates brave.exe/chrome.dll. Objects stay.
     Get-ChildItem $script:OutDir -File |
