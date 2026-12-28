@@ -21,7 +21,8 @@ param(
     [string]$Brave = "C:\reb\browser\worktree\src\out\Component\brave.exe",
     [string]$SessionRoot = "C:\reb-sessions",
     [int]$FixturePort = 8765,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [ValidateSet("off","light","complete")][string]$RecordingMode = "off"
 )
 
 $ErrorActionPreference = "Stop"
@@ -161,7 +162,7 @@ New-Item -ItemType Directory -Path $RunRoot -Force | Out-Null
 Write-Host "Session root for this run: $RunRoot"
 
 try {
-    Step "Capture session (gate 2) - browse, then close Brave or Ctrl+C here"
+    Step "Capture session (gate 2/3, recording=$RecordingMode) - browse, then close Brave or Ctrl+C here"
     Write-Host "Start page: http://127.0.0.1:$FixturePort/plain.html"
     Write-Host "Also try:   js-vm.html  wasm-vm.html  dom.html  fetch.html  worker.html  iframe.html"
     & $Python (Join-Path $Repo "scripts\windows\run_live_session.py") `
@@ -171,6 +172,7 @@ try {
         --brave-binary $Brave `
         --category-mask 4095 `
         --native-console `
+        --recording-mode $RecordingMode `
         --start-url "http://127.0.0.1:$FixturePort/plain.html"
     $launcherExit = $LASTEXITCODE
 } finally {
@@ -197,4 +199,7 @@ if (Test-Path $artifacts) {
     Write-Host "artifacts: $count files"
 }
 Write-Host "launcher exit code: $launcherExit"
-Write-Host "Paste this whole Evidence check block back for the gate 2 verdict."
+$verdict = Join-Path $session.FullName "recording-verification.txt"
+if (Test-Path $verdict) { Write-Host "recording verdict:"; Get-Content $verdict }
+elseif ($RecordingMode -ne "off") { Write-Host "recording verdict: MISSING" -ForegroundColor Red }
+Write-Host "Paste this whole Evidence check block back for the gate verdict."
