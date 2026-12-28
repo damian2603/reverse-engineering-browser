@@ -19,6 +19,13 @@
 
 #include "native_local_ipc_name.h"
 
+#if __has_include("base/compiler_specific.h")
+#include "base/compiler_specific.h"  // UNSAFE_BUFFERS in Chromium builds.
+#endif
+#ifndef UNSAFE_BUFFERS
+#define UNSAFE_BUFFERS(...) __VA_ARGS__
+#endif
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -102,7 +109,7 @@ namespace native_local_ipc_server_detail {
 #if defined(_WIN32)
 
 inline const std::vector<std::byte>& CurrentUserSid() {
-  static const std::vector<std::byte> sid = [] {
+  static const std::vector<std::byte>* sid = new std::vector<std::byte>([] {
     std::vector<std::byte> result;
     HANDLE token = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
@@ -111,16 +118,17 @@ inline const std::vector<std::byte>& CurrentUserSid() {
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
-    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
-      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
       const DWORD sid_size = GetLengthSid(user->User.Sid);
       const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
-      result.assign(begin, begin + sid_size);
+      const std::span<const std::byte> sid_bytes(begin, sid_size);
+      result.assign(sid_bytes.begin(), sid_bytes.end());
     }
     CloseHandle(token);
     return result;
-  }();
-  return sid;
+  }());
+  return *sid;
 }
 
 // A protected DACL granting the current user alone, owned by the current
@@ -136,14 +144,14 @@ class UserOnlySecurity final {
     }
     const DWORD acl_size =
         static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-                           GetLengthSid(const_cast<std::byte*>(user.data())));
+                           GetLengthSid(const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))));
     acl_.resize(acl_size);
     auto* acl = reinterpret_cast<ACL*>(acl_.data());
     if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
         AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS,
-                            const_cast<std::byte*>(user.data())) == FALSE ||
+                            const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) == FALSE ||
         InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) == FALSE ||
-        SetSecurityDescriptorOwner(&descriptor_, const_cast<std::byte*>(user.data()), FALSE) ==
+        SetSecurityDescriptorOwner(&descriptor_, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data())), FALSE) ==
             FALSE ||
         SetSecurityDescriptorDacl(&descriptor_, TRUE, acl, FALSE) == FALSE ||
         SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED) ==
@@ -204,8 +212,8 @@ inline std::wstring PipeNameForSocketPath(const std::string& socket_path) {
   const DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
   if (needed != 0) {
     std::vector<wchar_t> buffer(needed);
-    if (GetFullPathNameW(wide.c_str(), needed, buffer.data(), nullptr) != 0) {
-      absolute.assign(buffer.data());
+    if (GetFullPathNameW(wide.c_str(), needed, UNSAFE_BUFFERS(buffer.data()), nullptr) != 0) {
+      absolute.assign(UNSAFE_BUFFERS(buffer.data()));
     }
   }
   const std::u16string name =
@@ -373,10 +381,10 @@ inline bool NativeLocalIpcProcessIsCurrentUser(const std::uint32_t pid) noexcept
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
-    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
-      const auto* peer = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
+      const auto* peer = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
       current = GetLengthSid(peer->User.Sid) != 0 &&
-                EqualSid(peer->User.Sid, const_cast<std::byte*>(user.data())) != FALSE;
+                EqualSid(peer->User.Sid, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE;
     }
     CloseHandle(token);
   }
