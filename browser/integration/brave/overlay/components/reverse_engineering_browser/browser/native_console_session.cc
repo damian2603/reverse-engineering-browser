@@ -34,10 +34,12 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/compiler_specific.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
@@ -249,7 +251,7 @@ bool ConsoleEndpointIsReady(const std::string& socket_path) {
 // holds the directory user-only either way.
 
 const std::vector<std::byte>& ConsoleCurrentUserSid() {
-  static const std::vector<std::byte> sid = [] {
+  static const base::NoDestructor<std::vector<std::byte>> sid([] {
     std::vector<std::byte> result;
     HANDLE token = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
@@ -258,21 +260,22 @@ const std::vector<std::byte>& ConsoleCurrentUserSid() {
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
-    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
-      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
       const DWORD sid_size = GetLengthSid(user->User.Sid);
       const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
-      result.assign(begin, begin + sid_size);
+      const std::span<const std::byte> sid_bytes(begin, sid_size);
+      result.assign(sid_bytes.begin(), sid_bytes.end());
     }
     CloseHandle(token);
     return result;
-  }();
-  return sid;
+  }());
+  return *sid;
 }
 
 bool ConsoleSidIsCurrentUser(const PSID sid) noexcept {
   const std::vector<std::byte>& user = ConsoleCurrentUserSid();
-  return !user.empty() && EqualSid(sid, const_cast<std::byte*>(user.data())) != FALSE;
+  return !user.empty() && EqualSid(sid, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE;
 }
 
 // The trusted set an ACE may name, as in slice A and the evidence store.
