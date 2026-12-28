@@ -1,0 +1,104 @@
+name: Windows release artifacts
+
+# Builds the Windows services + Rust backend in Release and uploads them as
+# a downloadable artifact, so they never have to be compiled on a user's PC.
+# Brave itself is built separately (Azure VM) and packaged with
+# scripts/windows/package_zip.py using this artifact's bin/ directory.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-port-jaga]
+    paths:
+      - .github/workflows/windows-release-artifacts.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: release-artifacts (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Configure the native Windows build
+        run: cmake -S . -B build-windows -A x64
+
+      - name: Build services (Release)
+        shell: pwsh
+        run: |
+          cmake --build build-windows --config Release --parallel 2>&1 | Tee-Object build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Rust stable MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --target x86_64-pc-windows-msvc --no-self-update
+          rustup default stable
+          cargo --version
+
+      - name: Cache Cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}-${{ hashFiles('apps/origin-trace-backend/Cargo.toml', 'apps/js-lexer/Cargo.toml') }}
+          restore-keys: |
+            cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/origin-trace-backend/Cargo.lock') }}-
+            cargo-windows-backend-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build backend and VM analyzer (Release)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path apps/origin-trace-backend/Cargo.toml --bin origin-trace-backend --bin origin-trace-vm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage artifact (fail-closed on missing binaries)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'dist/reb-windows-binaries/bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          $services = @(
+            'reb-event-broker.exe', 'reb-artifact-receiver.exe',
+            'reb-recorder.exe', 'reb-console.exe', 'reb-decoder.exe',
+            'reb-windows-host.exe',
+            'zlib-LICENSE.txt', 'webview2-LICENSE.txt', 'webview2-NOTICE.txt'
+          )
+          foreach ($name in $services) {
+            $src = Join-Path 'build-windows/Release' $name
+            if (-not (Test-Path $src)) { throw "missing service artifact: $src" }
+            Copy-Item $src $bin
+          }
+          foreach ($name in @('origin-trace-backend.exe', 'origin-trace-vm.exe')) {
+            $src = Join-Path 'apps/origin-trace-backend/target/release' $name
+            if (-not (Test-Path $src)) { throw "missing backend artifact: $src" }
+            Copy-Item $src $bin
+          }
+          New-Item -ItemType Directory -Force 'dist/reb-windows-binaries/launcher' | Out-Null
+          Copy-Item 'scripts/windows/run_live_session.py' 'dist/reb-windows-binaries/launcher/'
+          Copy-Item 'scripts/windows/package_zip.py' 'dist/reb-windows-binaries/launcher/'
+          $lines = Get-ChildItem -Recurse -File 'dist/reb-windows-binaries' | ForEach-Object {
+            $rel = $_.FullName.Substring((Resolve-Path 'dist/reb-windows-binaries').Path.Length + 1)
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $rel
+          }
+          $lines | Set-Content 'dist/reb-windows-binaries/SHA256SUMS.txt'
+          Get-ChildItem -Recurse -File 'dist/reb-windows-binaries' |
+            ForEach-Object { '{0} {1}' -f $_.Length, $_.FullName }
+
+      - name: Upload Windows binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reb-windows-binaries-${{ github.sha }}
+          path: dist/reb-windows-binaries
+          if-no-files-found: error
+          retention-days: 30
