@@ -254,7 +254,9 @@ bool NativeLocalIpcReadableNow(const int descriptor) noexcept {
 #include <unordered_map>
 #include <vector>
 
+#include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/no_destructor.h"
 #include "brave/components/reverse_engineering_browser/common/native_local_ipc_name.h"
 #include "brave/components/reverse_engineering_browser/common/native_probe_ipc.h"
 
@@ -275,7 +277,7 @@ int HexValue(const char value) noexcept {
 }
 
 const std::vector<std::byte>& CurrentUserSid() {
-  static const std::vector<std::byte> sid = [] {
+  static const base::NoDestructor<std::vector<std::byte>> sid([] {
     std::vector<std::byte> result;
     HANDLE token = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
@@ -284,21 +286,22 @@ const std::vector<std::byte>& CurrentUserSid() {
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> buffer(size);
-    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE) {
-      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    if (size != 0 && GetTokenInformation(token, TokenUser, UNSAFE_BUFFERS(buffer.data()), size, &size) != FALSE) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(UNSAFE_BUFFERS(buffer.data()));
       const DWORD sid_size = GetLengthSid(user->User.Sid);
       const auto* begin = reinterpret_cast<const std::byte*>(user->User.Sid);
-      result.assign(begin, begin + sid_size);
+      const std::span<const std::byte> sid_bytes(begin, sid_size);
+      result.assign(sid_bytes.begin(), sid_bytes.end());
     }
     CloseHandle(token);
     return result;
-  }();
-  return sid;
+  }());
+  return *sid;
 }
 
 bool IsTrustedSid(const PSID sid) noexcept {
   const std::vector<std::byte>& user = CurrentUserSid();
-  if (!user.empty() && EqualSid(sid, const_cast<std::byte*>(user.data())) != FALSE) {
+  if (!user.empty() && EqualSid(sid, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE) {
     return true;
   }
   // Same trusted set as evidence_guard.hpp: SYSTEM, Administrators and
@@ -335,7 +338,7 @@ bool TokenFileIsUserOnly(const HANDLE handle) noexcept {
                                        GENERIC_ALL;
   const std::vector<std::byte>& user = CurrentUserSid();
   bool valid = owner != nullptr && dacl != nullptr && !user.empty() &&
-               EqualSid(owner, const_cast<std::byte*>(user.data())) != FALSE;
+               EqualSid(owner, const_cast<std::byte*>(UNSAFE_BUFFERS(user.data()))) != FALSE;
   if (valid) {
     ACL_SIZE_INFORMATION acl_info{};
     valid = GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) != FALSE;
@@ -376,7 +379,7 @@ bool LoadToken(const base::FilePath& path, NativeProbeLocalIpcToken& token) {
   std::size_t size = 0;
   while (size < buffer.size()) {
     DWORD count = 0;
-    if (ReadFile(handle, buffer.data() + size, static_cast<DWORD>(buffer.size() - size), &count,
+    if (ReadFile(handle, UNSAFE_BUFFERS(buffer.data() + size), static_cast<DWORD>(buffer.size() - size), &count,
                  nullptr) == FALSE) {
       CloseHandle(handle);
       return false;
@@ -453,13 +456,13 @@ struct PipeConnection final {
 };
 
 std::mutex& PipeMutex() {
-  static std::mutex mutex;
-  return mutex;
+  static base::NoDestructor<std::mutex> mutex;
+  return *mutex;
 }
 
 std::unordered_map<int, std::unique_ptr<PipeConnection>>& Connections() {
-  static std::unordered_map<int, std::unique_ptr<PipeConnection>> connections;
-  return connections;
+  static base::NoDestructor<std::unordered_map<int, std::unique_ptr<PipeConnection>>> connections;
+  return *connections;
 }
 
 PipeConnection* FindConnection(const int descriptor) {
@@ -571,7 +574,7 @@ int ConnectNativeLocalIpc(const std::string& socket_path,
   if (descriptor < 0) {
     return -1;
   }
-  if (!WriteNativeLocalIpcAll(descriptor, base::byte_span_from_ref(hello), 1000)) {
+  if (!WriteNativeLocalIpcAll(descriptor, std::as_bytes(std::span(&hello, 1)), 1000)) {
     CloseNativeLocalIpc(descriptor);
     return -1;
   }
