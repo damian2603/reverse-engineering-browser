@@ -584,6 +584,12 @@ def backend_command(
         command += ["--brave-binary", str(options.brave_binary)]
     if options.brave_profile is not None:
         command += ["--brave-profile", str(options.brave_profile)]
+    if options.recording_mode != "off":
+        # A recording keeps request content, and the backend refuses to
+        # name either recording kind without that label (config.rs:
+        # session_complete_recording / session_light_recording both
+        # require session_request_content).
+        command.append("--session-request-content")
     if options.recording_mode == "complete":
         command += ["--session-complete-recording",
                     "--recording-directory", str(paths.recording_dir)]

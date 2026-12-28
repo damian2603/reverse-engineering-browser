@@ -102,6 +102,21 @@ class PathsAndCommandsTest(unittest.TestCase):
             broker_pid=7, launcher_pid=8,
         )
         self.assertIn("--session-complete-recording", backend)
+        # The backend refuses either recording kind without the
+        # request-content label it requires (config.rs).
+        self.assertIn("--session-request-content", backend)
+        light = launcher.backend_command(
+            self.binaries, self.paths,
+            launcher.Options(recording_mode="light"),
+            broker_pid=7, launcher_pid=8,
+        )
+        self.assertIn("--session-light-recording", light)
+        self.assertIn("--session-request-content", light)
+        off = launcher.backend_command(
+            self.binaries, self.paths, launcher.Options(),
+            broker_pid=7, launcher_pid=8,
+        )
+        self.assertNotIn("--session-request-content", off)
         self.assertEqual(backend[backend.index("--broker-pid") + 1], "7")
         self.assertEqual(backend[backend.index("--launcher-pid") + 1], "8")
 
