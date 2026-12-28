@@ -373,6 +373,7 @@ source_set("browser") {
     "common/native_console_io.cc",
     "common/native_console_io.h",
     "common/native_local_ipc_name.h",
+    "common/native_local_ipc_server.cc",
     "common/native_local_ipc_server.h",
     "common/native_emit_admission.h",
     "common/native_ending_wait.h",

@@ -349,6 +349,11 @@ if(REB_BUILD_TESTS)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(${test} PROPERTIES TIMEOUT 120)
   endforeach()
+  # The IPC server's out-of-line constructors/destructors (Chromium style
+  # for its complex classes) live in the overlay .cc; the standalone test
+  # links it directly, off a Brave checkout.
+  target_sources(native_local_ipc_server_test PRIVATE
+    browser/integration/brave/overlay/components/reverse_engineering_browser/common/native_local_ipc_server.cc)
   foreach(test recording_ring_test recording_verify_test recording_ipc_test
                 recording_grant_wrap_test)
     add_executable(${test} tests/${test}.cpp)

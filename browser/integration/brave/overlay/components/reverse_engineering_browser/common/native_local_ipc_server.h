@@ -77,8 +77,10 @@ namespace reb {
 // credential (SO_PEERCRED on Linux, getpeereid on Apple); a platform that
 // cannot prove the peer refuses it rather than guessing.
 //
-// Header-only and free of base/ so tests/native_local_ipc_server_test.cpp
-// pins the contract standalone in CMake, off a Brave checkout. The deadline
+// Free of base/ so tests/native_local_ipc_server_test.cpp pins the contract
+// standalone in CMake, off a Brave checkout; it links the companion .cc,
+// which holds the out-of-line constructors/destructors Chromium style
+// requires for the complex classes below. The deadline
 // is steady_clock; its max() waits without a bound, ended by the peer
 // closing or the owner closing the connection.
 using NativeLocalIpcServerDeadline = std::chrono::steady_clock::time_point;
@@ -109,7 +111,7 @@ namespace native_local_ipc_server_detail {
 #if defined(_WIN32)
 
 inline const std::vector<std::byte>& CurrentUserSid() {
-  static const std::vector<std::byte>* sid = new std::vector<std::byte>([] {
+  static const std::vector<std::byte>* const sid = new std::vector<std::byte>([] {
     std::vector<std::byte> result;
     HANDLE token = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
@@ -137,33 +139,8 @@ inline const std::vector<std::byte>& CurrentUserSid() {
 // other user can open or create an instance of the pipe.
 class UserOnlySecurity final {
  public:
-  UserOnlySecurity() noexcept {
-    const std::vector<std::byte>& user = CurrentUserSid();
-    if (user.empty()) {
-      return;
-    }
-    const DWORD acl_size =
-        static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-                           GetLengthSid(UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))));
-    acl_.resize(acl_size);
-    auto* acl = UNSAFE_BUFFERS(reinterpret_cast<ACL*>(acl_.data()));
-    if (InitializeAcl(acl, acl_size, ACL_REVISION) == FALSE ||
-        AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS,
-                            UNSAFE_BUFFERS(const_cast<std::byte*>(user.data()))) == FALSE ||
-        InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) == FALSE ||
-        SetSecurityDescriptorOwner(&descriptor_, UNSAFE_BUFFERS(const_cast<std::byte*>(user.data())), FALSE) ==
-            FALSE ||
-        SetSecurityDescriptorDacl(&descriptor_, TRUE, acl, FALSE) == FALSE ||
-        SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED) ==
-            FALSE) {
-      return;
-    }
-    attributes_.nLength = sizeof(attributes_);
-    attributes_.lpSecurityDescriptor = &descriptor_;
-    // The endpoint is the browser process's own; no child inherits it.
-    attributes_.bInheritHandle = FALSE;
-    valid_ = true;
-  }
+  UserOnlySecurity() noexcept;
+  ~UserOnlySecurity();
   UserOnlySecurity(const UserOnlySecurity&) = delete;
   UserOnlySecurity& operator=(const UserOnlySecurity&) = delete;
 
@@ -407,14 +384,14 @@ class NativeLocalIpcServerConnection final {
   NativeLocalIpcServerConnection& operator=(const NativeLocalIpcServerConnection&) = delete;
   NativeLocalIpcServerConnection(NativeLocalIpcServerConnection&& other) noexcept
       : native_(std::exchange(other.native_, -1)),
-        read_event_(std::exchange(other.read_event_, nullptr)),
-        write_event_(std::exchange(other.write_event_, nullptr)) {}
+        read_event_(std::exchange(other.read_event_, 0)),
+        write_event_(std::exchange(other.write_event_, 0)) {}
   NativeLocalIpcServerConnection& operator=(NativeLocalIpcServerConnection&& other) noexcept {
     if (this != &other) {
       Close();
       native_ = std::exchange(other.native_, -1);
-      read_event_ = std::exchange(other.read_event_, nullptr);
-      write_event_ = std::exchange(other.write_event_, nullptr);
+      read_event_ = std::exchange(other.read_event_, 0);
+      write_event_ = std::exchange(other.write_event_, 0);
     }
     return *this;
   }
@@ -432,7 +409,7 @@ class NativeLocalIpcServerConnection final {
       DWORD count = 0;
       const DWORD wanted = static_cast<DWORD>(
           (std::min)(bytes.size(), std::size_t{1} << 30));
-      if (!native_local_ipc_server_detail::Transfer(Handle(), static_cast<HANDLE>(read_event_),
+      if (!native_local_ipc_server_detail::Transfer(Handle(), reinterpret_cast<HANDLE>(read_event_),
                                                     false, bytes.data(), wanted, count,
                                                     deadline) ||
           count == 0) {
@@ -472,7 +449,7 @@ class NativeLocalIpcServerConnection final {
       DWORD count = 0;
       const std::size_t chunk = (std::min)(bytes.size(), kChunkBytes);
       if (!native_local_ipc_server_detail::Transfer(
-              Handle(), static_cast<HANDLE>(write_event_), true,
+              Handle(), reinterpret_cast<HANDLE>(write_event_), true,
               const_cast<std::byte*>(bytes.data()), static_cast<DWORD>(chunk), count, deadline) ||
           count == 0) {
         return false;
@@ -503,13 +480,13 @@ class NativeLocalIpcServerConnection final {
 
   void Close() noexcept {
 #if defined(_WIN32)
-    if (read_event_ != nullptr) {
-      CloseHandle(static_cast<HANDLE>(read_event_));
-      read_event_ = nullptr;
+    if (read_event_ != 0) {
+      CloseHandle(reinterpret_cast<HANDLE>(read_event_));
+      read_event_ = 0;
     }
-    if (write_event_ != nullptr) {
-      CloseHandle(static_cast<HANDLE>(write_event_));
-      write_event_ = nullptr;
+    if (write_event_ != 0) {
+      CloseHandle(reinterpret_cast<HANDLE>(write_event_));
+      write_event_ = 0;
     }
     if (native_ >= 0) {
       // Disconnect first so the client sees the end now, not when the last
@@ -537,9 +514,10 @@ class NativeLocalIpcServerConnection final {
   // events cannot be made; the instance is closed either way it fails.
   explicit NativeLocalIpcServerConnection(const HANDLE handle) noexcept
       : native_(reinterpret_cast<std::intptr_t>(handle)) {
-    read_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    write_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (read_event_ == nullptr || write_event_ == nullptr) {
+    read_event_ = reinterpret_cast<std::intptr_t>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    write_event_ =
+        reinterpret_cast<std::intptr_t>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (read_event_ == 0 || write_event_ == 0) {
       Close();
     }
   }
@@ -548,8 +526,8 @@ class NativeLocalIpcServerConnection final {
 #endif
 
   std::intptr_t native_ = -1;
-  void* read_event_ = nullptr;
-  void* write_event_ = nullptr;
+  std::intptr_t read_event_ = 0;
+  std::intptr_t write_event_ = 0;
 };
 
 enum class NativeLocalIpcAcceptStatus {
@@ -571,9 +549,9 @@ class NativeLocalIpcServer final {
  public:
   NativeLocalIpcServer(const NativeLocalIpcServer&) = delete;
   NativeLocalIpcServer& operator=(const NativeLocalIpcServer&) = delete;
-  NativeLocalIpcServer(NativeLocalIpcServer&&) noexcept = default;
-  NativeLocalIpcServer& operator=(NativeLocalIpcServer&&) noexcept = default;
-  ~NativeLocalIpcServer() = default;
+  NativeLocalIpcServer(NativeLocalIpcServer&&) noexcept;
+  NativeLocalIpcServer& operator=(NativeLocalIpcServer&&) noexcept;
+  ~NativeLocalIpcServer();
 
   // Nullopt when the endpoint cannot be taken: an unusable path, a name a
   // squatter already holds (Windows first-instance), a POSIX path that is
@@ -592,10 +570,11 @@ class NativeLocalIpcServer final {
     if (state.pipe_name.empty() || state.pipe_name.size() > 256) {
       return std::nullopt;
     }
-    state.connect_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    state.connect_event =
+        reinterpret_cast<std::intptr_t>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     const HANDLE instance =
         native_local_ipc_server_detail::CreatePipeInstance(state.pipe_name, true);
-    if (state.connect_event == nullptr || instance == INVALID_HANDLE_VALUE) {
+    if (state.connect_event == 0 || instance == INVALID_HANDLE_VALUE) {
       if (instance != INVALID_HANDLE_VALUE) {
         CloseHandle(instance);
       }
@@ -653,7 +632,7 @@ class NativeLocalIpcServer final {
     State& state = *state_;
 #if defined(_WIN32)
     if (!native_local_ipc_server_detail::WaitForEvent(
-            static_cast<HANDLE>(state.connect_event), NativeLocalIpcServerDeadline::max())) {
+            reinterpret_cast<HANDLE>(state.connect_event), NativeLocalIpcServerDeadline::max())) {
       state.failed = true;
       return result;
     }
@@ -732,36 +711,16 @@ class NativeLocalIpcServer final {
   void Close() noexcept { state_.reset(); }
 
  private:
-  NativeLocalIpcServer() = default;
+  NativeLocalIpcServer();
 
   // Heap-held so the Windows OVERLAPPED keeps one address across moves of
   // the server (Listen returns it, the host moves it to its thread) while
   // a connect is pending on it.
   struct State final {
-    State() = default;
+    State();
     State(const State&) = delete;
     State& operator=(const State&) = delete;
-    ~State() {
-#if defined(_WIN32)
-      if (pending >= 0) {
-        if (connect_pending) {
-          CancelIoEx(Pending(), &connect_overlapped);
-          DWORD transferred = 0;
-          static_cast<void>(
-              GetOverlappedResult(Pending(), &connect_overlapped, &transferred, TRUE));
-        }
-        CloseHandle(Pending());
-      }
-      if (connect_event != nullptr) {
-        CloseHandle(static_cast<HANDLE>(connect_event));
-      }
-#else
-      if (listener >= 0) {
-        close(listener);
-        unlink(path.c_str());
-      }
-#endif
-    }
+    ~State();
 
 #if defined(_WIN32)
     [[nodiscard]] HANDLE Pending() const noexcept {
@@ -772,17 +731,17 @@ class NativeLocalIpcServer final {
     // connected before the call completes it at once, which is a ready
     // listener, not an error.
     bool ArmConnect() noexcept {
-      ResetEvent(static_cast<HANDLE>(connect_event));
+      ResetEvent(reinterpret_cast<HANDLE>(connect_event));
       connect_overlapped = OVERLAPPED{};
-      connect_overlapped.hEvent = static_cast<HANDLE>(connect_event);
+      connect_overlapped.hEvent = reinterpret_cast<HANDLE>(connect_event);
       connect_pending = false;
       if (ConnectNamedPipe(Pending(), &connect_overlapped) != FALSE) {
-        SetEvent(static_cast<HANDLE>(connect_event));
+        SetEvent(reinterpret_cast<HANDLE>(connect_event));
         return true;
       }
       const DWORD error = GetLastError();
       if (error == ERROR_PIPE_CONNECTED) {
-        SetEvent(static_cast<HANDLE>(connect_event));
+        SetEvent(reinterpret_cast<HANDLE>(connect_event));
         return true;
       }
       if (error == ERROR_IO_PENDING) {
@@ -811,7 +770,7 @@ class NativeLocalIpcServer final {
 
     std::wstring pipe_name;
     std::intptr_t pending = -1;
-    void* connect_event = nullptr;
+    std::intptr_t connect_event = 0;
     OVERLAPPED connect_overlapped{};
     bool connect_pending = false;
 #else
