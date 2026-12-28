@@ -57,14 +57,61 @@ if (-not $SkipBuild) {
     git -C $Repo log --oneline -1
 
     Step "Build standalone services (CMake + MSVC, Release)"
-    $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+    # Robust cmake discovery: vswhere -latest can return nothing for a
+    # BuildTools-only install in an interactive session (observed on the
+    # Azure VM), and Join-Path on that $null killed the script. Try PATH,
+    # vswhere (all products), well-known VS/CMake locations, then download
+    # a pinned portable cmake as a last resort. Never Join-Path a $null.
+    $cmake = $null
+    $cmd = Get-Command cmake -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { $cmake = $cmd.Source }
     if (-not $cmake) {
+        $rel = "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+        $roots = @()
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $vs = & $vswhere -latest -property installationPath
-        $candidate = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-        if (Test-Path $candidate) { $cmake = $candidate }
+        if (Test-Path $vswhere) {
+            foreach ($args in @(@("-latest", "-products", "*", "-property", "installationPath"),
+                                @("-all", "-products", "*", "-property", "installationPath"),
+                                @("-latest", "-property", "installationPath"))) {
+                $found = @(& $vswhere @args 2>$null) | Where-Object { $_ -and $_.Trim() }
+                foreach ($line in $found) { $roots += $line.Trim() }
+                if ($roots.Count -gt 0) { break }
+            }
+        }
+        foreach ($base in @("${env:ProgramFiles(x86)}\Microsoft Visual Studio",
+                            "$env:ProgramFiles\Microsoft Visual Studio")) {
+            if ($base -and (Test-Path $base)) {
+                $roots += @(Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
+                    ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue } |
+                    ForEach-Object { $_.FullName })
+            }
+        }
+        foreach ($root in ($roots | Select-Object -Unique)) {
+            if (-not $root) { continue }
+            $candidate = Join-Path $root $rel
+            if (Test-Path $candidate) { $cmake = $candidate; break }
+        }
+        if (-not $cmake) {
+            foreach ($candidate in @("$env:ProgramFiles\CMake\bin\cmake.exe",
+                                     "${env:ProgramFiles(x86)}\CMake\bin\cmake.exe",
+                                     "C:\reb-build\cmake\bin\cmake.exe")) {
+                if ($candidate -and (Test-Path $candidate)) { $cmake = $candidate; break }
+            }
+        }
     }
-    if (-not $cmake) { Fail "cmake not found in PATH or Visual Studio" }
+    if (-not $cmake) {
+        Write-Host "cmake not found locally - downloading portable cmake 3.31.6..."
+        $zip = "C:\reb-build\cmake-3.31.6-windows-x86_64.zip"
+        Invoke-WebRequest -UseBasicParsing `
+            "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip" `
+            -OutFile $zip
+        Expand-Archive -Path $zip -DestinationPath "C:\reb-build\cmake-extract" -Force
+        $found = Get-ChildItem "C:\reb-build\cmake-extract" -Recurse -Filter cmake.exe |
+            Select-Object -First 1
+        if ($found) { $cmake = $found.FullName }
+    }
+    if (-not $cmake) { Fail "cmake not found in PATH, Visual Studio, or download" }
+    Write-Host "cmake: $cmake"
     & $cmake -S $Repo -B (Join-Path $Repo "build-windows") -A x64
     if ($LASTEXITCODE -ne 0) { Fail "cmake configure failed" }
     & $cmake --build (Join-Path $Repo "build-windows") --config Release --parallel
