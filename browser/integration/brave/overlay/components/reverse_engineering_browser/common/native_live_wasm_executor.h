@@ -6,6 +6,7 @@
 #ifndef BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_EXECUTOR_H_
 #define BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_EXECUTOR_H_
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -222,11 +223,11 @@ inline std::string ResultJson(
   } else {
     answer.status = NativeLiveWasmStatus::kOk;
     results = "[";
-    static constexpr const char* kNames[] = {"", "i32", "i64", "f32", "f64"};
+    static constexpr std::array<const char*, 5> kNames = {"", "i32", "i64", "f32", "f64"};
     for (std::size_t i = 0; i < outcome.results.size(); ++i) {
       if (i) results += ',';
       results += "{\"type\":\"";
-      results += kNames[plan.result_types[i]];
+      results += kNames.at(plan.result_types.at(i));
       results += "\",\"bits\":\"" +
                  std::to_string(outcome.results[i].bits) + "\"}";
     }

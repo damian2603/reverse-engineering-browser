@@ -6,6 +6,7 @@
 #ifndef BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_ENTRY_H_
 #define BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_ENTRY_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -17,6 +18,13 @@
 #include <vector>
 
 #include "native_live_wasm_registry.h"
+
+#if __has_include("base/compiler_specific.h")
+#include "base/compiler_specific.h"  // UNSAFE_BUFFERS in Chromium builds.
+#endif
+#ifndef UNSAFE_BUFFERS
+#define UNSAFE_BUFFERS(...) __VA_ARGS__
+#endif
 
 // The memory/exports/functions entry of a real instance, read from the
 // module bytes the dispatch hook already carries: the type, import,
@@ -61,7 +69,7 @@ class Reader final {
     if (empty()) {
       return false;
     }
-    value = bytes_[pos_++];
+    value = UNSAFE_BUFFERS(bytes_[pos_++]);
     return true;
   }
 
@@ -134,7 +142,7 @@ class Reader final {
     if (!U32(length) || length > remaining()) {
       return false;
     }
-    name = std::string_view(reinterpret_cast<const char*>(bytes_.data() + pos_),
+    name = std::string_view(reinterpret_cast<const char*>(UNSAFE_BUFFERS(bytes_.data() + pos_)),
                             length);
     pos_ += length;
     return native_live_wasm_detail::IsUtf8(name);
@@ -336,8 +344,8 @@ struct MemoryType final {
   // listed, so a parameter list past the argument limit is the module's
   // own business; a result is malformed however long it is.
   return reader.Byte(attribute) && attribute == 0 && reader.U32(type_index) &&
-         type_index < types.size() && types[type_index].results.empty() &&
-         !types[type_index].results_over_long;
+         type_index < types.size() && types.at(type_index).results.empty() &&
+         !types.at(type_index).results_over_long;
 }
 
 // The order non-custom sections must appear in. The data count section
@@ -387,17 +395,17 @@ struct MemoryType final {
 [[nodiscard]] inline std::optional<NativeLiveWasmEntry>
 ParseNativeLiveWasmModuleEntry(const std::span<const std::uint8_t> module) {
   using namespace native_live_wasm_entry_detail;
-  static constexpr std::uint8_t kHeader[] = {0x00, 0x61, 0x73, 0x6d,
+  static constexpr std::array<std::uint8_t, 8> kHeader = {0x00, 0x61, 0x73, 0x6d,
                                              0x01, 0x00, 0x00, 0x00};
-  if (module.size() < sizeof(kHeader)) {
+  if (module.size() < kHeader.size()) {
     return std::nullopt;
   }
-  for (std::size_t index = 0; index < sizeof(kHeader); ++index) {
-    if (module[index] != kHeader[index]) {
+  for (std::size_t index = 0; index < kHeader.size(); ++index) {
+    if (UNSAFE_BUFFERS(module[index]) != kHeader.at(index)) {
       return std::nullopt;
     }
   }
-  Reader reader(module.subspan(sizeof(kHeader)));
+  Reader reader(module.subspan(kHeader.size()));
   std::vector<Signature> types;
   // The type index of every function, imported first, in index order.
   std::vector<std::uint32_t> functions;
@@ -579,20 +587,20 @@ ParseNativeLiveWasmModuleEntry(const std::span<const std::uint8_t> module) {
             if (target >= functions.size()) {
               return std::nullopt;
             }
-            const Signature& signature = types[functions[target]];
+            const Signature& signature = types.at(functions.at(target));
             if (!signature.numeric || signature.over_long()) {
               return std::nullopt;
             }
             entry.exports.push_back(NativeLiveWasmExportEntry{
                 std::string(name), false, signature.params, signature.results});
-            if (!export_names[target].has_value()) {
-              export_names[target] = std::string(name);
+            if (!export_names.at(target).has_value()) {
+              export_names.at(target) = std::string(name);
             }
           } else {
             if (target >= memories.size()) {
               return std::nullopt;
             }
-            const MemoryType& memory = memories[target];
+            const MemoryType& memory = memories.at(target);
             entry.exports.push_back(
                 NativeLiveWasmExportEntry{std::string(name), true, {}, {}});
             entry.memories.push_back(NativeLiveWasmMemoryEntry{
@@ -632,7 +640,7 @@ ParseNativeLiveWasmModuleEntry(const std::span<const std::uint8_t> module) {
   }
   entry.functions.reserve(functions.size());
   for (std::size_t index = 0; index < functions.size(); ++index) {
-    const Signature& signature = types[functions[index]];
+    const Signature& signature = types.at(functions.at(index));
     if (!signature.numeric || signature.over_long()) {
       return std::nullopt;
     }
@@ -641,7 +649,7 @@ ParseNativeLiveWasmModuleEntry(const std::span<const std::uint8_t> module) {
     function.params = signature.params;
     function.results = signature.results;
     if (index < export_names.size()) {
-      function.export_name = export_names[index];
+      function.export_name = export_names.at(index);
     }
     entry.functions.push_back(std::move(function));
   }

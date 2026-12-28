@@ -456,8 +456,8 @@ struct PipeConnection final {
 };
 
 std::mutex& PipeMutex() {
-  static base::NoDestructor<std::mutex> mutex;
-  return *mutex;
+  static std::mutex mutex;
+  return mutex;
 }
 
 std::unordered_map<int, std::unique_ptr<PipeConnection>>& Connections() {

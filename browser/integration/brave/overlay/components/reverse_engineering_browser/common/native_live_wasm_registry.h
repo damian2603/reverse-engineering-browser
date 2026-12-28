@@ -6,11 +6,13 @@
 #ifndef BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_REGISTRY_H_
 #define BRAVE_COMPONENTS_REVERSE_ENGINEERING_BROWSER_COMMON_NATIVE_LIVE_WASM_REGISTRY_H_
 
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "native_live_wasm.h"
@@ -116,18 +118,19 @@ inline void AppendJsonString(std::string& out, const std::string& value) {
   out += '"';
   for (const unsigned char c : value) {
     if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
-    else if (c < 0x20) { out += "\\u00"; out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15]; }
+    else if (c < 0x20) { out += "\\u00"; constexpr std::string_view kHex = "0123456789abcdef";
+      out += kHex.at(c >> 4); out += kHex.at(c & 15); }
     else out += static_cast<char>(c);
   }
   out += '"';
 }
 inline void AppendTypes(std::string& out,
                         const std::vector<std::uint8_t>& types) {
-  static constexpr const char* kNames[] = {"", "i32", "i64", "f32", "f64"};
+  static constexpr std::array<const char*, 5> kNames = {"", "i32", "i64", "f32", "f64"};
   out += '[';
   for (std::size_t i = 0; i < types.size(); ++i) {
     if (i) out += ',';
-    AppendJsonString(out, kNames[types[i]]);
+    AppendJsonString(out, kNames.at(types.at(i)));
   }
   out += ']';
 }
@@ -200,6 +203,9 @@ inline void AppendTypes(std::string& out,
 
 class NativeLiveWasmRegistry final {
  public:
+  NativeLiveWasmRegistry();
+  ~NativeLiveWasmRegistry();
+
   // False for a zero identity, which no list could ever name back.
   bool Register(const NativeLiveWasmAttachment& attachment) {
     if (attachment.instance_id == 0 || attachment.document_epoch == 0) {
@@ -281,6 +287,9 @@ class NativeLiveWasmRegistry final {
   std::optional<NativeLiveWasmAttachment> attachment_;
   std::optional<NativeLiveWasmEntry> entry_;
 };
+
+inline NativeLiveWasmRegistry::NativeLiveWasmRegistry() = default;
+inline NativeLiveWasmRegistry::~NativeLiveWasmRegistry() = default;
 
 // The answer judged against the registry: malformed first, then the
 // unsupported list / unavailable action of no attachment, then the

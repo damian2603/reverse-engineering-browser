@@ -31,14 +31,9 @@ std::map<content::RenderFrame*, NativeLiveWasmAgent*>& Agents() {
   return *agents;
 }
 
-std::map<std::uint64_t, NativeLiveWasmAgent*>& AgentsByFrameId() {
-  static base::NoDestructor<std::map<std::uint64_t, NativeLiveWasmAgent*>> agents;
-  return *agents;
-}
-
 std::mutex& AgentsMutex() {
-  static base::NoDestructor<std::mutex> mutex;
-  return *mutex;
+  static std::mutex mutex;
+  return mutex;
 }
 
 std::uint64_t MonotonicUs() {
@@ -122,7 +117,6 @@ NativeLiveWasmAgent::NativeLiveWasmAgent(content::RenderFrame* frame)
     : content::RenderFrameObserver(frame) {
   const std::lock_guard<std::mutex> lock(AgentsMutex());
   Agents()[frame] = this;
-  AgentsByFrameId()[static_cast<std::uint64_t>(frame->GetRoutingID())] = this;
   frame->GetAssociatedInterfaceRegistry()
       ->AddInterface<mojom::NativeLiveWasmAgent>(
           base::BindRepeating(&NativeLiveWasmAgent::Bind,
@@ -135,8 +129,6 @@ void NativeLiveWasmAgent::OnDestruct() {
   {
     const std::lock_guard<std::mutex> lock(AgentsMutex());
     Agents().erase(render_frame());
-    AgentsByFrameId().erase(
-        static_cast<std::uint64_t>(render_frame()->GetRoutingID()));
   }
   delete this;
 }
