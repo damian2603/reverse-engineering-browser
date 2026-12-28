@@ -18,7 +18,15 @@ def make_tree(base: Path) -> dict[str, Path]:
     (brave / "brave.exe").write_bytes(b"brave")
     (brave / "chrome.dll").write_bytes(b"dll")
     (brave / "brave.exe.pdb").write_bytes(b"symbols")
+    (brave / "resources.pak").write_bytes(b"resources")
     (brave / "locales" / "en-US.pak").write_bytes(b"pak")
+    # Build-tree leftovers in an out dir must never ship.
+    (brave / "obj" / "chrome").mkdir(parents=True)
+    (brave / "obj" / "chrome" / "browser.obj").write_bytes(b"obj")
+    (brave / "obj" / "chrome" / "generated.cc").write_bytes(b"cc")
+    (brave / "gen").mkdir()
+    (brave / "gen" / "mojom.cc").write_bytes(b"cc")
+    (brave / "build.ninja").write_text("ninja\n")
     services = base / "services"
     services.mkdir()
     for name in package_zip.SERVICES:
@@ -62,6 +70,11 @@ class PackageZipTest(unittest.TestCase):
             self.assertIn("reb-windows-0.1.0/brave/brave.exe", names)
             self.assertIn("reb-windows-0.1.0/brave/locales/en-US.pak", names)
             self.assertNotIn("reb-windows-0.1.0/brave/brave.exe.pdb", names)
+            self.assertFalse(
+                [n for n in names if "/brave/obj/" in n or "/brave/gen/" in n],
+                names,
+            )
+            self.assertNotIn("reb-windows-0.1.0/brave/build.ninja", names)
             self.assertIn("reb-windows-0.1.0/bin/reb-recorder.exe", names)
             self.assertIn(
                 "reb-windows-0.1.0/bin/reb-recording-verify.exe", names

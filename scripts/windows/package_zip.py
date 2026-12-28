@@ -106,15 +106,39 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Runtime payload of a Brave out dir. The out dir also holds the whole
+# build tree (obj/, gen/, toolchain files: >100k files in the first
+# Azure component package, 2026-12-28); only these top-level files and
+# data directories ship. Same allowlist as azure_bootstrap Invoke-Package.
+BRAVE_RUNTIME_SUFFIXES = {".exe", ".dll", ".pak", ".dat", ".bin", ".json"}
+BRAVE_RUNTIME_DIRS = (
+    "locales", "swiftshader", "angledata", "MEIPreload",
+    "PrivacySandboxAttestationsPreloaded", "segmentation_platform",
+    "hyphen-data", "ZxcvbnData", "FirstPartySetsPreloaded",
+    "WidevineCdm", "on_device_model",
+)
+
+
 def brave_entries(brave_dir: Path, root: str) -> list[Entry]:
     if not (brave_dir / "brave.exe").is_file():
         raise PackageError(f"brave.exe not found in {brave_dir}")
+    if not (brave_dir / "chrome.dll").is_file():
+        raise PackageError(f"chrome.dll not found in {brave_dir}")
+    if not (brave_dir / "resources.pak").is_file():
+        raise PackageError(f"resources.pak not found in {brave_dir}")
     entries = []
-    for path in sorted(brave_dir.rglob("*")):
-        if not path.is_file() or path.suffix.lower() in EXCLUDED_SUFFIXES:
+    for path in sorted(brave_dir.iterdir()):
+        if path.is_file() and path.suffix.lower() in BRAVE_RUNTIME_SUFFIXES:
+            entries.append(Entry(f"{root}/brave/{path.name}", path))
+    for name in BRAVE_RUNTIME_DIRS:
+        directory = brave_dir / name
+        if not directory.is_dir():
             continue
-        relative = path.relative_to(brave_dir).as_posix()
-        entries.append(Entry(f"{root}/brave/{relative}", path))
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix.lower() in EXCLUDED_SUFFIXES:
+                continue
+            relative = path.relative_to(brave_dir).as_posix()
+            entries.append(Entry(f"{root}/brave/{relative}", path))
     return entries
 
 
