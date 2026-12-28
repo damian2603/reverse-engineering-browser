@@ -16,11 +16,12 @@ diff --git a/browser/brave_content_browser_client.cc b/browser/brave_content_bro
 diff --git a/renderer/brave_content_renderer_client.cc b/renderer/brave_content_renderer_client.cc
 --- a/renderer/brave_content_renderer_client.cc
 +++ b/renderer/brave_content_renderer_client.cc
-@@ -22,6 +22,7 @@
+@@ -23,7 +23,8 @@
  #include "brave/components/reverse_engineering_browser/renderer/native_console_agent.h"
  #include "brave/components/reverse_engineering_browser/renderer/native_console_document_start.h"
  #include "brave/components/reverse_engineering_browser/renderer/native_debugger_pause_agent.h"
 +#include "brave/components/reverse_engineering_browser/renderer/native_live_wasm_agent.h"
+ #include "brave/components/reverse_engineering_browser/renderer/native_probe_thread_observer.h"
  #include "brave/components/reverse_engineering_browser/renderer/native_probe_transport.h"
  #include "brave/components/script_injector/renderer/script_injector_render_frame_observer.h"
  #include "brave/components/skus/common/features.h"
