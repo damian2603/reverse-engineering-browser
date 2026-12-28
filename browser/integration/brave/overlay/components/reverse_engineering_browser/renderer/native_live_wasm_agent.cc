@@ -14,6 +14,7 @@
 
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/no_destructor.h"
 #include "content/public/renderer/render_frame.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 
@@ -26,18 +27,18 @@ namespace {
 constexpr char kNativeLiveWasmPresenceSwitch[] = "reb-live-wasm";
 
 std::map<content::RenderFrame*, NativeLiveWasmAgent*>& Agents() {
-  static std::map<content::RenderFrame*, NativeLiveWasmAgent*> agents;
-  return agents;
+  static base::NoDestructor<std::map<content::RenderFrame*, NativeLiveWasmAgent*>> agents;
+  return *agents;
 }
 
 std::map<std::uint64_t, NativeLiveWasmAgent*>& AgentsByFrameId() {
-  static std::map<std::uint64_t, NativeLiveWasmAgent*> agents;
-  return agents;
+  static base::NoDestructor<std::map<std::uint64_t, NativeLiveWasmAgent*>> agents;
+  return *agents;
 }
 
 std::mutex& AgentsMutex() {
-  static std::mutex mutex;
-  return mutex;
+  static base::NoDestructor<std::mutex> mutex;
+  return *mutex;
 }
 
 std::uint64_t MonotonicUs() {
