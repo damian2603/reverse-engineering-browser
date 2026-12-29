@@ -82,6 +82,18 @@ function valueTraceRender(panel, document_) {
       }
       item.append(hits);
     }
+    if (step.kind === 'source_chain' && Array.isArray(step.chains)) {
+      for (const chain of step.chains) {
+        item.append(valueTraceNode('p', 'value-trace-step-detail', String(chain.summary ?? '')));
+        const chainList = valueTraceNode('ol', 'value-trace-matches');
+        for (const link of Array.isArray(chain.steps) ? chain.steps : []) {
+          const label = VALUE_TRACE_LABELS[link.confidence] ?? 'Guess';
+          chainList.append(valueTraceNode('li', '',
+            `[${label}] ${link.title ?? ''} — ${link.detail ?? ''}`));
+        }
+        item.append(chainList);
+      }
+    }
     if (step.kind === 'initiator_stack' && step.stack) {
       const frames = Array.isArray(step.stack.frames) ? step.stack.frames : [];
       item.append(valueTraceNode('p', 'value-trace-step-detail',

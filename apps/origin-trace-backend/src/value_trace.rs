@@ -6,6 +6,9 @@
 //! instrumentation (stage 2) and V8 taint tracking (stage 3) are separate
 //! work; this module says so in its verdict instead of guessing.
 
+#[path = "value_trace_chain.rs"]
+mod chain;
+
 use crate::app::Query;
 use crate::{
     artifact_query::ArtifactFilter,
@@ -14,12 +17,17 @@ use crate::{
     request_headers::Credentials,
 };
 use base64::{
-    Engine, engine::general_purpose::STANDARD as BASE64,
-    engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL,
+    engine::general_purpose::STANDARD as BASE64,
+    engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 /// Longest value one trace accepts. Header values in retained blocks are
 /// far below this; the bound keeps search variants and hash candidates
@@ -513,6 +521,60 @@ pub fn build(
     }
     let source_total = source_answer["total_matches"].as_u64().unwrap_or(0);
 
+    // Stage 1.5: follow the value backwards in the retained scripts
+    // themselves, so the user does not have to search Sources by hand
+    // for createHash/getSecret and friends. Distinct artifacts only,
+    // deduplicated by chain summary, size-bounded.
+    let mut chains: Vec<Value> = Vec::new();
+    let mut chain_summaries: Vec<String> = Vec::new();
+    let mut seen_artifacts: Vec<String> = Vec::new();
+    for hit in &source_hits {
+        if chains.len() >= 3 {
+            break;
+        }
+        let Some(id) = hit["artifact_id"].as_str() else {
+            continue;
+        };
+        if seen_artifacts.iter().any(|held| held == id) {
+            continue;
+        }
+        seen_artifacts.push(id.to_owned());
+        let offset = hit["byte_offset"].as_u64().unwrap_or(0) as usize;
+        let Ok(record) =
+            crate::artifact_lookup::find(root, id, Instant::now() + Duration::from_secs(10))
+        else {
+            continue;
+        };
+        if record["byte_size"].as_u64().unwrap_or(u64::MAX) > 8 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = crate::evidence::read(root, &record) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let Some(found) = chain::analyze(&text, &request.name, offset) else {
+            continue;
+        };
+        if chain_summaries.contains(&found.summary) {
+            continue;
+        }
+        chain_summaries.push(found.summary.clone());
+        chains.push(json!({
+            "artifact_id": id,
+            "summary": found.summary,
+            "related_headers": found.related_headers.iter()
+                .map(|(name, expr)| json!({"name": name, "expression": expr}))
+                .collect::<Vec<_>>(),
+            "debug_labels": found.debug_labels,
+            "steps": found.steps.iter().map(|step| json!({
+                "title": step.title,
+                "detail": step.detail,
+                "confidence": step.confidence,
+                "expression": step.expression,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+
     let hashes = hash_hypotheses(&request.value, &candidates);
     let hash_hits = hashes["hits"].as_array().map_or(0, Vec::len);
 
@@ -560,6 +622,15 @@ pub fn build(
         "total_matches": source_total,
         "matches": source_hits,
     }));
+    if !chains.is_empty() {
+        steps.push(json!({
+            "kind": "source_chain",
+            "confidence": "correlated",
+            "title": "Automatic source chain: how this value is built in code".to_owned(),
+            "detail": "Followed automatically backwards in the retained script: header assignment, the variable behind it, the call that produced it, and each argument in turn. Read from source text, so correlated: it shows how the code builds the value, not proof this line ran for this request.",
+            "chains": chains,
+        }));
+    }
     steps.push(json!({
         "kind": "initiator_stack",
         "confidence": if stack_recorded { "proven" } else { "guess" },
@@ -585,7 +656,12 @@ pub fn build(
     }));
 
     let verdict = format!(
-        "{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1 reads retained evidence only: proving which line set the header and what entered a hash needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
+        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.5 follows the assignment chain in retained source automatically; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
+        if chain_summaries.is_empty() {
+            String::new()
+        } else {
+            format!("{}. ", chain_summaries[0])
+        },
         if earlier > 0 { "Found" } else { "No" },
         earlier,
         if earlier == 1 { "" } else { "s" },
@@ -637,17 +713,13 @@ mod tests {
         let texts: Vec<String> = variants(&hex_value).into_iter().map(|v| v.text).collect();
         assert!(texts.contains(&hex_value));
         assert!(texts.contains(&hex_value.to_ascii_uppercase()));
-        assert!(
-            texts
-                .iter()
-                .any(|t| BASE64.decode(t).is_ok_and(|raw| raw.len() == 32))
-        );
+        assert!(texts
+            .iter()
+            .any(|t| BASE64.decode(t).is_ok_and(|raw| raw.len() == 32)));
         let joined = variants("prefix.12345678abcdef.suffix");
-        assert!(
-            joined.iter().any(|v| v.kind == "segment"
-                && v.text == "12345678abcdef"
-                && v.confidence == "guess")
-        );
+        assert!(joined
+            .iter()
+            .any(|v| v.kind == "segment" && v.text == "12345678abcdef" && v.confidence == "guess"));
     }
 
     #[test]
