@@ -185,6 +185,61 @@ mod tests {
         }
     }
 
+    // The HTTP layer reads every POST body limit from the contract
+    // (`paths[path].post.x-max-body-bytes`) and answers 404 before dispatch
+    // when the entry is missing, so a route added in `App::post` without
+    // its OpenAPI entry is unreachable. That is how the targeted runtime
+    // hook arm shipped broken: handler and button existed, the contract
+    // entry did not, and every click answered "Application resource not
+    // found". Every POST arm must carry its contract entry.
+    #[test]
+    fn every_post_route_has_openapi_body_limit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let app = std::fs::read_to_string(root.join("app.rs")).unwrap();
+        let post = app
+            .split("async fn post(&self, path: &str, value: &Value)")
+            .nth(1)
+            .expect("App::post exists")
+            .split("async fn capture_action")
+            .next()
+            .unwrap();
+        let mut routes: BTreeSet<String> = BTreeSet::new();
+        for chunk in post.split('"') {
+            if chunk.starts_with("/api/") {
+                routes.insert(chunk.to_owned());
+            }
+        }
+        assert!(
+            routes.contains("/api/runtime-capture/arm"),
+            "post routes parsed: {routes:?}"
+        );
+        let missing: Vec<_> = routes
+            .iter()
+            .filter(|route| {
+                SPEC["paths"][route.as_str()]["post"]["x-max-body-bytes"]
+                    .as_u64()
+                    .is_none()
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "POST routes without OpenAPI x-max-body-bytes (unreachable, 404 before dispatch): {missing:?}"
+        );
+        // The targeted-arm contract itself: body schema and state answer.
+        let arm = &SPEC["paths"]["/api/runtime-capture/arm"]["post"];
+        assert_eq!(arm["x-max-body-bytes"], 65536);
+        assert_eq!(arm["operationId"], "arm_runtime_capture_target");
+        let required = arm["requestBody"]["content"]["application/json"]["schema"]["required"]
+            .as_array()
+            .unwrap();
+        assert!(required.iter().any(|field| field == "origin"));
+        assert!(required.iter().any(|field| field == "name"));
+        assert_eq!(
+            SPEC["paths"]["/api/runtime-capture"]["get"]["operationId"],
+            "get_runtime_capture"
+        );
+    }
+
     // A deleted implementation must take its contract with it. Every source
     // citation resolves, and every component schema is reachable from a
     // route or from a `validation::schema("Name", ...)` call in the backend.

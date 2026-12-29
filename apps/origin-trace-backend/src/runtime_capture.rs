@@ -399,6 +399,38 @@ mod tests {
     }
 
     #[test]
+    fn arm_target_accepts_origin_variants_without_automatic_capture() {
+        // Variant B: targeted arm in a session that did not start with
+        // automatic capture (automatic=false, as with --native-console
+        // alone). Origin spellings the UI can send from URL.origin and
+        // nearby variants must all arm and name the repeat step.
+        for origin in [
+            "https://account.tvn.pl",
+            "https://account.tvn.pl/",
+            "https://account.tvn.pl:8443",
+            "https://www.account.tvn.pl",
+            "http://localhost:3000",
+        ] {
+            let store = Store::new(None, true, false);
+            store.arm_target(json!({
+                "origin": origin,
+                "name": "x-r-hash",
+                "value": "abc123hash",
+                "url": format!("{origin}/login"),
+                "method": "POST",
+            }));
+            let state = store.state();
+            assert_eq!(state["enabled"], true, "{origin}");
+            assert_eq!(state["automatic"], false, "{origin}");
+            assert_eq!(state["target"]["origin"], origin, "{origin}");
+            let message = state["message"].as_str().unwrap();
+            assert!(message.contains("Hook uzbrojony dla x-r-hash"), "{message}");
+            assert!(message.contains(origin), "{message}");
+            assert!(message.contains("powtórz akcję/request"), "{message}");
+        }
+    }
+
+    #[test]
     fn no_flow_without_matching_event() {
         assert!(runtime_flow("x", "nope", &scenario(), &json!({})).is_none());
     }

@@ -14316,6 +14316,319 @@
         }
       }
     },
+      "/api/runtime-capture": {
+        "get": {
+          "operationId": "get_runtime_capture",
+          "summary": "Runtime capture hook state for this session",
+          "description": "Reports whether the tool's generic WebCrypto/header runtime hook is enabled and active, which origins are armed, how many documents were injected and how many runtime events were recorded, plus the armed targeted-hook selection. enabled false means the session has no live Console binding store; message names the next step. Reading state arms nothing.",
+          "tags": [
+            "native-console"
+          ],
+          "responses": {
+            "200": {
+              "description": "Runtime capture state.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "Runtime capture state. enabled false when the session has no live Console binding store; message then names the next step. target is the armed targeted-hook selection or null.",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "automatic": {
+                        "type": "boolean"
+                      },
+                      "sensitive": {
+                        "type": "boolean"
+                      },
+                      "hook_active": {
+                        "type": "boolean"
+                      },
+                      "armed_origins": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "injected_documents": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "events": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": [
+                          "object",
+                          "null"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                }
+              }
+            },
+            "403": {
+              "description": "Host/Origin/Sec-Fetch-Site rejected.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "500": {
+              "description": "Local process or I/O failure.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          },
+          "x-source": "apps/origin-trace-backend/src/runtime_capture.rs",
+          "x-reb-execution": {
+            "kind": "operation",
+            "effects": [],
+            "state_dependent_effects": [],
+            "uncertainties": [],
+            "prerequisites": [
+              {
+                "id": "local-request",
+                "condition": "Host must name the exact loopback listening port; cross-site Sec-Fetch-Site is rejected; an optional Origin must pass App::trusted."
+              }
+            ],
+            "confirmations": [],
+            "notes": "Read-only state report; it never arms, injects, evaluates or records anything.",
+            "sources": [
+              {
+                "path": "apps/origin-trace-backend/src/app.rs",
+                "symbol": "App::get"
+              }
+            ]
+          },
+          "x-reb-execution-schema": {
+            "$ref": "#/components/schemas/RebExecutionMetadata"
+          }
+        }
+      },
+      "/api/runtime-capture/arm": {
+        "post": {
+          "operationId": "arm_runtime_capture_target",
+          "summary": "Arm the targeted runtime hook for one selected header/value",
+          "description": "Targeted hook from Traffic (Hookuj to i powtorz request): records the selected origin, header name/value and request, arms the tool's generic WebCrypto and header-setting hook for that origin (document-start for later documents, evaluate into documents already open), and answers the runtime capture state whose message tells the user to repeat the action/request so Trace value can show the runtime flow for the repeated request. Works in a session with --native-console alone; automatic capture from session start is the separate --runtime-capture launcher option. Sensitive runtime values are recorded only when the session allowed sensitive artifacts. 400: origin is not http(s) or the body is invalid. 503: the session has no live Console binding store; the error names the launcher flags to restart with. Never retried.",
+          "tags": [
+            "native-console"
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Targeted runtime hook selection from Traffic: the header/value the user chose and the request it came from. origin must be http(s); the tool arms its generic WebCrypto/header hook for that origin and the user repeats the request.",
+                  "required": [
+                    "origin",
+                    "name"
+                  ],
+                  "properties": {
+                    "origin": {
+                      "type": "string",
+                      "pattern": "^https?://",
+                      "maxLength": 2048,
+                      "description": "Exact http(s) origin of the selected request, as URL.origin gives it."
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "description": "Header or field name selected in Traffic."
+                    },
+                    "value": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 8192,
+                      "description": "Selected value, captured content; used only to prioritise correlation.",
+                      "x-reb-content": true
+                    },
+                    "url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 8192,
+                      "description": "URL of the selected request."
+                    },
+                    "method": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 32,
+                      "description": "Method of the selected request."
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Hook armed; runtime capture state with the repeat-the-request message.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "description": "Runtime capture state. enabled false when the session has no live Console binding store; message then names the next step. target is the armed targeted-hook selection or null.",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "automatic": {
+                        "type": "boolean"
+                      },
+                      "sensitive": {
+                        "type": "boolean"
+                      },
+                      "hook_active": {
+                        "type": "boolean"
+                      },
+                      "armed_origins": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "injected_documents": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "events": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": [
+                          "object",
+                          "null"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "Invalid or oversized input, or origin is not http(s).",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "403": {
+              "description": "Host/Origin/Sec-Fetch-Site rejected.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "408": {
+              "description": "The request body did not arrive in time, so nothing was armed.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "500": {
+              "description": "Local process or I/O failure.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "503": {
+              "description": "Session has no live Console binding store; restart with --native-console (and --allow-sensitive-artifacts for values), then arm again.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          },
+          "x-source": "apps/origin-trace-backend/src/runtime_capture.rs",
+          "x-max-body-bytes": 65536,
+          "x-reb-execution": {
+            "kind": "operation",
+            "effects": [
+              "local-state-write",
+              "browser-control",
+              "live-target-mutation",
+              "code-execution",
+              "filesystem-write",
+              "sensitive-capture"
+            ],
+            "state_dependent_effects": [],
+            "uncertainties": [],
+            "prerequisites": [
+              {
+                "id": "local-request",
+                "condition": "Host must name the exact loopback listening port; cross-site Sec-Fetch-Site is rejected; an optional Origin must pass App::trusted."
+              },
+              {
+                "id": "bounded-json-object",
+                "condition": "POST requires one valid Content-Length, no Transfer-Encoding, and a JSON object within x-max-body-bytes and the body deadline."
+              },
+              {
+                "id": "live-console-binding",
+                "condition": "The session must have a live Console binding store (launcher --native-console); without it the answer is 503 and nothing is armed. Sensitive runtime values additionally need the session's sensitive-artifacts opt-in."
+              }
+            ],
+            "confirmations": [],
+            "notes": "Arms the tool's own generic hook in the capture browser for the selected origin and records runtime events to the session runtime-capture.jsonl. The selected value is captured content used only to prioritise correlation.",
+            "sources": [
+              {
+                "path": "apps/origin-trace-backend/src/app.rs",
+                "symbol": "App::post"
+              }
+            ]
+          },
+          "x-reb-execution-schema": {
+            "$ref": "#/components/schemas/RebExecutionMetadata"
+          }
+        }
+      },
     "/api/browser/tabs": {
       "get": {
         "operationId": "get_browser_tabs",
