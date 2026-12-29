@@ -140,6 +140,37 @@ class PathsAndCommandsTest(unittest.TestCase):
                 launcher.Options(category_mask=bad).validate()
 
 
+class UserOnlyDirectoryTest(unittest.TestCase):
+    def test_sddl_grants_the_user_sid_inheritably(self):
+        # Regression: the DACL was D:P(A;;FA;;;OW) -- Owner Rights
+        # only, no inheritance. An elevated launcher's directories
+        # are owned by Administrators, Brave de-elevates itself to a
+        # standard-user token where Administrators is deny-only, and
+        # Brave then refused its own profile ("cannot create data
+        # directory", exit 0 from the first process). The grant must
+        # name the account SID and inherit to children.
+        sddl = launcher.user_only_sddl("S-1-5-21-1000-2000-3000-1001")
+        self.assertEqual(
+            sddl, "D:P(A;OICI;FA;;;S-1-5-21-1000-2000-3000-1001)")
+        self.assertNotIn("OW", sddl)
+
+    def test_sddl_refuses_non_sid(self):
+        for bad in ("OW", "BA", "", "S-1-5-21;rm"):
+            with self.assertRaises(launcher.LauncherError):
+                launcher.user_only_sddl(bad)
+
+    def test_elevated_launcher_refused_with_the_fix(self):
+        refusal = launcher.elevation_refusal(
+            launcher.TOKEN_ELEVATION_FULL)
+        self.assertIsNotNone(refusal)
+        self.assertIn("without", refusal)
+        self.assertIn("administrator", refusal)
+        # Default (unsplit) and Limited (filtered) tokens do not
+        # de-elevate Brave; sessions from them must keep working.
+        self.assertIsNone(launcher.elevation_refusal(1))
+        self.assertIsNone(launcher.elevation_refusal(3))
+
+
 class TokenTest(unittest.TestCase):
     def test_token_shape(self):
         token = launcher.generate_token_hex()

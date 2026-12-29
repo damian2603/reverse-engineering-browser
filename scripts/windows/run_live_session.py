@@ -2195,6 +2195,106 @@ def _require_windows() -> None:
         raise LauncherError("the Windows launcher runs on Windows only")
 
 
+def user_only_sddl(user_sid: str) -> str:
+    """Protected DACL granting full access to one user SID, inheritable.
+
+    The SID must be the account's own, never the Owner Rights alias
+    (OW): objects an elevated process creates are owned by the
+    Administrators group, so an OW-only DACL grants the de-elevated
+    Brave (Chromium relaunches itself without admin rights, with
+    Administrators deny-only in its token) nothing, and Brave refuses
+    its own profile with "cannot create data directory". OICI makes
+    children inherit the grant instead of falling back to the
+    creator's default DACL.
+    """
+    if not re.fullmatch(r"S-1-\d+(?:-\d+)+", user_sid):
+        raise LauncherError(f"not a user SID: {user_sid!r}")
+    return f"D:P(A;OICI;FA;;;{user_sid})"
+
+
+# TOKEN_ELEVATION_TYPE: Default (unsplit token: standard user, SYSTEM,
+# built-in administrator with UAC off), Full (the elevated half of a
+# split token), Limited (the filtered half).
+TOKEN_ELEVATION_FULL = 2
+
+
+def elevation_refusal(elevation_type: int) -> str | None:
+    """Why an elevated launcher cannot start a session, or None.
+
+    Chromium de-elevates: started with the elevated half of a split
+    token, Brave relaunches itself as a standard user and the process
+    the launcher spawned exits 0, which reads as a startup failure
+    while the relaunched Brave runs outside the job, against a
+    profile owned by Administrators. Refuse up front, with the fix,
+    instead of failing that way. An unsplit token (Default) does not
+    de-elevate and is left alone.
+    """
+    if elevation_type != TOKEN_ELEVATION_FULL:
+        return None
+    return (
+        "the launcher is running as administrator; Brave drops admin "
+        "rights on start and then cannot use the session profile. "
+        "Close this window, open PowerShell normally (without "
+        "'Run as administrator') and run the same command again"
+    )
+
+
+def _process_token_information(info_class: int) -> bytes:
+    """GetTokenInformation on this process's token, raw bytes."""
+    _require_windows()
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    token = wintypes.HANDLE()
+    # TOKEN_QUERY = 0x0008
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+    ):
+        raise LauncherError(
+            f"OpenProcessToken failed: {ctypes.get_last_error()}")
+    try:
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(
+            token, info_class, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(
+            token, info_class, buffer, size, ctypes.byref(size)
+        ):
+            raise LauncherError(
+                f"GetTokenInformation({info_class}) failed: "
+                f"{ctypes.get_last_error()}")
+        return buffer.raw
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def current_user_sid() -> str:
+    """The account SID from TokenUser, as an S-1-... string."""
+    import ctypes
+
+    # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is
+    # the SID pointer.
+    raw = _process_token_information(1)  # TokenUser
+    sid = ctypes.c_void_p.from_buffer_copy(raw).value
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    text = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise LauncherError(
+            f"ConvertSidToStringSidW failed: {ctypes.get_last_error()}")
+    try:
+        return text.value
+    finally:
+        kernel32.LocalFree(text)
+
+
+def token_elevation_type() -> int:
+    raw = _process_token_information(18)  # TokenElevationType
+    return int.from_bytes(raw[:4], "little")
+
+
 def create_user_only_directory(path: Path) -> None:
     """CreateDirectoryW with a protected DACL granting the current user only.
 
@@ -2208,8 +2308,7 @@ def create_user_only_directory(path: Path) -> None:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
-    # SDDL: protected DACL, full access for the owner (current user) only.
-    sddl = "D:P(A;;FA;;;OW)"
+    sddl = user_only_sddl(current_user_sid())
     descriptor = ctypes.c_void_p()
     if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None
@@ -2913,6 +3012,9 @@ def launch(
     session_id: int | None = None,
 ) -> Session:
     _require_windows()
+    refusal = elevation_refusal(token_elevation_type())
+    if refusal is not None:
+        raise LauncherError(refusal)
     options.validate()
     if options.brave_binary is not None and not options.brave_binary.is_file():
         raise LauncherError(f"Brave binary not found: {options.brave_binary}")
