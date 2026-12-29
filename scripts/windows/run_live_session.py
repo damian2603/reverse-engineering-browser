@@ -119,6 +119,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 OPEN_ENDED_DURATION_SECONDS = 3_155_760_000  # options.sh open_ended_duration_seconds
+# options.sh REB_CAPTURE_CATEGORY_MASK default; the broker refuses a
+# socket session whose mask is 0 (ParseOptions requires every socket
+# option non-zero), so a 0 default could never start a session.
+ALL_EVENT_CATEGORIES = 4095
 TOKEN_BYTES = 32  # kLocalIpcTokenSize
 
 
@@ -369,7 +373,7 @@ class Binaries:
 
 @dataclass(frozen=True)
 class Options:
-    category_mask: int = 0
+    category_mask: int = ALL_EVENT_CATEGORIES
     duration_seconds: int = OPEN_ENDED_DURATION_SECONDS
     recording_mode: str = "off"  # off | light | complete
     allow_sensitive_artifacts: bool = False
@@ -401,8 +405,12 @@ class Options:
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
             raise LauncherError(f"unknown recording mode: {self.recording_mode!r}")
-        if self.category_mask < 0 or self.duration_seconds <= 0:
-            raise LauncherError("category mask / duration out of range")
+        if not 1 <= self.category_mask <= ALL_EVENT_CATEGORIES:
+            raise LauncherError(
+                "category mask must be from 1 to "
+                f"{ALL_EVENT_CATEGORIES} (the broker refuses 0)")
+        if self.duration_seconds <= 0:
+            raise LauncherError("duration out of range")
         if self.disk_reserve_mib is not None and self.disk_reserve_mib < 0:
             raise LauncherError("disk reserve out of range")
         if self.brave_profile is not None and not self.brave_profile.is_absolute():
@@ -3109,7 +3117,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--vm-analyzer", type=Path,
         help="origin-trace-vm.exe (default: beside --backend)")
-    parser.add_argument("--category-mask", type=int, default=0)
+    parser.add_argument(
+        "--category-mask", type=int, default=ALL_EVENT_CATEGORIES,
+        help="event category mask, 1 to 4095 "
+             "(default: 4095, every category, as on macOS)")
     parser.add_argument("--duration-seconds", type=int,
                         default=OPEN_ENDED_DURATION_SECONDS)
     parser.add_argument("--recording-mode", choices=("off", "light", "complete"),

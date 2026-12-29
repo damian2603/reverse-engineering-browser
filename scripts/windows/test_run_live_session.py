@@ -124,6 +124,21 @@ class PathsAndCommandsTest(unittest.TestCase):
         with self.assertRaises(launcher.LauncherError):
             launcher.Options(recording_mode="sometimes").validate()
 
+    def test_default_category_mask_starts_the_broker(self):
+        # Regression: the default was 0, which the broker's ParseOptions
+        # refuses for a socket session, so a session started without
+        # --category-mask died on the broker usage line (exit 2). The
+        # macOS default (options.sh) is every category, 4095.
+        options = launcher.Options()
+        options.validate()
+        self.assertEqual(options.category_mask, 4095)
+        command = launcher.broker_command(self.binaries, self.paths, options)
+        self.assertEqual(
+            command[command.index("--category-mask") + 1], "4095")
+        for bad in (0, -1, 4096):
+            with self.assertRaises(launcher.LauncherError):
+                launcher.Options(category_mask=bad).validate()
+
 
 class TokenTest(unittest.TestCase):
     def test_token_shape(self):
