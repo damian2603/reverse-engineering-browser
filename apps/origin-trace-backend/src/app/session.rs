@@ -23,6 +23,18 @@ impl App {
         }
     }
     pub(super) async fn receiver_connected(&self) -> bool {
+        if self.options.artifact_socket.is_none() {
+            return false;
+        }
+        // The launcher names the receiver it started; its pinned identity
+        // is the liveness proof on every platform. The socket-path check
+        // is only the fallback for a launcher that names no pid: on
+        // Windows the endpoint is a named pipe with no file to stat, so
+        // that check alone reported every live session as offline and
+        // suppressed the artifact_pending code.
+        if let Some(receiver) = &self.artifact_receiver {
+            return receiver.confirmed();
+        }
         socket_connected(self.options.artifact_socket.as_deref()).await
     }
     pub(super) async fn session_context_route(

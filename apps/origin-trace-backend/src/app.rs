@@ -331,6 +331,9 @@ pub struct App {
     wasm_runs: crate::wasm_run::Runs,
     /// The live capture lifecycle; `capture` serializes stop and clear.
     lifecycle: Arc<Capture>,
+    /// The artifact receiver the launcher named, identity pinned at
+    /// startup; `None` for an idle backend or an older launcher.
+    artifact_receiver: Option<capture::ProcessIdentity>,
     capture: Mutex<()>,
     /// The reader slots, `READER_SLOTS` of them.
     io: Arc<Semaphore>,
@@ -490,6 +493,10 @@ impl App {
                 options.store.clone(),
             ),
             live_browser: LiveBrowser::new(&options, lifecycle.clone()),
+            artifact_receiver: options
+                .artifact_receiver_pid
+                .filter(|pid| *pid > 0)
+                .map(capture::ProcessIdentity::new),
             lifecycle,
             requests: Arc::new(
                 RequestIndex::new(&options.store)
