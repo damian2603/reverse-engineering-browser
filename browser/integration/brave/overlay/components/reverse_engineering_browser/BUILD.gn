@@ -142,6 +142,11 @@ test("proxy_partition_adapter_unittests") {
 component("renderer_sink") {
   output_name = "reverse_engineering_browser_renderer_sink"
 
+  # native_probe_sink.cc catches allocation failure while registering a
+  # live-wasm instance entry; Chromium defaults to no exceptions.
+  configs -= [ "//build/config/compiler:no_exceptions" ]
+  configs += [ "//build/config/compiler:exceptions" ]
+
   defines = [ "IS_REB_NATIVE_PROBE_SINK_IMPL" ]
 
   sources = [
