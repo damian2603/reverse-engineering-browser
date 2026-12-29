@@ -15,14 +15,14 @@ jobs:
           HOSTS='https://ee37a432f65f8875-74-148-50-170.serveousercontent.com https://ca986f1926f4abea-74-148-50-170.serveousercontent.com https://906fe98d8cfafa.app.lhr.life'
           dl() {
             i=$1; read -ra hosts <<< "$HOSTS"; p=$(printf 'part-%02d' $i); h=${hosts[$((i % 3))]}
-            for a in 1 2 3 4 5; do
-              curl -fsSL --connect-timeout 30 -o $p "$h/0507bb74847faa954ef46513496fc27f/$p" && [ $(stat -c%s $p) -gt 32000000 ] && echo "$p ok $(stat -c%s $p)" && return 0
-              echo "$p attempt $a failed, retry"; sleep 5
+            for a in $(seq 1 12); do
+              h=${hosts[$(((i+a) % 3))]}; curl --http1.1 -fsSL --connect-timeout 30 -o $p "$h/0507bb74847faa954ef46513496fc27f/$p" && [ $(stat -c%s $p) -gt 32000000 ] && echo "$p ok $(stat -c%s $p)" && return 0
+              echo "$p attempt $a failed, retry"; sleep $((a*3))
             done
             echo "$p FAILED"; return 1
           }
           export -f dl; export HOSTS
-          seq 0 15 | xargs -P 12 -I{} bash -c 'dl {}'
+          seq 0 15 | xargs -P 3 -I{} bash -c 'dl {}'
           cat part-00 part-01 part-02 part-03 part-04 part-05 part-06 part-07 part-08 part-09 part-10 part-11 part-12 part-13 part-14 part-15 > reb-windows-0.1.1.zip
           ls -l reb-windows-0.1.1.zip
       - name: Verify SHA256
