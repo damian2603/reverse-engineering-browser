@@ -171,6 +171,52 @@ class UserOnlyDirectoryTest(unittest.TestCase):
         self.assertIsNone(launcher.elevation_refusal(3))
 
 
+class Win32HandlePrototypeTest(unittest.TestCase):
+    def test_handle_prototypes_are_pointer_sized(self):
+        # Regression: _process_token_information called
+        # OpenProcessToken(GetCurrentProcess(), ...) with no ctypes
+        # prototypes. GetCurrentProcess returns the pseudo-handle
+        # (HANDLE)-1; ctypes' default C-int return truncated it, the
+        # value reached OpenProcessToken as 0x00000000FFFFFFFF, and
+        # every Windows session died at startup with
+        # "OpenProcessToken failed: 6" (ERROR_INVALID_HANDLE), admin
+        # or not. The prototypes must declare pointer-sized handles.
+        import ctypes
+        from ctypes import wintypes
+
+        def fake_dll(names):
+            return types.SimpleNamespace(**{
+                name: types.SimpleNamespace(argtypes=None, restype=None)
+                for name in names})
+
+        kernel32 = fake_dll([
+            "GetCurrentProcess", "OpenProcess", "GetProcessTimes",
+            "CloseHandle", "LocalFree", "CreateDirectoryW",
+            "CreateJobObjectW", "SetInformationJobObject",
+            "AssignProcessToJobObject", "OpenEventW", "SetEvent"])
+        advapi32 = fake_dll([
+            "OpenProcessToken", "GetTokenInformation",
+            "ConvertSidToStringSidW",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW"])
+        launcher._declare_win32_handle_prototypes(kernel32, advapi32)
+
+        self.assertEqual(kernel32.GetCurrentProcess.argtypes, [])
+        self.assertIs(kernel32.GetCurrentProcess.restype, ctypes.c_void_p)
+        self.assertIs(advapi32.OpenProcessToken.argtypes[0],
+                      ctypes.c_void_p)
+        self.assertIs(advapi32.OpenProcessToken.argtypes[1],
+                      wintypes.DWORD)
+        self.assertIs(advapi32.OpenProcessToken.restype, wintypes.BOOL)
+        for name in ("OpenProcess", "CreateJobObjectW", "OpenEventW",
+                     "LocalFree"):
+            self.assertIs(getattr(kernel32, name).restype,
+                          ctypes.c_void_p, name)
+        for dll in (kernel32, advapi32):
+            for func in vars(dll).values():
+                self.assertIsNotNone(func.argtypes)
+                self.assertIsNotNone(func.restype)
+
+
 class TokenTest(unittest.TestCase):
     def test_token_shape(self):
         token = launcher.generate_token_hex()

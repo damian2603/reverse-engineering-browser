@@ -970,11 +970,77 @@ def process_start_identity(pid: int) -> str | None:
     return f"{pid}@{fields[19]}"
 
 
+def _declare_win32_handle_prototypes(kernel32, advapi32=None) -> None:
+    """Declare pointer-sized HANDLE signatures for kernel32/advapi32.
+
+    Without prototypes ctypes assumes C int returns and arguments.
+    GetCurrentProcess returns the pseudo-handle (HANDLE)-1; truncated
+    to a 32-bit int it reaches OpenProcessToken as 0x00000000FFFFFFFF
+    and Windows answers ERROR_INVALID_HANDLE (6) -- the launcher died
+    at startup on every Windows session once the elevation check
+    landed, admin or not. test_negative_controls.py already declares
+    these for its own copy; the launcher must too. Every other
+    handle-returning or handle-taking call the launcher makes is
+    declared here as well, so no handle crosses ctypes as an int.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    handle = ctypes.c_void_p
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = handle
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                     wintypes.DWORD]
+    kernel32.OpenProcess.restype = handle
+    kernel32.GetProcessTimes.argtypes = [
+        handle, ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME)]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [handle]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [handle]
+    kernel32.LocalFree.restype = handle
+    kernel32.CreateDirectoryW.argtypes = [ctypes.c_wchar_p, handle]
+    kernel32.CreateDirectoryW.restype = wintypes.BOOL
+    kernel32.CreateJobObjectW.argtypes = [handle, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = handle
+    kernel32.SetInformationJobObject.argtypes = [
+        handle, ctypes.c_int, handle, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [handle, handle]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                    ctypes.c_wchar_p]
+    kernel32.OpenEventW.restype = handle
+    kernel32.SetEvent.argtypes = [handle]
+    kernel32.SetEvent.restype = wintypes.BOOL
+    if advapi32 is not None:
+        advapi32.OpenProcessToken.argtypes = [
+            handle, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, handle, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD)]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            handle, ctypes.POINTER(ctypes.c_wchar_p)]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW \
+            .argtypes = [ctypes.c_wchar_p, wintypes.DWORD,
+                         ctypes.POINTER(handle),
+                         ctypes.POINTER(wintypes.DWORD)]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW \
+            .restype = wintypes.BOOL
+
+
 def _windows_process_start_identity(pid: int) -> str | None:
     import ctypes
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _declare_win32_handle_prototypes(kernel32)
     process = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
     if not process:
         return None
@@ -2373,6 +2439,7 @@ def _process_token_information(info_class: int) -> bytes:
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _declare_win32_handle_prototypes(kernel32, advapi32)
     token = wintypes.HANDLE()
     # TOKEN_QUERY = 0x0008
     if not advapi32.OpenProcessToken(
@@ -2406,6 +2473,7 @@ def current_user_sid() -> str:
     sid = ctypes.c_void_p.from_buffer_copy(raw).value
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _declare_win32_handle_prototypes(kernel32, advapi32)
     text = ctypes.c_wchar_p()
     if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
         raise LauncherError(
@@ -2433,6 +2501,7 @@ def create_user_only_directory(path: Path) -> None:
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _declare_win32_handle_prototypes(kernel32, advapi32)
 
     sddl = user_only_sddl(current_user_sid())
     descriptor = ctypes.c_void_p()
@@ -2471,6 +2540,7 @@ class JobObject:
 
         self._ctypes = ctypes
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _declare_win32_handle_prototypes(self._kernel32)
         self.handle = self._kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise LauncherError(f"CreateJobObjectW failed: {ctypes.get_last_error()}")
@@ -2540,6 +2610,7 @@ def signal_capture_stop(socket_path: str) -> None:
     import ctypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _declare_win32_handle_prototypes(kernel32)
     name = capture_stop_event_name(socket_path)
     event = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
     if not event:
