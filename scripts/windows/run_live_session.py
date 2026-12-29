@@ -588,6 +588,19 @@ def backend_command(
         "--launcher-pid", str(launcher_pid),
         "--native-console-live-directory", str(paths.native_console_dir),
     ]
+    # The backend serves the Origin Trace UI from research-ui assets.
+    # In the release package they sit beside bin/ (../research-ui from
+    # the backend); name them explicitly, because the backend's own
+    # fallback is its compile-time source path, which does not exist
+    # on the user's PC -- the 0.1.1 window showed its JSON 404
+    # {"error": "Not found", "code": "unspecified"} instead of the UI.
+    for ui_dir in (binaries.backend.parent.parent / "research-ui",
+                   binaries.backend.parent / "research-ui",
+                   binaries.backend.parent.parent / "Resources"
+                   / "research-ui"):
+        if (ui_dir / "index.html").is_file():
+            command += ["--ui-directory", str(ui_dir)]
+            break
     if options.brave_binary is not None:
         command += ["--brave-binary", str(options.brave_binary)]
     if options.brave_profile is not None:

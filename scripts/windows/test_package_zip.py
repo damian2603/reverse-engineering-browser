@@ -42,11 +42,17 @@ def make_tree(base: Path) -> dict[str, Path]:
     (base / "origin-trace-vm.exe").write_bytes(b"vm analyzer")
     launcher = base / "run_live_session.py"
     launcher.write_text("# launcher\n")
+    ui = base / "research-ui"
+    ui.mkdir()
+    (ui / "index.html").write_text("<html>Origin Trace</html>\n")
+    (ui / "app.js").write_text("// ui\n")
+    (ui / "notes.md").write_text("not an asset\n")
     return {
         "brave": brave,
         "services": services,
         "backend": backend,
         "launcher": launcher,
+        "research_ui": ui,
     }
 
 
@@ -62,6 +68,7 @@ class PackageZipTest(unittest.TestCase):
             "0.1.0",
             "abc1234",
             output,
+            research_ui=tree["research_ui"],
         )
         return output
 
@@ -103,6 +110,13 @@ class PackageZipTest(unittest.TestCase):
             self.assertIn(
                 "reb-windows-0.1.0/launcher/run_live_session.py", names
             )
+            # The backend serves the UI from these; 0.1.1 shipped
+            # without them and the window showed a JSON 404.
+            self.assertIn(
+                "reb-windows-0.1.0/research-ui/index.html", names)
+            self.assertIn("reb-windows-0.1.0/research-ui/app.js", names)
+            self.assertNotIn(
+                "reb-windows-0.1.0/research-ui/notes.md", names)
             self.assertIn("reb-windows-0.1.0/README-WINDOWS.md", names)
             self.assertIn("reb-windows-0.1.0/MANIFEST.json", names)
 

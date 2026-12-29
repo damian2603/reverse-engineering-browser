@@ -11,6 +11,10 @@ Layout inside the archive (single top-level directory):
                               reb-decoder.exe, reb-windows-host.exe,
                               origin-trace-backend.exe, origin-trace-vm.exe
       launcher/               run_live_session.py
+      research-ui/            Origin Trace UI assets the backend serves
+                              (index.html + .css/.js); without them the
+                              WebView2 window shows the backend's JSON
+                              404 "Not found" instead of the UI
       licenses/               zlib-LICENSE.txt (decoder links zlib statically),
                               webview2-LICENSE.txt + webview2-NOTICE.txt
                               (host links the WebView2 loader statically)
@@ -18,9 +22,12 @@ Layout inside the archive (single top-level directory):
       MANIFEST.json           provenance: version, commit, per-file SHA-256
 
 Fail-closed: a missing brave.exe, service (the decoder included: the
-launcher refuses to start without it), zlib or WebView2 license, backend
-or launcher refuses the package instead of shipping a silently incomplete
-ZIP. A zlib DLL or WebView2Loader.dll in the services directory also
+launcher refuses to start without it), zlib or WebView2 license, backend,
+launcher or research-ui/index.html refuses the package instead of
+shipping a silently incomplete ZIP (0.1.1 shipped without the UI assets:
+the backend fell back to its compile-time CARGO_MANIFEST_DIR path, which
+does not exist on the user's PC, and the Origin Trace window showed
+{"error": "Not found", "code": "unspecified"}). A zlib DLL or WebView2Loader.dll in the services directory also
 refuses it: the decoder and the host link those statically, so a DLL
 there means a build shape this package does not carry. The WebView2
 runtime itself is not packaged: the host uses the evergreen runtime, or
@@ -164,6 +171,28 @@ def brave_entries(brave_dir: Path, root: str) -> list[Entry]:
     return entries
 
 
+# Top-level assets the backend serves from its ui_root (app.rs
+# UI_ASSETS). The two agent_runtime_*.js bundles are build products
+# (scripts/build-research-app.sh) loaded only when the agent dock is
+# turned on; they ship when present beside the sources, and their
+# absence does not refuse the package.
+UI_ASSET_SUFFIXES = {".html", ".css", ".js"}
+
+
+def research_ui_entries(ui_dir: Path, root: str) -> list[Entry]:
+    if not (ui_dir / "index.html").is_file():
+        raise PackageError(
+            f"research-ui index.html missing: {ui_dir / 'index.html'} "
+            "(the backend serves the Origin Trace UI from these assets; "
+            "without them its window shows a JSON 404 Not found)"
+        )
+    return [
+        Entry(f"{root}/research-ui/{path.name}", path)
+        for path in sorted(ui_dir.iterdir())
+        if path.is_file() and path.suffix.lower() in UI_ASSET_SUFFIXES
+    ]
+
+
 def plan_entries(
     brave_dir: Path,
     services_dir: Path,
@@ -171,6 +200,7 @@ def plan_entries(
     launcher: Path,
     version: str,
     vm_analyzer: Path | None = None,
+    research_ui: Path | None = None,
 ) -> list[Entry]:
     root = f"reb-windows-{version}"
     entries = brave_entries(brave_dir, root)
@@ -228,6 +258,9 @@ def plan_entries(
     if not launcher.is_file():
         raise PackageError(f"launcher missing: {launcher}")
     entries.append(Entry(f"{root}/launcher/run_live_session.py", launcher))
+    ui_dir = research_ui or (
+        Path(__file__).resolve().parents[2] / "apps" / "research-ui")
+    entries += research_ui_entries(ui_dir, root)
     entries.append(
         Entry(f"{root}/{README_NAME}", None, readme_text(version).encode())
     )
@@ -272,6 +305,7 @@ launcher refuses to reuse an existing one.
 - `licenses/` — the zlib license (decoder links zlib statically) and the
   WebView2 license/notice (host links the loader statically)
 - `launcher/` — live-session launcher
+- `research-ui/` — Origin Trace UI assets served by the backend
 - `MANIFEST.json` — provenance and per-file SHA-256
 """
 
@@ -313,9 +347,11 @@ def build_package(
     commit: str,
     output: Path,
     vm_analyzer: Path | None = None,
+    research_ui: Path | None = None,
 ) -> dict:
     entries = plan_entries(
-        brave_dir, services_dir, backend, launcher, version, vm_analyzer)
+        brave_dir, services_dir, backend, launcher, version, vm_analyzer,
+        research_ui)
     manifest = manifest_for(entries, version, commit)
     root = f"reb-windows-{version}"
     manifest_entry = Entry(
@@ -357,6 +393,11 @@ def verify_package(package: Path) -> list[str]:
         for name in names:
             if name != manifests[0] and name not in listed:
                 problems.append(f"unlisted file: {name}")
+        if not any(name.endswith("/research-ui/index.html") for name in names):
+            problems.append(
+                "missing research-ui/index.html: the Origin Trace window "
+                "would show the backend's JSON 404 Not found"
+            )
         if not any(
             VERSION_ASSEMBLY_MANIFEST_RE.match(name.rsplit("/", 1)[-1])
             and "/brave/" in name
@@ -388,6 +429,10 @@ def main(argv: list[str] | None = None) -> int:
         help="origin-trace-vm.exe (default: beside --backend)")
     default_launcher = Path(__file__).with_name("run_live_session.py")
     parser.add_argument("--launcher", type=Path, default=default_launcher)
+    parser.add_argument(
+        "--research-ui", type=Path,
+        help="research-ui assets directory "
+             "(default: apps/research-ui in this repo)")
     parser.add_argument("--version", default="0.1.0")
     parser.add_argument("--commit", default="unknown")
     parser.add_argument("--output", type=Path)
@@ -421,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
             args.commit,
             output,
             args.vm_analyzer,
+            args.research_ui,
         )
     except PackageError as error:
         print(f"package refused: {error}", file=sys.stderr)

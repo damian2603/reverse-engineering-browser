@@ -265,11 +265,21 @@ impl Options {
             return path.clone();
         }
         if let Ok(executable) = std::env::current_exe()
-            && let Some(macos) = executable.parent()
+            && let Some(directory) = executable.parent()
         {
-            let resources = macos.join("../Resources/research-ui");
-            if resources.join("index.html").is_file() {
-                return resources;
+            // macOS app bundle, then the Windows package layout
+            // (bin/origin-trace-backend.exe beside ../research-ui).
+            // Without the package candidate the fallback below is the
+            // compile-time source path, which does not exist on a
+            // user's PC and the UI route answers 404 "Not found".
+            for candidate in [
+                directory.join("../Resources/research-ui"),
+                directory.join("../research-ui"),
+                directory.join("research-ui"),
+            ] {
+                if candidate.join("index.html").is_file() {
+                    return candidate;
+                }
             }
         }
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../research-ui")
