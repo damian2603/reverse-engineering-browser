@@ -19,6 +19,9 @@ def make_tree(base: Path) -> dict[str, Path]:
     (brave / "chrome.dll").write_bytes(b"dll")
     (brave / "brave.exe.pdb").write_bytes(b"symbols")
     (brave / "resources.pak").write_bytes(b"resources")
+    (brave / "157.1.99.0.manifest").write_text(
+        "<assembly><assemblyIdentity name='157.1.99.0'/></assembly>\n"
+    )
     (brave / "locales" / "en-US.pak").write_bytes(b"pak")
     # Build-tree leftovers in an out dir must never ship.
     (brave / "obj" / "chrome").mkdir(parents=True)
@@ -68,6 +71,11 @@ class PackageZipTest(unittest.TestCase):
             with zipfile.ZipFile(output) as archive:
                 names = archive.namelist()
             self.assertIn("reb-windows-0.1.0/brave/brave.exe", names)
+            # brave.exe's SxS dependentAssembly; without this file
+            # Windows refuses to start it (WinError 14001).
+            self.assertIn(
+                "reb-windows-0.1.0/brave/157.1.99.0.manifest", names
+            )
             self.assertIn("reb-windows-0.1.0/brave/locales/en-US.pak", names)
             self.assertNotIn("reb-windows-0.1.0/brave/brave.exe.pdb", names)
             self.assertFalse(
@@ -278,6 +286,23 @@ class PackageZipTest(unittest.TestCase):
             self.assertTrue(
                 any("manifest says not bundled" in p for p in problems),
                 problems)
+
+
+
+class VersionAssemblyManifestTest(unittest.TestCase):
+    def test_missing_version_assembly_manifest_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree = make_tree(base)
+            (tree["brave"] / "157.1.99.0.manifest").unlink()
+            with self.assertRaises(package_zip.PackageError):
+                package_zip.plan_entries(
+                    tree["brave"],
+                    tree["services"],
+                    tree["backend"],
+                    tree["launcher"],
+                    "0.1.0",
+                )
 
 
 if __name__ == "__main__":

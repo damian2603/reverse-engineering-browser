@@ -1023,7 +1023,7 @@ function Invoke-Package {
   $stage = Join-Path $WorkDir 'brave-windows-component'
   if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
-  foreach ($pattern in @('*.exe', '*.dll', '*.pak', '*.dat', '*.bin', '*.json')) {
+  foreach ($pattern in @('*.exe', '*.dll', '*.pak', '*.dat', '*.bin', '*.json', '*.manifest')) {
     Copy-Item (Join-Path $out $pattern) $stage -ErrorAction SilentlyContinue
   }
   foreach ($dir in @('locales', 'swiftshader', 'angledata', 'MEIPreload',
@@ -1040,6 +1040,11 @@ function Invoke-Package {
     if (-not (Test-Path (Join-Path $stage $required))) {
       throw "$required missing from package stage (incomplete component build?)"
     }
+  }
+  # brave.exe SxS dependentAssembly manifest (<version>.manifest);
+  # without it brave.exe fails to start with WinError 14001.
+  if (-not @(Get-ChildItem $stage -Filter '*.manifest' -File)) {
+    throw 'version assembly manifest missing from package stage'
   }
   if ((Get-FreeGiB) -lt 10) { throw "only $(Get-FreeGiB) GiB free before packaging" }
   $zip = Join-Path $WorkDir 'brave-windows-component.zip'

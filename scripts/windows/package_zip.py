@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from dataclasses import dataclass
@@ -110,7 +111,17 @@ def sha256_file(path: Path) -> str:
 # build tree (obj/, gen/, toolchain files: >100k files in the first
 # Azure component package, 2026-12-28); only these top-level files and
 # data directories ship. Same allowlist as azure_bootstrap Invoke-Package.
-BRAVE_RUNTIME_SUFFIXES = {".exe", ".dll", ".pak", ".dat", ".bin", ".json"}
+BRAVE_RUNTIME_SUFFIXES = {
+    ".exe", ".dll", ".pak", ".dat", ".bin", ".json", ".manifest",
+}
+# brave.exe carries an SxS dependentAssembly named after the Brave
+# version (e.g. 157.1.99.0); the build writes the matching private
+# assembly manifest beside it as <version>.manifest
+# (chrome/app/version_assembly). Without that one file Windows refuses
+# to start brave.exe at all (WinError 14001, SideBySide event naming
+# the version), which is exactly how the 0.1.1 ZIP shipped broken:
+# the suffix allowlist above originally had no .manifest.
+VERSION_ASSEMBLY_MANIFEST_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\.manifest$")
 BRAVE_RUNTIME_DIRS = (
     "locales", "swiftshader", "angledata", "MEIPreload",
     "PrivacySandboxAttestationsPreloaded", "segmentation_platform",
@@ -126,6 +137,17 @@ def brave_entries(brave_dir: Path, root: str) -> list[Entry]:
         raise PackageError(f"chrome.dll not found in {brave_dir}")
     if not (brave_dir / "resources.pak").is_file():
         raise PackageError(f"resources.pak not found in {brave_dir}")
+    manifests = [
+        path for path in brave_dir.iterdir()
+        if path.is_file() and VERSION_ASSEMBLY_MANIFEST_RE.match(path.name)
+    ]
+    if len(manifests) != 1:
+        raise PackageError(
+            "expected exactly one version assembly manifest "
+            f"(<version>.manifest) beside brave.exe in {brave_dir}, "
+            f"found {len(manifests)}: without it brave.exe fails to "
+            "start with WinError 14001 (missing SxS dependentAssembly)"
+        )
     entries = []
     for path in sorted(brave_dir.iterdir()):
         if path.is_file() and path.suffix.lower() in BRAVE_RUNTIME_SUFFIXES:
@@ -335,6 +357,16 @@ def verify_package(package: Path) -> list[str]:
         for name in names:
             if name != manifests[0] and name not in listed:
                 problems.append(f"unlisted file: {name}")
+        if not any(
+            VERSION_ASSEMBLY_MANIFEST_RE.match(name.rsplit("/", 1)[-1])
+            and "/brave/" in name
+            for name in names
+        ):
+            problems.append(
+                "missing version assembly manifest "
+                "(brave/<version>.manifest): brave.exe would fail to "
+                "start with WinError 14001"
+            )
         runtime = manifest.get("webview2_runtime") or {}
         if runtime.get("bundled") is False:
             for name in names:
