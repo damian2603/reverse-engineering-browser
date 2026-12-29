@@ -10,9 +10,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - name: Download ZIP from build VM tunnel
+      - name: Download ZIP parts from build VM tunnels
         run: |
-          curl -fL --retry 3 --connect-timeout 30 -o reb-windows-0.1.1.zip "https://906fe98d8cfafa.app.lhr.life/0507bb74847faa954ef46513496fc27f/reb-windows-0.1.1.zip"
+          hosts=(https://ee37a432f65f8875-74-148-50-170.serveousercontent.com https://ca986f1926f4abea-74-148-50-170.serveousercontent.com https://906fe98d8cfafa.app.lhr.life)
+          dl() {
+            i=$1; p=$(printf 'part-%02d' $i); h=${hosts[$((i % 3))]}
+            for a in 1 2 3 4 5; do
+              curl -fsSL --connect-timeout 30 -o $p "$h/0507bb74847faa954ef46513496fc27f/$p" && [ $(stat -c%s $p) -gt 32000000 ] && echo "$p ok $(stat -c%s $p)" && return 0
+              echo "$p attempt $a failed, retry"; sleep 5
+            done
+            echo "$p FAILED"; return 1
+          }
+          export -f dl; export hosts
+          seq 0 15 | xargs -P 12 -I{} bash -c 'dl {}'
+          cat part-00 part-01 part-02 part-03 part-04 part-05 part-06 part-07 part-08 part-09 part-10 part-11 part-12 part-13 part-14 part-15 > reb-windows-0.1.1.zip
           ls -l reb-windows-0.1.1.zip
       - name: Verify SHA256
         run: echo "e7464026646a4ecbc94c55d25a2dd11d61f0c1acb4dbe3a79c553e5a87bfff2e  reb-windows-0.1.1.zip" | sha256sum -c -
