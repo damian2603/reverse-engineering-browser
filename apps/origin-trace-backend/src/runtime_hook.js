@@ -888,6 +888,218 @@
     try { if (G.sessionStorage) wrapStorageOn(G.sessionStorage, 'session'); } catch (e) {}
   }
 
+
+  // ---- fingerprint / obfuscation surfaces (final-only token producers) -----
+  // Bot/fingerprint tokens are often built by obfuscated JS or WASM and
+  // only the final headers_set is visible. These hooks record the signals
+  // that precede such a value: cookie writes, canvas/WebGL/audio reads,
+  // eval/Function, WASM compile/instantiate and Worker creation. Per-op
+  // caps keep a chatty page from flooding the queue; values follow the
+  // same sensitive gating as the rest of the hook.
+  var opCounts = {};
+  function capped(op, cap) {
+    opCounts[op] = (opCounts[op] || 0) + 1;
+    return opCounts[op] > (cap || 200);
+  }
+  function signalEvent(op, fill) {
+    if (emitting || suppress !== 0 || capped(op)) return;
+    try {
+      var ev = baseEvent(op);
+      ev.stack = trimmedStack();
+      if (fill) fill(ev);
+      emit(ev);
+    } catch (e) {}
+  }
+
+  // document.cookie writes (name + value gated like storage).
+  try {
+    var DocProto = G.Document && G.Document.prototype;
+    var cookieDesc = DocProto && Object.getOwnPropertyDescriptor(DocProto, 'cookie');
+    if (cookieDesc && cookieDesc.set && cookieDesc.configurable) {
+      Object.defineProperty(DocProto, 'cookie', {
+        configurable: true, enumerable: cookieDesc.enumerable,
+        get: cookieDesc.get,
+        set: function (value) {
+          var result = cookieDesc.set.call(this, value);
+          signalEvent('cookie_set', function (ev) {
+            var text = String(value || '');
+            ev.name = text.split('=')[0].trim();
+            assignValue(ev, text, true);
+          });
+          return result;
+        },
+      });
+      installed.push('document.cookie');
+    }
+  } catch (e) {}
+
+  // Canvas fingerprint reads.
+  try {
+    var CanvasProto = G.HTMLCanvasElement && G.HTMLCanvasElement.prototype;
+    if (CanvasProto) {
+      installOn(CanvasProto, 'toDataURL', function (orig) {
+        return function () {
+          var result = orig.apply(this, arguments);
+          var self = this;
+          signalEvent('canvas_todataurl', function (ev) {
+            ev.width = self.width; ev.height = self.height;
+            assignValue(ev, result, true);
+          });
+          return result;
+        };
+      });
+    }
+    var Ctx2d = G.CanvasRenderingContext2D && G.CanvasRenderingContext2D.prototype;
+    if (Ctx2d) {
+      installOn(Ctx2d, 'getImageData', function (orig) {
+        return function () {
+          var result = orig.apply(this, arguments);
+          signalEvent('canvas_getimagedata', function (ev) {
+            ev.width = result && result.width; ev.height = result && result.height;
+          });
+          return result;
+        };
+      });
+    }
+  } catch (e) {}
+
+  // WebGL fingerprint reads.
+  ['WebGLRenderingContext', 'WebGL2RenderingContext'].forEach(function (name) {
+    try {
+      var Proto = G[name] && G[name].prototype;
+      if (!Proto) return;
+      installOn(Proto, 'getParameter', function (orig) {
+        return function (param) {
+          var result = orig.apply(this, arguments);
+          if (!capped('webgl_getparameter', 500)) {
+            try {
+              var ev = baseEvent('webgl_getparameter');
+              ev.stack = trimmedStack();
+              ev.param = param;
+              if (typeof result === 'string' || typeof result === 'number') {
+                assignValue(ev, result, false);
+              }
+              emit(ev);
+            } catch (e) {}
+          }
+          return result;
+        };
+      });
+      installOn(Proto, 'readPixels', function (orig) {
+        return function () {
+          var result = orig.apply(this, arguments);
+          var args = arguments;
+          signalEvent('webgl_readpixels', function (ev) {
+            ev.width = args[2]; ev.height = args[3];
+          });
+          return result;
+        };
+      });
+    } catch (e) {}
+  });
+
+  // Audio fingerprint surfaces.
+  try {
+    var OfflineAudio = G.OfflineAudioContext && G.OfflineAudioContext.prototype;
+    if (OfflineAudio) {
+      installOn(OfflineAudio, 'startRendering', function (orig) {
+        return function () {
+          signalEvent('audio_startrendering', function (ev) {
+            ev.length = this.length; ev.sample_rate = this.sampleRate;
+          }.bind(this));
+          return orig.apply(this, arguments);
+        };
+      });
+    }
+    var AudioCtx = G.AudioContext && G.AudioContext.prototype;
+    if (AudioCtx) {
+      installOn(AudioCtx, 'createOscillator', function (orig) {
+        return function () {
+          signalEvent('audio_createoscillator', null);
+          return orig.apply(this, arguments);
+        };
+      });
+    }
+  } catch (e) {}
+
+  // eval / Function: obfuscated producers often materialize here.
+  try {
+    installOn(G, 'eval', function (orig) {
+      return function (code) {
+        signalEvent('eval', function (ev) {
+          assignValue(ev, typeof code === 'string' ? code : '', true);
+        });
+        return orig.apply(this, arguments);
+      };
+    });
+  } catch (e) {}
+  try {
+    var OrigFunction = G.Function;
+    if (typeof OrigFunction === 'function' && !OrigFunction.__rebWrapped) {
+      var WrappedFunction = function () {
+        var args = Array.prototype.slice.call(arguments);
+        signalEvent('function_constructor', function (ev) {
+          assignValue(ev, args.length ? String(args[args.length - 1]) : '', true);
+        });
+        return OrigFunction.apply(this, args);
+      };
+      WrappedFunction.prototype = OrigFunction.prototype;
+      try {
+        Object.defineProperty(WrappedFunction, '__rebWrapped', { value: true, enumerable: false });
+        Object.defineProperty(WrappedFunction, 'name', { value: 'Function', configurable: true });
+      } catch (e) {}
+      G.Function = WrappedFunction;
+      installed.push('Function');
+    }
+  } catch (e) {}
+
+  // WASM compile/instantiate: byte size + import surface, never the module.
+  try {
+    var Wasm = G.WebAssembly;
+    if (Wasm) {
+      ['compile', 'instantiate'].forEach(function (op) {
+        installOn(Wasm, op, function (orig) {
+          return function (source) {
+            var bytes = null;
+            try { bytes = bytesFrom(source); } catch (e) {}
+            signalEvent('wasm_' + op, function (ev) {
+              ev.byte_length = bytes ? bytes.length : null;
+            });
+            return orig.apply(this, arguments);
+          };
+        });
+      });
+      ['compileStreaming', 'instantiateStreaming'].forEach(function (op) {
+        installOn(Wasm, op, function (orig) {
+          return function () {
+            signalEvent('wasm_' + op, null);
+            return orig.apply(this, arguments);
+          };
+        });
+      });
+    }
+  } catch (e) {}
+
+  // Worker creation: producers may run off the main thread entirely.
+  ['Worker', 'SharedWorker'].forEach(function (name) {
+    try {
+      var Orig = G[name];
+      if (typeof Orig !== 'function' || Orig.__rebWrapped) return;
+      var Wrapped = function (url, options) {
+        signalEvent(name === 'Worker' ? 'worker_create' : 'sharedworker_create',
+          function (ev) { ev.request_url = capString(String(url || '')).value; });
+        return new Orig(url, options);
+      };
+      Wrapped.prototype = Orig.prototype;
+      try {
+        Object.defineProperty(Wrapped, '__rebWrapped', { value: true, enumerable: false });
+        Object.defineProperty(Wrapped, 'name', { value: name, configurable: true });
+      } catch (e) {}
+      G[name] = Wrapped;
+      installed.push(name);
+    } catch (e) {}
+  });
+
   // ---- active ------------------------------------------------------------------------------
   var active = baseEvent('hook_active');
   active.already_installed = false;

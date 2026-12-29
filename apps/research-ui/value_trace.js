@@ -140,6 +140,39 @@ function valueTraceSimpleFlow(flow) {
     section.append(recipe);
   }
   if (flow.note) section.append(valueTraceNode('p', 'value-trace-flow-note', String(flow.note)));
+  // Final-only token evidence: setter stack, preceding signal timeline
+  // and segment shape, so a bot/fingerprint header is not just itself.
+  if (flow.setter && (flow.setter.stack || flow.setter.document_url)) {
+    const setter = valueTraceNode('div', 'value-trace-flow-setter');
+    setter.append(valueTraceNode('strong', '', 'Kto ustawił: '),
+      document.createTextNode(
+        `${flow.setter.document_url ?? ''} ${(flow.setter.scripts ?? []).join(', ')}`.trim()));
+    if (flow.setter.stack) {
+      setter.append(valueTraceNode('pre', 'value-trace-snippet', String(flow.setter.stack)));
+    }
+    section.append(setter);
+  }
+  if (Array.isArray(flow.timeline) && flow.timeline.length) {
+    const timeline = valueTraceNode('div', 'value-trace-flow-timeline');
+    timeline.append(valueTraceNode('strong', '',
+      'Timeline sygnałów przed ustawieniem (korelacja czasowa):'));
+    const list = valueTraceNode('ul', 'value-trace-matches');
+    for (const event of flow.timeline.slice(-40)) {
+      const when = event.t ? new Date(event.t).toLocaleTimeString() : '';
+      list.append(valueTraceNode('li', '',
+        `${when} ${event.op ?? 'runtime'} ${event.name ?? event.request_url ?? ''}`.trim()));
+    }
+    timeline.append(list);
+    section.append(timeline);
+  }
+  if (flow.segments && flow.final_only) {
+    const seg = flow.segments;
+    section.append(valueTraceNode('p', 'value-trace-flow-note',
+      `Segmenty tokenu: ${seg.length} znaków, ${seg.segment_count} segmentów, ` +
+      `separatory ${(seg.separators ?? []).join(' ')}, entropia ${seg.entropy_bits_per_char} bit/znak` +
+      `${seg.prefix ? `, prefiks ${seg.prefix}_` : ''}; długości: ` +
+      `${(seg.segments ?? []).map(part => `${part.length} (${part.encoding})`).join(', ')}`));
+  }
   return section;
 }
 

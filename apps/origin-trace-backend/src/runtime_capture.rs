@@ -209,6 +209,147 @@ fn matches_value(event: &Value, value: &str) -> bool {
     .any(|field| text(event, field).is_some_and(|held| held.eq_ignore_ascii_case(value)))
 }
 
+
+/// Script URLs named in a captured stack, in order, deduplicated.
+fn stack_scripts(stack: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in stack.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
+        let token = token.trim_matches(|c| matches!(c, ',' | ';'));
+        if (token.starts_with("http://") || token.starts_with("https://"))
+            && !out.iter().any(|held| held == token)
+        {
+            // Strip :line:column suffix for a stable script identity.
+            let mut script = token.to_owned();
+            for _ in 0..2 {
+                if let Some((head, tail)) = script.rsplit_once(':')
+                    && !tail.is_empty()
+                    && tail.chars().all(|c| c.is_ascii_digit())
+                {
+                    script = head.to_owned();
+                }
+            }
+            if !out.contains(&script) {
+                out.push(script);
+            }
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Segment analysis for a long opaque token: separators, segment
+/// lengths/encodings, entropy and a version-like prefix. Honest guess
+/// work: it describes the token's shape, never its producer.
+pub fn segment_analysis(value: &str) -> Value {
+    let separators: Vec<char> = ['=', '_', '-', '.', '|']
+        .into_iter()
+        .filter(|sep| value.contains(*sep))
+        .collect();
+    let segments: Vec<&str> = value
+        .split(|c| matches!(c, '=' | '_' | '-' | '.' | '|'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let encoding_of = |part: &str| -> &'static str {
+        if part.len() >= 8 && part.chars().all(|c| c.is_ascii_hexdigit()) {
+            "hex?"
+        } else if part.len() >= 8
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_'))
+        {
+            "base64/base64url?"
+        } else if part.chars().all(|c| c.is_ascii_digit()) {
+            "digits"
+        } else {
+            "text?"
+        }
+    };
+    let mut counts = std::collections::HashMap::new();
+    for ch in value.chars() {
+        *counts.entry(ch).or_insert(0usize) += 1;
+    }
+    let total = value.chars().count().max(1) as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|count| {
+            let p = *count as f64 / total;
+            -p * p.log2()
+        })
+        .sum();
+    let prefix = value
+        .split(|c| matches!(c, '=' | '_' | '-' | '.'))
+        .next()
+        .filter(|head| head.len() <= 4 && !head.is_empty())
+        .map(str::to_owned);
+    json!({
+        "length": value.chars().count(),
+        "separators": separators.iter().map(char::to_string).collect::<Vec<_>>(),
+        "segment_count": segments.len(),
+        "segments": segments.iter().take(24).map(|part| json!({
+            "length": part.chars().count(),
+            "encoding": encoding_of(part),
+            "head": part.chars().take(12).collect::<String>(),
+        })).collect::<Vec<_>>(),
+        "entropy_bits_per_char": (entropy * 100.0).round() / 100.0,
+        "prefix": prefix,
+    })
+}
+
+const TIMELINE_OPS: &[&str] = &[
+    "storage_get", "storage_set", "cookie_set", "canvas_todataurl",
+    "canvas_getimagedata", "webgl_getparameter", "webgl_readpixels",
+    "audio_startrendering", "audio_createoscillator", "getRandomValues",
+    "randomUUID", "importKey", "deriveBits", "encrypt", "decrypt",
+    "digest", "sign", "verify", "text_encode", "json_stringify", "eval",
+    "function_constructor", "wasm_compile", "wasm_instantiate",
+    "wasm_compileStreaming", "wasm_instantiateStreaming", "worker_create",
+    "sharedworker_create", "fetch", "xhr_send", "xhr_open",
+];
+
+/// Runtime events in the same document shortly before the anchor event:
+/// the fingerprint/storage/crypto activity that preceded a final-only
+/// value. Correlation by document and time, labelled as such.
+fn preceding_timeline(events: &[Value], anchor: &Value) -> Vec<Value> {
+    let anchor_t = anchor["t"].as_i64().unwrap_or(i64::MAX);
+    let anchor_url = text(anchor, "url");
+    let anchor_origin = text(anchor, "origin");
+    let mut timeline: Vec<Value> = events
+        .iter()
+        .filter(|event| {
+            TIMELINE_OPS.contains(&event["op"].as_str().unwrap_or_default())
+                && event["t"].as_i64().is_some_and(|t| t <= anchor_t && anchor_t - t <= 120_000)
+                && (anchor_url.as_ref().is_some_and(|url| text(event, "url").as_ref() == Some(url))
+                    || anchor_origin
+                        .as_ref()
+                        .is_some_and(|origin| text(event, "origin").as_ref() == Some(origin)))
+        })
+        .cloned()
+        .collect();
+    if timeline.len() > 40 {
+        timeline.drain(..timeline.len() - 40);
+    }
+    timeline
+}
+
+fn timeline_summary(timeline: &[Value]) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for event in timeline {
+        let op = event["op"].as_str().unwrap_or("runtime").to_owned();
+        if let Some(entry) = counts.iter_mut().find(|entry| entry.0 == op) {
+            entry.1 += 1;
+        } else {
+            counts.push((op, 1));
+        }
+    }
+    counts
+        .iter()
+        .map(|(op, count)| format!("{op}×{count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Builds the simple runtime flow for a request/response payload body:
 /// the send event that carried the body, the operation that produced it
 /// (encrypt output, JSON.stringify, TextEncoder) and its plaintext/key
@@ -574,16 +715,87 @@ pub fn runtime_flow(name: &str, value: &str, events: &[Value], state: &Value) ->
             );
         }
     }
+    // Setter evidence + preceding timeline + segment analysis. This is
+    // the final-only case (bot/fingerprint token): the hook saw the
+    // header being set but no crypto producer, so show who set it, from
+    // which document/script, what signal activity preceded it in the
+    // same document, and the token's shape — honestly labelled.
+    let anchor = header_event.cloned().or_else(|| producer.clone());
+    let mut timeline: Vec<Value> = Vec::new();
+    let mut setter = Value::Null;
+    if let Some(anchor) = &anchor {
+        timeline = preceding_timeline(events, anchor);
+        let stack = text(anchor, "stack").unwrap_or_default();
+        let scripts = stack_scripts(&stack);
+        setter = json!({
+            "op": anchor["op"],
+            "t": anchor["t"],
+            "document_url": anchor["url"],
+            "origin": anchor["origin"],
+            "request_url": anchor["request_url"],
+            "method": anchor["method"],
+            "stack": stack,
+            "scripts": scripts,
+        });
+        let script_label = scripts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "skrypt bez URL w stacku".to_owned());
+        nodes.push(json!({"id": "runtime:setter", "label": "skrypt ustawiający header",
+            "plain": format!("dokument {} · {}",
+                text(anchor, "url").unwrap_or_default(), script_label),
+            "value": if stack.is_empty() { None } else { Some(stack.clone()) },
+            "value_note": "stack ustawienia headera (runtime)", "confidence": "proven"}));
+        edges.push(json!({"from": "runtime:setter", "to": header_id,
+            "label": "ustawiane jako header", "confidence": "proven"}));
+        if !timeline.is_empty() {
+            nodes.push(json!({"id": "runtime:signals",
+                "label": "sygnały fingerprint/storage przed ustawieniem",
+                "plain": timeline_summary(&timeline),
+                "value": null,
+                "value_note": "korelacja czasowa w tym samym dokumencie, nie dowód wejścia do wartości",
+                "confidence": "correlated"}));
+            edges.push(json!({"from": "runtime:signals", "to": "runtime:setter",
+                "label": "poprzedzało ustawienie (korelacja)", "confidence": "correlated"}));
+        }
+    }
+    let segments = segment_analysis(value);
+    let final_only = producer.is_none();
+    if final_only {
+        nodes.push(json!({"id": "runtime:segments", "label": "kształt tokenu (segmenty)",
+            "plain": format!("{} znaków, {} segmentów, separatory {}, entropia {} bit/znak{}",
+                segments["length"], segments["segment_count"],
+                segments["separators"].to_string(), segments["entropy_bits_per_char"],
+                segments["prefix"].as_str().map(|p| format!(", prefiks {p}_")).unwrap_or_default()),
+            "value": null, "value_note": "analiza kształtu, nie producenta",
+            "confidence": "guess"}));
+        edges.push(json!({"from": "runtime:segments", "to": header_id,
+            "label": "opisuje finalną wartość", "confidence": "guess"}));
+        recipe = format!(
+            "{name} = finalny token {} znaków ustawiony przez skrypt{}; producent niezaobserwowany hookiem (obfuscated/WASM/worker albo wartość powstała przed wstrzyknięciem). Następny krok: uzbrój hook przed załadowaniem strony (document-start / --runtime-capture od startu sesji) i powtórz akcję, aby złapać producenta.",
+            segments["length"],
+            setter["scripts"][0].as_str().map(|script| format!(" z {script}")).unwrap_or_default(),
+        );
+    }
     if let Some(event) = header_event {
         matched.push(event.clone());
     }
-    matched.reverse();
+    for event in &timeline {
+        if !matched.contains(event) {
+            matched.push(event.clone());
+        }
+    }
+    matched.sort_by_key(|event| event["t"].as_i64().unwrap_or(0));
     Some(json!({
         "nodes": nodes,
         "edges": edges,
         "recipe": recipe,
         "note": "Prosty przepływ z PRAWDZIWYCH wartości runtime złapanych automatycznym hookiem toola (bez ręcznego hooka i breakpointów). Kroki oznaczone Proven pochodzą z wykonania powtórzonego/zaobserwowanego requestu.",
         "runtime": true,
+        "final_only": final_only,
+        "setter": setter,
+        "timeline": timeline,
+        "segments": segments,
         "hook_state": state,
         "events": matched,
     }))
@@ -681,6 +893,31 @@ mod tests {
                 .to_string()
                 .contains("pola formularza")
         );
+    }
+
+
+    #[test]
+    fn final_only_token_shows_setter_timeline_and_segments() {
+        let value = "2_abcDEF123456=GhiJKL789012-MnoPQR345678_stuVWX901234";
+        let events = vec![
+            json!({"kind":"runtime","op":"storage_get","t":1000,"origin":"https://example.test","url":"https://example.test/login","name":"device_id"}),
+            json!({"kind":"runtime","op":"canvas_todataurl","t":2000,"origin":"https://example.test","url":"https://example.test/login","width":300,"height":150}),
+            json!({"kind":"runtime","op":"wasm_instantiate","t":3000,"origin":"https://example.test","url":"https://example.test/login","byte_length":123456}),
+            json!({"kind":"runtime","op":"cookie_set","t":4000,"origin":"https://example.test","url":"https://example.test/login","name":"fp"}),
+            json!({"kind":"runtime","op":"headers_set","t":5000,"origin":"https://example.test","url":"https://example.test/login","name":"ak4yhpa4w0-a0","value":value,"stack":"at set (https://cdn.example.test/bot.js:10:20)\nat run (https://cdn.example.test/bot.js:30:40)"}),
+        ];
+        let flow = runtime_flow("ak4yhpa4w0-a0", value, &events, &json!({})).expect("flow");
+        assert_eq!(flow["final_only"], true);
+        let text = flow.to_string();
+        assert!(text.contains("bot.js"), "{text}");
+        assert!(text.contains("canvas_todataurl"), "{text}");
+        assert!(text.contains("wasm_instantiate"), "{text}");
+        assert!(text.contains("producent niezaobserwowany"), "{text}");
+        assert!(!flow["recipe"].as_str().unwrap().ends_with(value));
+        assert_eq!(flow["segments"]["prefix"], "2");
+        assert!(flow["segments"]["segment_count"].as_u64().unwrap() >= 4);
+        assert_eq!(flow["timeline"].as_array().unwrap().len(), 4);
+        assert_eq!(flow["setter"]["scripts"][0], "https://cdn.example.test/bot.js");
     }
 
     #[test]
