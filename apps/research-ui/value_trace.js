@@ -96,13 +96,66 @@ function valueTraceChainNode(link, depth) {
   return card;
 }
 
+// Stage 1.7 simple value flow: plain nodes + labelled arrows + recipe,
+// readable at a glance. Detailed code cards live below, collapsed.
+function valueTraceFlowBox(node) {
+  const box = valueTraceNode('div', 'value-trace-flow-box');
+  const head = valueTraceNode('div', 'value-trace-flow-head');
+  head.append(
+    valueTraceNode('span', `value-trace-badge value-trace-${node.confidence ?? 'guess'}`,
+      VALUE_TRACE_LABELS[node.confidence] ?? 'Guess'),
+    valueTraceNode('strong', '', String(node.label ?? '')));
+  box.append(head);
+  if (node.plain) box.append(valueTraceNode('p', 'value-trace-flow-plain', String(node.plain)));
+  if (node.value) box.append(valueTraceNode('p', 'value-trace-flow-value', String(node.value)));
+  else if (node.value_note) box.append(valueTraceNode('p', 'value-trace-flow-note', String(node.value_note)));
+  return box;
+}
+
+function valueTraceSimpleFlow(flow) {
+  const section = valueTraceNode('section', 'value-trace-flow');
+  section.append(valueTraceNode('h4', 'value-trace-flow-title', 'Prosty przepływ wartości'));
+  const nodes = new Map((Array.isArray(flow.nodes) ? flow.nodes : []).map(n => [n.id, n]));
+  const edges = Array.isArray(flow.edges) ? flow.edges : [];
+  if (!edges.length) {
+    for (const node of nodes.values()) section.append(valueTraceFlowBox(node));
+  }
+  for (const edge of edges) {
+    const row = valueTraceNode('div', 'value-trace-flow-row');
+    const from = nodes.get(edge.from);
+    const to = nodes.get(edge.to);
+    if (from) row.append(valueTraceFlowBox(from));
+    const arrow = valueTraceNode('div', 'value-trace-flow-arrow');
+    arrow.append(
+      valueTraceNode('span', 'value-trace-flow-verb', String(edge.label ?? '')),
+      valueTraceNode('span', 'value-trace-flow-arrow-mark', '──▶'));
+    row.append(arrow);
+    if (to) row.append(valueTraceFlowBox(to));
+    section.append(row);
+  }
+  if (flow.recipe) {
+    const recipe = valueTraceNode('p', 'value-trace-flow-recipe');
+    recipe.append(valueTraceNode('strong', '', 'Receptura: '),
+      document.createTextNode(String(flow.recipe)));
+    section.append(recipe);
+  }
+  if (flow.note) section.append(valueTraceNode('p', 'value-trace-flow-note', String(flow.note)));
+  return section;
+}
+
 function valueTraceRender(panel, document_) {
   panel.replaceChildren();
   if (!document_ || document_.format !== 'reb-value-trace-v1' || !Array.isArray(document_.steps)) {
     panel.append(valueTraceNode('p', 'value-trace-error', 'Malformed trace answer from the backend.'));
     return;
   }
-  panel.append(valueTraceNode('p', 'value-trace-verdict', String(document_.verdict ?? '')));
+  if (document_.simple_flow && Array.isArray(document_.simple_flow.nodes)) {
+    panel.append(valueTraceSimpleFlow(document_.simple_flow));
+  }
+  const details = valueTraceNode('details', 'value-trace-details');
+  details.append(valueTraceNode('summary', 'value-trace-details-head',
+    'Szczegóły kodu (debugger) — karty, fragmenty kodu i dowody'));
+  details.append(valueTraceNode('p', 'value-trace-verdict', String(document_.verdict ?? '')));
   const list = valueTraceNode('ol', 'value-trace-steps');
   for (const step of document_.steps) {
     const item = valueTraceNode('li', 'value-trace-step');
@@ -162,7 +215,8 @@ function valueTraceRender(panel, document_) {
     }
     list.append(item);
   }
-  panel.append(list);
+  details.append(list);
+  panel.append(details);
 }
 
 // One header row's Trace value control plus its panel. The panel is a
@@ -200,5 +254,5 @@ function valueTraceControl(line, context) {
 }
 
 if (typeof module === 'object' && module?.exports) {
-  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, valueTraceChainNode, VALUE_TRACE_LABELS};
+  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, valueTraceChainNode, valueTraceSimpleFlow, VALUE_TRACE_LABELS};
 }

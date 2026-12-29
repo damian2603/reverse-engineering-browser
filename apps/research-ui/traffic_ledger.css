@@ -278,6 +278,20 @@
       .value-trace-node-body { margin: 4px 0 2px 12px; }
       .value-trace-node-row { margin: 2px 0; }
       .value-trace-snippet { margin: 2px 0; padding: 6px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+      .value-trace-flow { margin: 0 0 10px; }
+      .value-trace-flow-title { margin: 0 0 6px; font-size: 13px; }
+      .value-trace-flow-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 6px; }
+      .value-trace-flow-box { flex: 1 1 160px; max-width: 340px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+      .value-trace-flow-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+      .value-trace-flow-plain { margin: 2px 0; }
+      .value-trace-flow-value { margin: 2px 0; font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+      .value-trace-flow-note { margin: 2px 0; color: var(--muted); font-size: 11px; }
+      .value-trace-flow-arrow { display: flex; flex-direction: column; align-items: center; gap: 0; color: var(--muted); text-align: center; }
+      .value-trace-flow-verb { font-size: 11px; }
+      .value-trace-flow-arrow-mark { font-size: 14px; line-height: 1; }
+      .value-trace-flow-recipe { margin: 8px 0 2px; padding: 6px 8px; border: 1px solid var(--accent); border-radius: 6px; }
+      .value-trace-details { margin-top: 6px; }
+      .value-trace-details-head { cursor: pointer; color: var(--muted); }
       .traffic-headers-raw { max-height: 320px; margin: 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
       .traffic-headers-raw:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
       .traffic-cookie-filter { display: flex; align-items: center; gap: 6px; margin: 6px 0; font: 12px var(--sans); }

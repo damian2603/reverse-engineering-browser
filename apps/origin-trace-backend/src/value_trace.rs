@@ -484,6 +484,407 @@ fn decoded_len(value: &str) -> Option<(usize, &'static str)> {
     None
 }
 
+/// Stage 1.7 simple value flow: a plain diagram/recipe derived from the
+/// chain analysis, for readers who want "this combined with that,
+/// generated from this, hashed with that" instead of a code dump.
+/// Actual values appear only where retained evidence carries them
+/// (final + related headers); intermediate runtime values stay honestly
+/// unknown, and the secret value is never shown.
+fn flow_call(expr: &str) -> Option<(String, Vec<String>)> {
+    let expr = expr.trim().trim_start_matches("await ").trim();
+    let open = expr.find('(')?;
+    if !expr.ends_with(')') {
+        return None;
+    }
+    let callee = expr[..open].trim().to_owned();
+    if callee.is_empty() || callee.contains([' ', '+', '=', ';', ',']) {
+        return None;
+    }
+    let inner = &expr[open + 1..expr.len() - 1];
+    let mut args = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(inner[start..i].trim().to_owned());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = inner[start..].trim();
+    if !last.is_empty() {
+        args.push(last.to_owned());
+    }
+    Some((callee, args))
+}
+
+fn flow_node(
+    id: &str,
+    label: String,
+    plain: &str,
+    value: Option<String>,
+    note: &str,
+    confidence: &str,
+) -> Value {
+    json!({"id": id, "label": label, "plain": plain, "value": value,
+           "value_note": note, "confidence": confidence})
+}
+
+fn simple_flow(request: &TraceRequest, chain: Option<&chain::Chain>, runtime: &[Value]) -> Value {
+    let runtime_value = |name: &str| {
+        runtime
+            .iter()
+            .find(|h| {
+                h["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+            .and_then(|h| h["value"].as_str().map(str::to_owned))
+    };
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut edges: Vec<Value> = Vec::new();
+    let mut add_node = |nodes: &mut Vec<Value>, node: Value| {
+        if !nodes.iter().any(|n| n["id"] == node["id"]) {
+            nodes.push(node);
+        }
+    };
+    let header_id = format!("header:{}", request.name.to_ascii_lowercase());
+    add_node(
+        &mut nodes,
+        flow_node(
+            &header_id,
+            request.name.clone(),
+            "finalna wartość wysłana w requeście",
+            Some(request.value.clone()),
+            "wartość z zachowanego bloku headerów",
+            "proven",
+        ),
+    );
+    let Some(chain) = chain else {
+        add_node(
+            &mut nodes,
+            flow_node(
+                "source:unknown",
+                "źródło nieznane".into(),
+                "nie znaleziono w zachowanym kodzie miejsca ustawienia tego headera",
+                None,
+                "wartość runtime nieznana",
+                "guess",
+            ),
+        );
+        edges.push(json!({"from": "source:unknown", "to": header_id,
+            "label": "ustawiane jako header", "confidence": "guess"}));
+        return json!({"nodes": nodes, "edges": edges,
+            "recipe": format!("{} = wartość o nieznanym źródle (brak łańcucha w zachowanym kodzie)", request.name),
+            "note": "Diagram pokazuje przepływ z analizy kodu; wartości pośrednie runtime są nieznane bez instrumentacji etapu 2."});
+    };
+    // Assignments var = expr, parameters, definitions, helpers.
+    let mut assignments: Vec<(String, String)> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    let mut secret_seen = false;
+    let mut hash_algo = String::new();
+    let mut encoder_kind: Option<String> = None;
+    let mut walk = |step: &chain::ChainStep,
+                    assignments: &mut Vec<(String, String)>,
+                    params: &mut Vec<String>,
+                    secret_seen: &mut bool,
+                    hash_algo: &mut String,
+                    encoder_kind: &mut Option<String>| {
+        let title = &step.title;
+        if let Some(var) = title.strip_suffix(" (function parameter)") {
+            params.push(var.to_owned());
+        }
+        if let (Some(what), Some(expr)) = (&step.what, &step.expression) {
+            if what.len() <= 32
+                && !what.contains([' ', '(', ')'])
+                && !what.eq_ignore_ascii_case(&request.name)
+                && title.starts_with(&format!("{what} ="))
+                && !assignments.iter().any(|(v, _)| v == what)
+            {
+                assignments.push((what.clone(), expr.clone()));
+            }
+        }
+        let hay = format!(
+            "{} {} {}",
+            title,
+            step.detail,
+            step.operation.clone().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if hay.contains("getsecret")
+            || hay.contains("createsecret")
+            || (hay.contains("importkey") && hay.contains("secret"))
+        {
+            *secret_seen = true;
+        }
+        if hay.contains("hmac") {
+            *hash_algo = "HMAC-SHA-256".into();
+        } else if hay.contains("sha-256") && hash_algo.is_empty() {
+            *hash_algo = "SHA-256".into();
+        }
+        if title.contains("encoder") {
+            if hay.contains("base64url") {
+                *encoder_kind = Some("base64url".into());
+            } else if hay.contains("base64") {
+                *encoder_kind = Some("base64".into());
+            } else if hay.contains("hex") {
+                *encoder_kind = Some("hex".into());
+            }
+        }
+    };
+    fn walk_all(step: &chain::ChainStep, f: &mut impl FnMut(&chain::ChainStep)) {
+        f(step);
+        for child in &step.children {
+            walk_all(child, f);
+        }
+    }
+    for step in &chain.steps {
+        walk_all(step, &mut |s| {
+            walk(
+                s,
+                &mut assignments,
+                &mut params,
+                &mut secret_seen,
+                &mut hash_algo,
+                &mut encoder_kind,
+            )
+        });
+    }
+    if hash_algo.is_empty() {
+        hash_algo = "hash".into();
+    }
+    // Main producing assignment: RHS call that hashes/signs, else first.
+    let is_hash_call = |expr: &str| {
+        flow_call(expr).is_some_and(|(callee, _)| {
+            let leaf = callee
+                .rsplit('.')
+                .next()
+                .unwrap_or(&callee)
+                .to_ascii_lowercase();
+            leaf.contains("hash") || leaf.contains("hmac") || leaf == "sign" || leaf == "digest"
+        })
+    };
+    let main = assignments
+        .iter()
+        .find(|(_, e)| is_hash_call(e))
+        .or_else(|| assignments.first())
+        .cloned();
+    let mut recipe_parts: Vec<String> = Vec::new();
+    if let Some((result_var, result_expr)) = &main {
+        let result_id = format!("var:{result_var}");
+        add_node(
+            &mut nodes,
+            flow_node(
+                &result_id,
+                result_var.clone(),
+                "wynik obliczenia, trafia do headera",
+                None,
+                "wartość runtime nieznana (tylko finalny header jest zachowany)",
+                "correlated",
+            ),
+        );
+        edges.push(json!({"from": result_id, "to": header_id,
+            "label": "ustawiane jako header", "confidence": "correlated"}));
+        if let Some((callee, args)) = flow_call(result_expr) {
+            let leaf = callee.rsplit('.').next().unwrap_or(&callee).to_owned();
+            for arg in &args {
+                if !arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                {
+                    continue;
+                }
+                let arg_id = format!("var:{arg}");
+                let arg_expr = assignments
+                    .iter()
+                    .find(|(v, _)| v == arg)
+                    .map(|(_, e)| e.clone());
+                let (plain, note): (String, &str) = match &arg_expr {
+                    Some(e) if e.contains("getRandomValues") => {
+                        let size = e
+                            .split("Uint8Array(")
+                            .nth(1)
+                            .and_then(|t| t.split(')').next())
+                            .unwrap_or("?");
+                        (format!("losowe {size} bajtów, świeże dla każdego requestu"),
+                         "wartość runtime nieznana; jej kodowana postać może być w powiązanym headerze")
+                    }
+                    Some(e) if flow_call(e).is_some() => {
+                        let (c2, a2) = flow_call(e).unwrap();
+                        (
+                            format!(
+                                "zbudowane przez {c2}({}) z danych wejściowych",
+                                a2.join(", ")
+                            ),
+                            "wartość runtime nieznana",
+                        )
+                    }
+                    _ => (
+                        "dane wejściowe obliczenia".into(),
+                        "wartość runtime nieznana",
+                    ),
+                };
+                add_node(
+                    &mut nodes,
+                    flow_node(&arg_id, arg.clone(), &plain, None, note, "correlated"),
+                );
+                let verb = if is_hash_call(result_expr) {
+                    format!("hashowane ({hash_algo}) przez {leaf}")
+                } else {
+                    format!("połączone przez {leaf}")
+                };
+                edges.push(json!({"from": arg_id, "to": result_id,
+                    "label": verb, "confidence": "correlated"}));
+                recipe_parts.push(format!("{arg} ({plain})"));
+                // One level deeper: what the argument itself came from.
+                if let Some(e) = &arg_expr {
+                    if e.contains("getRandomValues") {
+                        add_node(
+                            &mut nodes,
+                            flow_node(
+                                "gen:random",
+                                "generator losowy".into(),
+                                "crypto.getRandomValues",
+                                None,
+                                "źródło losowości",
+                                "correlated",
+                            ),
+                        );
+                        edges.push(json!({"from": "gen:random", "to": arg_id,
+                            "label": "generowane z", "confidence": "correlated"}));
+                    } else if let Some((_, inner_args)) = flow_call(e) {
+                        for inner in &inner_args {
+                            if params.iter().any(|p| p == inner) {
+                                let pid = format!("var:{inner}");
+                                add_node(&mut nodes, flow_node(&pid, inner.clone(),
+                                    "obiekt requestu przekazany do funkcji (metoda, URL, body…)",
+                                    None, "wartość runtime nieznana", "correlated"));
+                                edges.push(json!({"from": pid, "to": arg_id,
+                                    "label": "budowane z pól requestu", "confidence": "correlated"}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if secret_seen && is_hash_call(result_expr) {
+            add_node(
+                &mut nodes,
+                flow_node(
+                    "secret",
+                    "sekret (ukryty)".into(),
+                    "zapisany sekret; klucz do hashowania — wartość nigdy nie jest pokazywana",
+                    None,
+                    "sekret ukryty",
+                    "correlated",
+                ),
+            );
+            edges.push(json!({"from": "secret", "to": result_id,
+                "label": format!("klucz do hashowania ({hash_algo}, importKey)"),
+                "confidence": "correlated"}));
+            recipe_parts.push("klucz z zapisanego sekretu".into());
+        }
+    }
+    // Related headers: same block, actual retained values.
+    for (name, expr) in &chain.related_headers {
+        if name.eq_ignore_ascii_case(&request.name) {
+            continue;
+        }
+        let id = format!("header:{}", name.to_ascii_lowercase());
+        let value = runtime_value(name);
+        // A UUID also parses as base64url; never label it as encoded bytes.
+        let looks_uuid = value
+            .as_deref()
+            .is_some_and(|v| v.len() == 36 && v.bytes().filter(|b| *b == b'-').count() == 4);
+        let decoded = if looks_uuid {
+            None
+        } else {
+            value.as_deref().and_then(decoded_len)
+        };
+        let plain = match decoded {
+            Some((len, kind)) => {
+                format!("powiązany header z tego samego requestu ({len} bajtów, {kind})")
+            }
+            None => "powiązany header z tego samego requestu".into(),
+        };
+        add_node(
+            &mut nodes,
+            flow_node(
+                &id,
+                name.clone(),
+                &plain,
+                value.clone(),
+                if value.is_some() {
+                    "wartość z zachowanego bloku headerów"
+                } else {
+                    "wartość runtime nieznana"
+                },
+                if value.is_some() {
+                    "proven"
+                } else {
+                    "correlated"
+                },
+            ),
+        );
+        if let Some((callee, args)) = flow_call(expr) {
+            for arg in &args {
+                if assignments.iter().any(|(v, _)| v == arg) {
+                    let verb = match &encoder_kind {
+                        Some(kind) => format!("kodowane jako {kind} przez {callee}"),
+                        None => format!("kodowane przez {callee}"),
+                    };
+                    edges.push(json!({"from": format!("var:{arg}"), "to": id,
+                        "label": verb, "confidence": "correlated"}));
+                }
+            }
+            let leaf = callee
+                .rsplit('.')
+                .next()
+                .unwrap_or(&callee)
+                .to_ascii_lowercase();
+            if leaf.contains("uuid") {
+                add_node(
+                    &mut nodes,
+                    flow_node(
+                        "uuid",
+                        "identyfikator konta/urządzenia".into(),
+                        "czytany z zapisu (storage), tworzony raz",
+                        value.clone(),
+                        "wartość jak w headerze",
+                        "correlated",
+                    ),
+                );
+                edges.push(json!({"from": "uuid", "to": id,
+                    "label": "czytane z zapisu, ustawiane jako header", "confidence": "correlated"}));
+            }
+        }
+    }
+    let recipe = if recipe_parts.is_empty() {
+        format!(
+            "{} = wynik łańcucha z zachowanego kodu (wejścia niepewne)",
+            request.name
+        )
+    } else if main.as_ref().is_some_and(|(_, e)| is_hash_call(e)) {
+        format!(
+            "{} = {}({})",
+            request.name,
+            hash_algo,
+            recipe_parts.join(" + ")
+        )
+    } else {
+        format!(
+            "{} = połączenie: {}",
+            request.name,
+            recipe_parts.join(" + ")
+        )
+    };
+    json!({"nodes": nodes, "edges": edges, "recipe": recipe,
+        "note": "Prosty przepływ z analizy zachowanego kodu. Prawdziwe wartości widać tylko tam, gdzie zachowały się w headerach; wartości pośrednie runtime i sekret są nieznane/ukryte bez instrumentacji etapu 2."})
+}
+
 /// Builds the timeline document. `stack` and `signals` are the already-read
 /// request-stack and signal-profile documents when the caller could name
 /// the request; `stack_note`/`signals_note` say plainly why not otherwise.
@@ -595,6 +996,7 @@ pub fn build(
     // for createHash/getSecret and friends. Distinct artifacts only,
     // deduplicated by chain summary, size-bounded.
     let mut chains: Vec<Value> = Vec::new();
+    let mut first_chain: Option<chain::Chain> = None;
     let mut chain_summaries: Vec<String> = Vec::new();
     let mut seen_artifacts: Vec<String> = Vec::new();
     for hit in &source_hits {
@@ -628,6 +1030,14 @@ pub fn build(
             continue;
         }
         chain_summaries.push(found.summary.clone());
+        if first_chain.is_none() {
+            first_chain = Some(chain::Chain {
+                summary: found.summary.clone(),
+                steps: found.steps.clone(),
+                related_headers: found.related_headers.clone(),
+                debug_labels: found.debug_labels.clone(),
+            });
+        }
         chains.push(json!({
             "artifact_id": id,
             "summary": found.summary,
@@ -739,7 +1149,7 @@ pub fn build(
             "confidence": "proven",
             "title": "Dowody z tego requestu: powiązane headery i kodowania".to_owned(),
             "detail": format!("Wartości z tego samego zachowanego bloku headerów, z długościami i rozpoznanym kodowaniem. Headery wyglądające na sekret/token/cookie są pomijane, a sama wartość sekretu nigdy nie jest pokazywana.{hash_note}"),
-            "headers": runtime_headers,
+            "headers": runtime_headers.clone(),
         }));
     }
     steps.extend(occurrence_steps);
@@ -798,7 +1208,7 @@ pub fn build(
     }));
 
     let verdict = format!(
-        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.6 expands the assignment chain into what/from-what/how sub-steps with definition snippets and runtime header evidence; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
+        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.7 shows a simple value-flow diagram and recipe on top, with detailed code cards collapsed below; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
         if chain_summaries.is_empty() {
             String::new()
         } else {
@@ -827,6 +1237,7 @@ pub fn build(
         "value": request.value,
         "session_id": request.session_id,
         "verdict": verdict,
+        "simple_flow": simple_flow(request, first_chain.as_ref(), &runtime_headers),
         "steps": steps,
     }))
 }
@@ -887,5 +1298,75 @@ mod tests {
             right_hand_side("\"]=\"literal\"").as_deref(),
             Some("\"literal\"")
         );
+    }
+    #[test]
+    fn simple_flow_shows_recipe_without_secret() {
+        let snippet = "var r={getUuid(){return localStorage.getItem('account-uuid')},getSecret(){return localStorage.getItem('hmac-secret')},async createSecret(){const s=crypto.randomUUID();localStorage.setItem('hmac-secret',s)},async createHash(c,n){const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(this.getSecret()),{name:'HMAC',hash:'SHA-256'},false,['sign']);const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(c));return [...new Uint8Array(sig)].map(b=>b.toString(16).padStart(2,'0')).join('')}},e=n=>btoa(String.fromCharCode(...n)),t=o=>o.method+'\\n'+o.url+'\\n'+JSON.stringify(o.body);const a=async o=>{(!r.getUuid()||!r.getSecret())&&await r.createSecret();const i=o.headers||{},n=window.crypto.getRandomValues(new Uint8Array(16)),c=t(o),d=await r.createHash(c,n);i[\"X-ACCOUNT-ID\"]=r.getUuid(),i[\"X-R-KEY\"]=e(n),i[\"X-R-HASH\"]=d,o.headers=i};";
+        let offset = snippet.find("X-R-HASH").unwrap();
+        let found = chain::analyze(snippet, "X-R-HASH", offset).expect("chain");
+        let request = TraceRequest {
+            name: "x-r-hash".into(),
+            value: "2dac3ed3c0855d59f429ae754bd0a80e256c53cf309681acc30ca3a7c03ab774".into(),
+            session_id: None,
+            url: None,
+            method: None,
+            credentials: Credentials::Withheld,
+        };
+        let runtime = vec![
+            json!({"name": "x-r-key", "value": "AAECAwQFBgcICQoLDA0ODw=="}),
+            json!({"name": "x-account-id", "value": "11111111-2222-3333-4444-555555555555"}),
+        ];
+        let flow = simple_flow(&request, Some(&found), &runtime);
+        let text = flow.to_string();
+        let labels: Vec<&str> = flow["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["label"].as_str())
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.contains("sekret (ukryty)")),
+            "{labels:?}"
+        );
+        assert!(labels.contains(&"c") && labels.contains(&"n") && labels.contains(&"d"));
+        let edge_labels: Vec<&str> = flow["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["label"].as_str())
+            .collect();
+        assert!(
+            edge_labels.iter().any(|l| l.contains("hashowane")),
+            "{edge_labels:?}"
+        );
+        assert!(edge_labels.iter().any(|l| l.contains("generowane z")));
+        assert!(
+            edge_labels
+                .iter()
+                .any(|l| l.contains("kodowane jako base64")),
+            "{edge_labels:?}"
+        );
+        assert!(edge_labels
+            .iter()
+            .any(|l| l.contains("budowane z pól requestu")));
+        let recipe = flow["recipe"].as_str().unwrap();
+        assert!(
+            recipe.contains("HMAC-SHA-256") && recipe.contains("sekretu"),
+            "{recipe}"
+        );
+        // Secret value never present; secret node carries no value.
+        let secret = flow["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "secret")
+            .expect("secret node");
+        assert!(secret["value"].is_null());
+        assert!(
+            !text.contains("hmac-secret"),
+            "storage key name leaked into simple flow"
+        );
+        // Related header keeps its retained runtime value.
+        assert!(text.contains("AAECAwQFBgcICQoLDA0ODw=="));
     }
 }
