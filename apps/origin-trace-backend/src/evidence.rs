@@ -408,8 +408,7 @@ pub(crate) fn scan_named_artifacts(
     ids: &[&str],
     deadline: Option<std::time::Instant>,
 ) -> Result<std::collections::HashMap<String, Vec<Value>>> {
-    let mut found: std::collections::HashMap<String, Vec<Value>> =
-        std::collections::HashMap::new();
+    let mut found: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
     let file = match regular_file(&root.join("manifest.jsonl")) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

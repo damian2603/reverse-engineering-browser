@@ -178,8 +178,8 @@ pub fn read(
     // manifest already holds.
     let named = filter.artifact_ids();
     if !named.is_empty() {
-        let store_end = std::fs::metadata(root.join("manifest.jsonl"))
-            .map_or(0, |metadata| metadata.len());
+        let store_end =
+            std::fs::metadata(root.join("manifest.jsonl")).map_or(0, |metadata| metadata.len());
         if let Cursor::After(from) = cursor
             && from > 0
         {

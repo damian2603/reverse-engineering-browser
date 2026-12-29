@@ -157,11 +157,8 @@ pub fn find_many(root: &Path, ids: &[&str], deadline: Instant) -> Result<HashMap
     if !missing.is_empty() {
         // As `find`: what the index does not hold, the manifest scan
         // decides, so a lagging index never reads as absent.
-        let scanned = evidence::scan_named_artifacts(
-            root,
-            &missing,
-            Some(Instant::now() + LOOKUP_DEADLINE),
-        )?;
+        let scanned =
+            evidence::scan_named_artifacts(root, &missing, Some(Instant::now() + LOOKUP_DEADLINE))?;
         for (id, records) in scanned {
             if let [record] = records.as_slice() {
                 found.insert(id, record.clone());
