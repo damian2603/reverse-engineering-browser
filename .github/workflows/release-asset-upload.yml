@@ -1,0 +1,30 @@
+name: release-asset-upload-011
+on:
+  push:
+    branches: [release-upload-011]
+    paths: [.github/workflows/release-asset-upload.yml]
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Download ZIP from build VM tunnel
+        run: |
+          curl -fL --retry 3 --connect-timeout 30 -o reb-windows-0.1.1.zip "https://906fe98d8cfafa.app.lhr.life/0507bb74847faa954ef46513496fc27f/reb-windows-0.1.1.zip"
+          ls -l reb-windows-0.1.1.zip
+      - name: Verify SHA256
+        run: echo "e7464026646a4ecbc94c55d25a2dd11d61f0c1acb4dbe3a79c553e5a87bfff2e  reb-windows-0.1.1.zip" | sha256sum -c -
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/zip" \
+            --data-binary @reb-windows-0.1.1.zip \
+            "https://uploads.github.com/repos/damian2603/reverse-engineering-browser/releases/502503395/assets?name=reb-windows-0.1.1.zip")
+          echo "upload HTTP $code"
+          head -c 2000 resp.json; echo
+          test "$code" = "201"
