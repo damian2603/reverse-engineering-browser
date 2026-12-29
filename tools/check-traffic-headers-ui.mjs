@@ -274,5 +274,23 @@ assert.match(panel.textContent, /unknown rather than missing/);
 assert.doesNotMatch(panel.textContent, /No header record was retained/);
 api.renderTrafficHeaders(panel, {id: 'c', origin: 'live', method: 'GET', path: 'https://echo.test/a', status: 200, hostOnly: false, headerBlocks: []}, () => {});
 assert.match(panel.textContent, /No header record was retained/, 'A complete read may still state absence');
+// A block the receiver has not published yet is pending, not an error: it
+// shows a waiting state and re-reads itself when the retry timer fires.
+{
+  const late = block('request', 'network', 'x-late: yes\r\n');
+  blobs.delete(late.artifactId);
+  const lateRequest = {id: 'late', origin: 'live', method: 'GET', path: 'https://echo.test/late', status: 200,
+    hostOnly: false, headerBlocks: [late]};
+  const lateRender = () => api.renderTrafficHeaders(panel, lateRequest, lateRender);
+  lateRender();
+  await settle();
+  assert.match(panel.textContent, /Waiting for the retained block to reach the artifact store; retrying automatically/);
+  assert.doesNotMatch(panel.textContent, /Could not read the retained block/);
+  blobs.set(late.artifactId, 'x-late: yes\r\n');
+  await new Promise(resolve => setTimeout(resolve, 2300));
+  await settle();
+  assert.match(panel.textContent, /x-late/);
+  assert.match(panel.textContent, /yes/);
+}
 console.log('PASS Traffic Headers tab: hops newest first, provisional notice with why each hop lacks the sent headers, footer coverage counts, size and SHA-256 checked reads, raw and copy, ' +
   'text-only values, refusal, integrity and not-retained states, metadata-only and legacy rows (DOM model; not rendered QA)');

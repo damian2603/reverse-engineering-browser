@@ -833,11 +833,27 @@ impl App {
         let id = id.to_owned();
         // Wait for the index before taking a shared reader permit.
         let gate = self.artifact_lookup.clone().lock_owned().await;
-        self.blocking(move || {
-            let _gate = gate;
-            evidence::find_artifact(&root, &id)
-        })
-        .await
+        let found = self
+            .blocking(move || {
+                let _gate = gate;
+                evidence::find_artifact(&root, &id)
+            })
+            .await;
+        // A network record can be visible before the artifact receiver
+        // publishes the block it names. While capture is live that 404 is
+        // pending, not absent: the same read succeeds once the transfer
+        // is acknowledged, so name it for the UI's automatic retry.
+        if matches!(&found, Err(error) if error.status == 404)
+            && self.capture_view().state.broker_running()
+            && self.receiver_connected().await
+        {
+            return Err(Error::new(
+                404,
+                "Artifact not in the manifest yet: its acknowledgment is pending",
+            )
+            .with_code(Code::ArtifactPending));
+        }
+        found
     }
     /// The analyst actions take their request whole: a library replacement
     /// or a run's evidence snapshot moves into the work instead of being

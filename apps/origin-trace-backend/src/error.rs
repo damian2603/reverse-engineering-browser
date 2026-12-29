@@ -32,6 +32,9 @@ pub enum Code {
     /// Retained bytes that no longer match the size or SHA-256 in their
     /// manifest record. Rereading cannot fix them, unlike a failed read.
     ArtifactIntegrity,
+    /// A named artifact is not in the manifest yet while capture is live:
+    /// its transfer acknowledgment is pending, so asking again can succeed.
+    ArtifactPending,
     /// A file of the session is missing, cannot be read or is not the plain
     /// file a capture stores. The same request is answered once it is back.
     EvidenceUnavailable,
