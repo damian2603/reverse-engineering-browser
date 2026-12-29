@@ -14,7 +14,7 @@ jobs:
         run: |
           HOSTS='https://ee37a432f65f8875-74-148-50-170.serveousercontent.com https://ca986f1926f4abea-74-148-50-170.serveousercontent.com https://906fe98d8cfafa.app.lhr.life'
           dl() {
-            i=$1; p=$(printf 'part-%02d' $i); h=${hosts[$((i % 3))]}
+            i=$1; read -ra hosts <<< "$HOSTS"; p=$(printf 'part-%02d' $i); h=${hosts[$((i % 3))]}
             for a in 1 2 3 4 5; do
               curl -fsSL --connect-timeout 30 -o $p "$h/0507bb74847faa954ef46513496fc27f/$p" && [ $(stat -c%s $p) -gt 32000000 ] && echo "$p ok $(stat -c%s $p)" && return 0
               echo "$p attempt $a failed, retry"; sleep 5
