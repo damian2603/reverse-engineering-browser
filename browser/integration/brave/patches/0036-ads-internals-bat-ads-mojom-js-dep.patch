@@ -1,0 +1,17 @@
+diff --git a/components/brave_ads/browser/resources/BUILD.gn b/components/brave_ads/browser/resources/BUILD.gn
+--- a/components/brave_ads/browser/resources/BUILD.gn
++++ b/components/brave_ads/browser/resources/BUILD.gn
+@@ -15,5 +15,13 @@
+       ] ]
+ 
++  # browser_app_store.ts imports the generated bat_ads.mojom.m.js, so the
++  # JS bindings (and the mojo bindings module they import) must be
++  # generated before webpack runs; public_deps alone does not order them.
++  deps = [
++    "//brave/components/services/bat_ads/public/interfaces:interfaces_js",
++    "//mojo/public/js:bindings_module",
++  ]
++
+   public_deps = [
+     "//brave/components/services/bat_ads/public/interfaces",
+     "//mojo/public/mojom/base",
