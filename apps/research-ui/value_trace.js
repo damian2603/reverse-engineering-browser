@@ -257,6 +257,18 @@ function valueTraceControl(line, context) {
       if (!response.ok) throw new Error(answer?.error ?? `backend returned ${response.status}`);
       hookStatus.textContent = answer?.message ??
         `Hook uzbrojony dla ${line.name} na ${url.origin}; powtórz akcję/request, potem otwórz Trace value przy nowym requeście.`;
+      // The arm answer precedes injection; poll the real hook state so
+      // the operator sees active/inactive with its reason, not a claim.
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const stateResponse = await fetch('/api/runtime-capture',
+          {cache: 'no-store', signal: AbortSignal.timeout(10000)}).catch(() => null);
+        const state = await stateResponse?.json().catch(() => null);
+        if (!state?.message) break;
+        hookStatus.textContent =
+          `Runtime hook: ${state.hook_active ? 'aktywny' : 'nieaktywny'} — ${state.message}`;
+        if (state.hook_active) break;
+      }
     } catch (error) {
       hookStatus.textContent = `Hook nieuzbrojony: ${String(error?.message ?? error)}`;
     } finally {

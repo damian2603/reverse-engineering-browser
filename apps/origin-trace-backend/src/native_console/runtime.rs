@@ -111,13 +111,18 @@ impl Inner {
             .await
             .map_err(|error| format!("Runtime hook: listing failed: {}", error.message))?;
         let targets = listing["targets"].as_array().cloned().unwrap_or_default();
+        // The armed target names the *request* origin (often an API
+        // origin), while documents live on the page origin that ran the
+        // script producing the value. Matching documents against the
+        // request origin therefore injected nothing whenever the two
+        // differed, yet the status still claimed the hook was armed.
+        // Arming a target is the operator's explicit consent, so a
+        // targeted arm hooks every open http(s) document, like the
+        // automatic mode, and correlation prioritises the target.
         let target_origin = target.and_then(|t| t["origin"].as_str().map(str::to_owned));
-        let wanted = |origin: &str| {
-            automatic
-                || target_origin
-                    .as_deref()
-                    .is_some_and(|held| held.eq_ignore_ascii_case(origin))
-        };
+        let wanted = |_origin: &str| automatic || target.is_some();
+        let mut seen_origins: Vec<String> = Vec::new();
+        let mut evaluate_errors: Vec<String> = Vec::new();
         let sensitive = store.sensitive;
         let mut armed_now: Vec<String> = Vec::new();
         let mut injected_now = 0usize;
@@ -127,6 +132,9 @@ impl Inner {
             };
             if !origin.starts_with("http://") && !origin.starts_with("https://") {
                 continue;
+            }
+            if !seen_origins.iter().any(|held| held == origin) {
+                seen_origins.push(origin.to_owned());
             }
             if !wanted(origin) {
                 continue;
@@ -160,20 +168,16 @@ impl Inner {
                             .insert(origin.to_owned());
                         armed_now.push(origin.to_owned());
                     }
-                    Ok(answer) => {
-                        return Err(format!(
-                            "Runtime hook: document-start arm refused for {origin}: {}",
-                            answer["document_start"]["text"]
-                                .as_str()
-                                .unwrap_or("unknown")
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "Runtime hook: document-start arm failed for {origin}: {}",
-                            error.message
-                        ));
-                    }
+                    // A refused document-start arm must not block the
+                    // evaluate injection into the open document.
+                    Ok(answer) => evaluate_errors.push(format!(
+                        "document-start {origin}: {}",
+                        answer["document_start"]["text"]
+                            .as_str()
+                            .unwrap_or("refused")
+                    )),
+                    Err(error) => evaluate_errors
+                        .push(format!("document-start {origin}: {}", error.message)),
                 }
             }
             // Evaluate into the already-open document once per document id.
@@ -187,20 +191,48 @@ impl Inner {
                 if needs_inject {
                     let command = json!({"operation": "evaluate",
                         "source": evaluate_source(sensitive)});
-                    if session
+                    // Count an injection only when the page confirms the
+                    // hook ran; a transport-level Ok can still carry a
+                    // refused or failed evaluate.
+                    match session
                         .exchange(3, id, &serde_json::to_string(&command).unwrap())
                         .await
-                        .is_ok()
                     {
-                        self.runtime_loop
-                            .lock()
-                            .unwrap()
-                            .injected_targets
-                            .insert(id);
-                        injected_now += 1;
+                        Ok(answer)
+                            if answer["runtime"]["status"] == "ok"
+                                && answer["runtime"]["value"]["text"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains("reb-runtime-hook")) =>
+                        {
+                            self.runtime_loop
+                                .lock()
+                                .unwrap()
+                                .injected_targets
+                                .insert(id);
+                            injected_now += 1;
+                        }
+                        Ok(answer) => evaluate_errors.push(format!(
+                            "{origin}: {}",
+                            answer["runtime"]["value"]["text"]
+                                .as_str()
+                                .or_else(|| answer["text"].as_str())
+                                .unwrap_or("evaluate refused")
+                        )),
+                        Err(error) => {
+                            evaluate_errors.push(format!("{origin}: {}", error.message))
+                        }
                     }
                 }
-                // Drain the evaluate queue.
+                // Drain the evaluate queue of injected documents only.
+                if !self
+                    .runtime_loop
+                    .lock()
+                    .unwrap()
+                    .injected_targets
+                    .contains(&id)
+                {
+                    continue;
+                }
                 let command = json!({"operation": "evaluate", "source": DRAIN_SOURCE});
                 if let Ok(answer) = session
                     .exchange(3, id, &serde_json::to_string(&command).unwrap())
@@ -256,15 +288,37 @@ impl Inner {
             )
         };
         let _ = (armed_now, injected_now);
+        let active = !armed.is_empty() || injected > 0;
+        let message = if active && automatic {
+            "Runtime hook aktywny dla zaobserwowanych originów (document-start + wstrzyknięcie do otwartych dokumentów). Pierwszy request przed wstrzyknięciem mógł umknąć; powtórz akcję.".to_owned()
+        } else if active {
+            format!(
+                "Hook aktywny: wstrzyknięty do {injected} dokumentu(ów), document-start dla {} originu(ów); powtórz akcję/request, a Trace value pokaże runtime przepływ.",
+                armed.len()
+            )
+        } else if seen_origins.is_empty() {
+            "Hook uzbrojony, ale nieaktywny: binding nie widzi żadnego otwartego dokumentu http(s). Otwórz testowaną stronę w Brave sesji i powtórz akcję.".to_owned()
+        } else if !evaluate_errors.is_empty() {
+            format!(
+                "Hook uzbrojony, ale nieaktywny: wstrzyknięcie evaluate nie powiodło się ({}) i document-start nie jest uzbrojony (obsługiwany: {}, dozwolony: {}). Powtórz akcję po przeładowaniu strony; jeśli dalej nieaktywny, wklej początkowy output sesji.",
+                evaluate_errors.join("; "),
+                session.document_start,
+                self.live_document_start_permitted
+            )
+        } else {
+            format!(
+                "Hook uzbrojony, ale jeszcze nieaktywny: widziane originy dokumentów: {}; origin requestu celu: {}. Powtórz akcję/request.",
+                seen_origins.join(", "),
+                target_origin.as_deref().unwrap_or("brak")
+            )
+        };
         store.set_state(json!({
-            "hook_active": !armed.is_empty() || injected > 0,
+            "hook_active": active,
             "armed_origins": armed,
             "injected_documents": injected,
-            "message": if automatic {
-                "Runtime hook aktywny dla zaobserwowanych originów (document-start + wstrzyknięcie do otwartych dokumentów). Pierwszy request przed wstrzyknięciem mógł umknąć; powtórz akcję."
-            } else {
-                "Hook uzbrojony dla wybranego celu; powtórz akcję/request, a Trace value pokaże runtime przepływ."
-            },
+            "seen_origins": seen_origins,
+            "target_origin": target_origin,
+            "message": message,
         }));
         Ok(())
     }
