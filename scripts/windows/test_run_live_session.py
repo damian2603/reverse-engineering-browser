@@ -119,6 +119,17 @@ class PathsAndCommandsTest(unittest.TestCase):
         self.assertNotIn("--session-request-content", off)
         self.assertEqual(backend[backend.index("--broker-pid") + 1], "7")
         self.assertEqual(backend[backend.index("--launcher-pid") + 1], "8")
+        # No receiver named: the flag stays out, so the backend cannot
+        # claim a receiver this session never started.
+        self.assertNotIn("--artifact-receiver-pid", backend)
+        with_receiver = launcher.backend_command(
+            self.binaries, self.paths, self.options,
+            broker_pid=7, launcher_pid=8, artifact_receiver_pid=9,
+        )
+        self.assertEqual(
+            with_receiver[with_receiver.index("--artifact-receiver-pid") + 1],
+            "9",
+        )
 
     def test_options_validation(self):
         with self.assertRaises(launcher.LauncherError):

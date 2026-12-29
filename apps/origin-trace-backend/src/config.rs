@@ -168,6 +168,14 @@ pub struct Options {
     pub broker_pid: Option<i32>,
     #[arg(long)]
     pub artifact_socket: Option<PathBuf>,
+    /// PID of the live session's artifact receiver. The launcher starts the
+    /// receiver before this backend and names it here so liveness is the
+    /// process itself (identity pinned by start time at backend startup),
+    /// not the socket path: on Windows the endpoint is a named pipe and
+    /// leaves no file to stat, so a path check reported every live Windows
+    /// session's receiver as disconnected.
+    #[arg(long, requires = "artifact_socket")]
+    pub artifact_receiver_pid: Option<i32>,
     /// Live native capture session for artifact provenance.
     #[arg(long)]
     pub capture_session_id: Option<u64>,

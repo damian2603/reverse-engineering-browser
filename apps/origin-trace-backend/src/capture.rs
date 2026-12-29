@@ -84,7 +84,7 @@ pub struct Capture {
     socket: Option<PathBuf>,
     /// The broker's lifetime lock beside the event store.
     guard: PathBuf,
-    broker: Option<Broker>,
+    broker: Option<ProcessIdentity>,
     state: Mutex<State>,
 }
 impl Capture {
@@ -94,7 +94,10 @@ impl Capture {
         Self {
             socket: options.socket.clone(),
             guard: guard.into(),
-            broker: options.broker_pid.filter(|pid| *pid > 0).map(Broker::new),
+            broker: options
+                .broker_pid
+                .filter(|pid| *pid > 0)
+                .map(ProcessIdentity::new),
             state: Mutex::new(if options.capture_mode() == CaptureMode::Live {
                 State::Running
             } else {
@@ -223,21 +226,22 @@ fn is_socket(path: &Path) -> bool {
     }
 }
 
-/// The broker PID and its process start time, read when this backend starts.
-/// The launcher starts the broker first, so a later start time at the same
-/// PID is a different process.
-struct Broker {
+/// A launcher-started helper's PID and its process start time, read when
+/// this backend starts. The launcher starts the broker and the artifact
+/// receiver first, so a later start time at the same PID is a different
+/// process, and a dead helper never confirms.
+pub(crate) struct ProcessIdentity {
     pid: i32,
     started: Option<(u64, u64)>,
 }
-impl Broker {
-    fn new(pid: i32) -> Self {
+impl ProcessIdentity {
+    pub(crate) fn new(pid: i32) -> Self {
         Self {
             pid,
             started: start_time(pid),
         }
     }
-    fn confirmed(&self) -> bool {
+    pub(crate) fn confirmed(&self) -> bool {
         self.started.is_some() && start_time(self.pid) == self.started
     }
 }
@@ -331,6 +335,18 @@ mod tests {
         assert!(super::start_time(own).is_some());
         assert_eq!(super::start_time(own), super::start_time(own));
         assert!(super::start_time(i32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_named_process_confirms_only_while_it_is_the_same_process() {
+        // The receiver-liveness regression: a live helper named by the
+        // launcher confirms, a pid that was never alive does not, so a
+        // dead receiver cannot read as connected (and a live one cannot
+        // read as offline merely because its endpoint is a named pipe).
+        let own = super::ProcessIdentity::new(std::process::id() as i32);
+        assert!(own.confirmed());
+        let gone = super::ProcessIdentity::new(i32::MAX);
+        assert!(!gone.confirmed());
     }
 
     #[test]

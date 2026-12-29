@@ -656,6 +656,7 @@ def backend_command(
     *,
     broker_pid: int,
     launcher_pid: int,
+    artifact_receiver_pid: int | None = None,
 ) -> list[str]:
     command = [
         str(binaries.backend),
@@ -672,6 +673,14 @@ def backend_command(
         "--capture-session-id", str(paths.session_id),
         "--broker-pid", str(broker_pid),
         "--launcher-pid", str(launcher_pid),
+    ]
+    if artifact_receiver_pid is not None:
+        # The backend pins this process's identity at startup to report
+        # the receiver connected; the named-pipe endpoint leaves no file
+        # for it to stat, so without the pid every live Windows session
+        # read as "Artifacts offline".
+        command += ["--artifact-receiver-pid", str(artifact_receiver_pid)]
+    command += [
         "--native-console-live-directory", str(paths.native_console_dir),
     ]
     # The backend serves the Origin Trace UI from research-ui assets.
@@ -3333,12 +3342,14 @@ def launch(
         ):
             raise LauncherError("broker did not create a valid token file")
 
+        artifact_receiver_pid = None
         if options.category_mask & (512 | 1024):
             receiver = session.start(
                 "artifact-receiver",
                 artifact_receiver_command(binaries, paths, options),
             )
             session.wait_listening(receiver)
+            artifact_receiver_pid = receiver.process.pid
 
         if options.recording_mode != "off":
             create_user_only_directory(paths.recording_dir)
@@ -3373,6 +3384,7 @@ def launch(
                 options,
                 broker_pid=broker.process.pid,
                 launcher_pid=os.getpid(),
+                artifact_receiver_pid=artifact_receiver_pid,
             ),
         )
         deadline = time.monotonic() + 30.0
