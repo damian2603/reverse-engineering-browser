@@ -182,6 +182,112 @@ class UserOnlyDirectoryTest(unittest.TestCase):
         self.assertIsNone(launcher.elevation_refusal(3))
 
 
+class Win32HandlePrototypeTest(unittest.TestCase):
+    def test_handle_prototypes_are_pointer_sized(self):
+        # Regression: _process_token_information called
+        # OpenProcessToken(GetCurrentProcess(), ...) with no ctypes
+        # prototypes. GetCurrentProcess returns the pseudo-handle
+        # (HANDLE)-1; ctypes' default C-int return truncated it, the
+        # value reached OpenProcessToken as 0x00000000FFFFFFFF, and
+        # every Windows session died at startup with
+        # "OpenProcessToken failed: 6" (ERROR_INVALID_HANDLE), admin
+        # or not. The prototypes must declare pointer-sized handles.
+        import ctypes
+        from ctypes import wintypes
+
+        def fake_dll(names):
+            return types.SimpleNamespace(**{
+                name: types.SimpleNamespace(argtypes=None, restype=None)
+                for name in names})
+
+        kernel32 = fake_dll([
+            "GetCurrentProcess", "OpenProcess", "GetProcessTimes",
+            "CloseHandle", "LocalFree", "CreateDirectoryW",
+            "CreateJobObjectW", "SetInformationJobObject",
+            "AssignProcessToJobObject", "OpenEventW", "SetEvent"])
+        advapi32 = fake_dll([
+            "OpenProcessToken", "GetTokenInformation",
+            "ConvertSidToStringSidW",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW"])
+        launcher._declare_win32_handle_prototypes(kernel32, advapi32)
+
+        self.assertEqual(kernel32.GetCurrentProcess.argtypes, [])
+        self.assertIs(kernel32.GetCurrentProcess.restype, ctypes.c_void_p)
+        self.assertIs(advapi32.OpenProcessToken.argtypes[0],
+                      ctypes.c_void_p)
+        self.assertIs(advapi32.OpenProcessToken.argtypes[1],
+                      wintypes.DWORD)
+        self.assertIs(advapi32.OpenProcessToken.restype, wintypes.BOOL)
+        for name in ("OpenProcess", "CreateJobObjectW", "OpenEventW",
+                     "LocalFree"):
+            self.assertIs(getattr(kernel32, name).restype,
+                          ctypes.c_void_p, name)
+        for dll in (kernel32, advapi32):
+            for func in vars(dll).values():
+                self.assertIsNotNone(func.argtypes)
+                self.assertIsNotNone(func.restype)
+
+
+class TokenUserSidTest(unittest.TestCase):
+    """Regression: current_user_sid copied the TokenUser buffer to
+    bytes, dropped the ctypes buffer, then handed the SID pointer
+    stored in the copy -- an address inside the freed buffer -- to
+    ConvertSidToStringSidW. Windows answered ERROR_INVALID_SID
+    (1337) and every session died at startup once OpenProcessToken
+    itself was fixed. The SID must be parsed out of the copy via
+    the pointer's offset from the original buffer address."""
+
+    @staticmethod
+    def token_user(pointer_size, buffer_address, sid_offset=None):
+        # SID S-1-5-21-100-200-300-1001: revision 1, 5 sub-authorities,
+        # authority 5, then little-endian DWORDs.
+        sid = bytes([1, 5]) + (5).to_bytes(6, "big") + b"".join(
+            value.to_bytes(4, "little")
+            for value in (21, 100, 200, 300, 1001))
+        # SID_AND_ATTRIBUTES: SID pointer, then DWORD attributes,
+        # padded to pointer alignment; the SID follows the struct.
+        struct_size = pointer_size + 4
+        struct_size += -struct_size % pointer_size
+        if sid_offset is None:
+            sid_offset = struct_size
+        raw = bytearray(max(struct_size, sid_offset) + len(sid))
+        raw[:pointer_size] = (buffer_address + sid_offset).to_bytes(
+            pointer_size, "little")
+        raw[sid_offset:sid_offset + len(sid)] = sid
+        return bytes(raw)
+
+    def test_sid_parsed_from_copied_buffer_64_bit(self):
+        raw = self.token_user(8, 0x000001F2_34560000)
+        self.assertEqual(
+            launcher.sid_string_from_token_user(
+                raw, 0x000001F2_34560000, 8),
+            "S-1-5-21-100-200-300-1001")
+
+    def test_sid_parsed_from_copied_buffer_32_bit(self):
+        raw = self.token_user(4, 0x00AB0000)
+        self.assertEqual(
+            launcher.sid_string_from_token_user(raw, 0x00AB0000, 4),
+            "S-1-5-21-100-200-300-1001")
+
+    def test_sid_at_nonstandard_offset(self):
+        # The offset comes from the stored pointer, not from an
+        # assumed struct size, so padding differences cannot break it.
+        raw = self.token_user(8, 0x100000000, sid_offset=40)
+        self.assertEqual(
+            launcher.sid_string_from_token_user(raw, 0x100000000, 8),
+            "S-1-5-21-100-200-300-1001")
+
+    def test_pointer_outside_buffer_refused(self):
+        raw = self.token_user(8, 0x100000000)
+        with self.assertRaises(launcher.LauncherError):
+            launcher.sid_string_from_token_user(raw, 0x200000000, 8)
+
+    def test_truncated_sid_refused(self):
+        raw = self.token_user(8, 0x100000000)[:-4]
+        with self.assertRaises(launcher.LauncherError):
+            launcher.sid_string_from_token_user(raw, 0x100000000, 8)
+
+
 class TokenTest(unittest.TestCase):
     def test_token_shape(self):
         token = launcher.generate_token_hex()
