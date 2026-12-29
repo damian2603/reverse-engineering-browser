@@ -415,6 +415,75 @@ fn hash_hypotheses(value: &str, candidates: &[(String, String)]) -> Value {
     json!({"checked": true, "candidates_checked": seen.len(), "hits": hits})
 }
 
+/// One chain node as JSON, recursively: co (what), z czego (inputs),
+/// jak (operation), evidence snippet/location and expandable children.
+fn chain_step_json(step: &chain::ChainStep) -> Value {
+    json!({
+        "title": step.title,
+        "detail": step.detail,
+        "confidence": step.confidence,
+        "expression": step.expression,
+        "what": step.what,
+        "inputs": step.inputs,
+        "operation": step.operation,
+        "snippet": step.snippet,
+        "location": step.location,
+        "children": step.children.iter().map(chain_step_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Header lines of one retained header block, name -> value.
+fn header_block_values(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            if !name.is_empty()
+                && name.len() <= 80
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                out.push((name.to_owned(), value.trim().to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "cookie",
+        "authorization",
+        "password",
+        "passwd",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Decoded byte length when a value is hex or base64/base64url.
+fn decoded_len(value: &str) -> Option<(usize, &'static str)> {
+    if value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(raw) = hex::decode(value) {
+            return Some((raw.len(), "hex"));
+        }
+    }
+    if let Ok(raw) = BASE64.decode(value) {
+        return Some((raw.len(), "base64"));
+    }
+    let padded = format!(
+        "{}{}",
+        value.trim_end_matches('='),
+        "=".repeat((4 - value.trim_end_matches('=').len() % 4) % 4)
+    );
+    if let Ok(raw) = BASE64URL.decode(padded) {
+        return Some((raw.len(), "base64url"));
+    }
+    None
+}
+
 /// Builds the timeline document. `stack` and `signals` are the already-read
 /// request-stack and signal-profile documents when the caller could name
 /// the request; `stack_note`/`signals_note` say plainly why not otherwise.
@@ -566,13 +635,71 @@ pub fn build(
                 .map(|(name, expr)| json!({"name": name, "expression": expr}))
                 .collect::<Vec<_>>(),
             "debug_labels": found.debug_labels,
-            "steps": found.steps.iter().map(|step| json!({
-                "title": step.title,
-                "detail": step.detail,
-                "confidence": step.confidence,
-                "expression": step.expression,
-            })).collect::<Vec<_>>(),
+            "steps": found.steps.iter().map(chain_step_json).collect::<Vec<_>>(),
         }));
+    }
+
+    // Runtime evidence from the same retained header block(s) that
+    // carried the traced value: related header values, lengths and
+    // encodings. Secret-like headers are never shown.
+    let mut runtime_headers: Vec<Value> = Vec::new();
+    {
+        let related_names: Vec<String> = chains
+            .iter()
+            .filter_map(|c| c["related_headers"].as_array())
+            .flatten()
+            .filter_map(|h| h["name"].as_str().map(str::to_owned))
+            .collect();
+        let mut block_ids: Vec<String> = Vec::new();
+        for step in &occurrence_steps {
+            if let Some(matches) = step["matches"].as_array() {
+                for found in matches {
+                    if found["kind"].as_str() == Some("request_headers") {
+                        if let Some(id) = found["artifact_id"].as_str() {
+                            if !block_ids.iter().any(|held| held == id) {
+                                block_ids.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen_names: Vec<String> = Vec::new();
+        for id in block_ids.iter().take(3) {
+            let Ok(record) =
+                crate::artifact_lookup::find(root, id, Instant::now() + Duration::from_secs(10))
+            else {
+                continue;
+            };
+            let Ok(bytes) = crate::evidence::read(root, &record) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for (name, value) in header_block_values(&text) {
+                let wanted = name.eq_ignore_ascii_case(&request.name)
+                    || related_names
+                        .iter()
+                        .any(|held| held.eq_ignore_ascii_case(&name));
+                if !wanted || sensitive_header(&name) {
+                    continue;
+                }
+                if seen_names
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                seen_names.push(name.clone());
+                let decoded = decoded_len(&value);
+                runtime_headers.push(json!({
+                    "name": name,
+                    "value": value,
+                    "length": value.len(),
+                    "decoded_bytes": decoded.map(|(len, _)| len),
+                    "encoding": decoded.map(|(_, kind)| kind),
+                }));
+            }
+        }
     }
 
     let hashes = hash_hypotheses(&request.value, &candidates);
@@ -600,6 +727,21 @@ pub fn build(
         "url": request.url,
         "method": request.method,
     })];
+    if !runtime_headers.is_empty() {
+        let hash_note =
+            if request.value.len() == 64 && request.value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                " Wartość ma 64 znaki hex, czyli 32 bajty — rozmiar wyjścia SHA-256/HMAC-SHA-256."
+            } else {
+                ""
+            };
+        steps.push(json!({
+            "kind": "runtime_evidence",
+            "confidence": "proven",
+            "title": "Dowody z tego requestu: powiązane headery i kodowania".to_owned(),
+            "detail": format!("Wartości z tego samego zachowanego bloku headerów, z długościami i rozpoznanym kodowaniem. Headery wyglądające na sekret/token/cookie są pomijane, a sama wartość sekretu nigdy nie jest pokazywana.{hash_note}"),
+            "headers": runtime_headers,
+        }));
+    }
     steps.extend(occurrence_steps);
     steps.push(json!({
         "kind": "hash_hypotheses",
@@ -656,7 +798,7 @@ pub fn build(
     }));
 
     let verdict = format!(
-        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.5 follows the assignment chain in retained source automatically; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
+        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.6 expands the assignment chain into what/from-what/how sub-steps with definition snippets and runtime header evidence; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
         if chain_summaries.is_empty() {
             String::new()
         } else {

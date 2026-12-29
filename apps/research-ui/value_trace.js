@@ -50,6 +50,52 @@ function valueTraceMatchLine(match) {
   return `${where}: ${snippet}${rhs}`;
 }
 
+
+// One chain node as an expandable card: co (what), z czego (inputs),
+// jak (operation), evidence snippet/location, then child sub-steps.
+function valueTraceChainNode(link, depth) {
+  const label = VALUE_TRACE_LABELS[link.confidence] ?? 'Guess';
+  const card = valueTraceNode('details', 'value-trace-node');
+  if (depth < 2) card.open = true;
+  const head = valueTraceNode('summary', 'value-trace-node-head');
+  head.append(
+    valueTraceNode('span', `value-trace-badge value-trace-${link.confidence ?? 'guess'}`, label),
+    valueTraceNode('span', 'value-trace-step-title', String(link.title ?? '')));
+  card.append(head);
+  const body = valueTraceNode('div', 'value-trace-node-body');
+  const rows = [
+    ['Co', link.what],
+    ['Z czego', Array.isArray(link.inputs) && link.inputs.length ? link.inputs.join('  +  ') : null],
+    ['Jak', link.operation],
+    ['Gdzie w kodzie', link.location],
+  ];
+  for (const [name, value] of rows) {
+    if (!value) continue;
+    const row = valueTraceNode('p', 'value-trace-node-row');
+    row.append(valueTraceNode('strong', '', `${name}: `), document.createTextNode(String(value)));
+    body.append(row);
+  }
+  if (link.detail) body.append(valueTraceNode('p', 'value-trace-step-detail', String(link.detail)));
+  if (link.snippet) {
+    const pre = valueTraceNode('pre', 'value-trace-snippet', String(link.snippet));
+    body.append(valueTraceNode('p', 'value-trace-node-row', 'Dowód (kod):'), pre);
+  } else if (link.expression) {
+    body.append(valueTraceNode('pre', 'value-trace-snippet', String(link.expression)));
+  }
+  const children = Array.isArray(link.children) ? link.children : [];
+  if (children.length) {
+    const list = valueTraceNode('ol', 'value-trace-children');
+    for (const child of children) {
+      const item = valueTraceNode('li', '');
+      item.append(valueTraceChainNode(child, depth + 1));
+      list.append(item);
+    }
+    body.append(list);
+  }
+  card.append(body);
+  return card;
+}
+
 function valueTraceRender(panel, document_) {
   panel.replaceChildren();
   if (!document_ || document_.format !== 'reb-value-trace-v1' || !Array.isArray(document_.steps)) {
@@ -85,14 +131,24 @@ function valueTraceRender(panel, document_) {
     if (step.kind === 'source_chain' && Array.isArray(step.chains)) {
       for (const chain of step.chains) {
         item.append(valueTraceNode('p', 'value-trace-step-detail', String(chain.summary ?? '')));
-        const chainList = valueTraceNode('ol', 'value-trace-matches');
+        const chainList = valueTraceNode('ol', 'value-trace-children');
         for (const link of Array.isArray(chain.steps) ? chain.steps : []) {
-          const label = VALUE_TRACE_LABELS[link.confidence] ?? 'Guess';
-          chainList.append(valueTraceNode('li', '',
-            `[${label}] ${link.title ?? ''} — ${link.detail ?? ''}`));
+          const entry = valueTraceNode('li', '');
+          entry.append(valueTraceChainNode(link, 0));
+          chainList.append(entry);
         }
         item.append(chainList);
       }
+    }
+    if (step.kind === 'runtime_evidence' && Array.isArray(step.headers)) {
+      const hits = valueTraceNode('ul', 'value-trace-matches');
+      for (const header of step.headers) {
+        const decoded = header.decoded_bytes !== null && header.decoded_bytes !== undefined
+          ? ` = ${header.decoded_bytes} bajtów (${header.encoding})` : '';
+        hits.append(valueTraceNode('li', '',
+          `${header.name}: ${header.value} (${header.length} znaków${decoded})`));
+      }
+      item.append(hits);
     }
     if (step.kind === 'initiator_stack' && step.stack) {
       const frames = Array.isArray(step.stack.frames) ? step.stack.frames : [];
@@ -144,5 +200,5 @@ function valueTraceControl(line, context) {
 }
 
 if (typeof module === 'object' && module?.exports) {
-  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, VALUE_TRACE_LABELS};
+  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, valueTraceChainNode, VALUE_TRACE_LABELS};
 }

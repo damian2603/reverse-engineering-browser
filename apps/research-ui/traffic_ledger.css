@@ -272,6 +272,12 @@
       .value-trace-step-title { font-weight: 600; }
       .value-trace-step-detail, .value-trace-status, .value-trace-error { margin: 2px 0; color: var(--muted); }
       .value-trace-matches { margin: 2px 0; padding-left: 16px; font: 11px/1.5 var(--mono); }
+      .value-trace-children { margin: 4px 0 4px 8px; padding-left: 14px; border-left: 2px solid var(--line); }
+      .value-trace-node { margin: 4px 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; }
+      .value-trace-node-head { cursor: pointer; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+      .value-trace-node-body { margin: 4px 0 2px 12px; }
+      .value-trace-node-row { margin: 2px 0; }
+      .value-trace-snippet { margin: 2px 0; padding: 6px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
       .traffic-headers-raw { max-height: 320px; margin: 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
       .traffic-headers-raw:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
       .traffic-cookie-filter { display: flex; align-items: center; gap: 6px; margin: 6px 0; font: 12px var(--sans); }
