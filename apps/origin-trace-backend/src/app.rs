@@ -77,7 +77,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
-const UI_ASSETS: [&str; 195] = [
+const UI_ASSETS: [&str; 196] = [
     "index.html",
     "block_graph.css",
     "block_graph.js",
@@ -198,6 +198,7 @@ const UI_ASSETS: [&str; 195] = [
     "traffic_message_list.js",
     "traffic_messages.css",
     "traffic_headers.js",
+    "value_trace.js",
     "traffic_cookies.js",
     "traffic_payload_model.js",
     "traffic_payload.js",
@@ -737,6 +738,7 @@ impl App {
             "/api/analysis/vm/host-links" => return self.host_links_route(q, headers).await,
             "/api/analysis/vm/opcodes" => return self.opcode_workspace_route(q, headers).await,
             "/api/artifacts/search" => self.artifact_search_route(q).await?,
+            "/api/value-trace" => self.value_trace_route(q).await?,
             _ if path.starts_with("/api/artifacts/") && path.ends_with("/text") => {
                 self.artifact_text_route(path, q).await?
             }

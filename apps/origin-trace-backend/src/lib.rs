@@ -72,6 +72,7 @@ mod source_format_doc;
 mod source_format_js;
 mod store_scan;
 mod validation;
+mod value_trace;
 pub mod vm;
 mod vm_byte_coverage;
 mod vm_bytecode;

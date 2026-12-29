@@ -87,7 +87,7 @@ async function trafficLoadHeaderBlock(block, key, rerender) {
   rerender?.();
 }
 
-function trafficHeaderSection(id, title, {count = null, note = '', view = null} = {}) {
+function trafficHeaderSection(id, title, {count = null, note = '', view = null, traceContext = null} = {}) {
   const saved = trafficHeaderSections.get(id) ?? {open: true, raw: false};
   const details = trafficNode('details', 'traffic-headers-section');
   details.open = saved.open;
@@ -125,7 +125,7 @@ function trafficHeaderSection(id, title, {count = null, note = '', view = null} 
       body.replaceChildren(pre);
       return;
     }
-    body.replaceChildren(...view.lines.map(line => {
+    body.replaceChildren(...view.lines.flatMap(line => {
       const row = trafficNode('div', 'traffic-header-row');
       const copy = trafficNode('button', 'traffic-header-copy', 'Copy');
       copy.type = 'button';
@@ -133,7 +133,10 @@ function trafficHeaderSection(id, title, {count = null, note = '', view = null} 
       copy.addEventListener('click', () => trafficCopyText(line.value, status));
       row.append(trafficNode('span', 'traffic-header-name', line.name),
         trafficNode('span', 'traffic-header-value', line.value), copy);
-      return row;
+      if (typeof valueTraceControl !== 'function') return [row];
+      const trace = valueTraceControl(line, traceContext);
+      row.append(trace.button);
+      return [row, trace.panel];
     }));
   };
   raw.addEventListener('click', () => {
@@ -147,12 +150,13 @@ function trafficHeaderSection(id, title, {count = null, note = '', view = null} 
   return details;
 }
 
-function trafficHeaderBlockSection(id, title, block, rerender, extraNote = '') {
+function trafficHeaderBlockSection(id, title, block, rerender, extraNote = '', request = null) {
   const view = trafficHeaderView(block, rerender);
   const notes = [extraNote, trafficHeaderStateNotes[block.state] ?? '',
     block.state === 'captured_shared' ? 'Identical to an earlier block of this session, retained once.' : '']
     .filter(Boolean).join(' ');
-  const section = trafficHeaderSection(id, title, {count: block.headerCount, note: notes, view});
+  const traceContext = typeof valueTraceContext === 'function' ? valueTraceContext(request, block) : null;
+  const section = trafficHeaderSection(id, title, {count: block.headerCount, note: notes, view, traceContext});
   section.dataset.state = block.state;
   section.dataset.source = block.source;
   return {section, key: `${id}|${block.sequenceNumber}|${view?.status ?? block.state}`};
@@ -205,7 +209,7 @@ function renderTrafficHeaders(container, request, rerender, targetView = null) {
     // Newest first, below the last one.
     const earlier = (kind, blocks) => blocks.forEach((block, index) =>
       parts.push(trafficHeaderBlockSection(`${kind}-${hop.hop}-earlier-${blocks.length - index}`,
-        `Earlier ${kind} headers${suffix}${kind === 'response' && block.statusCode ? ` (${block.statusCode})` : ''}`, block, rerender)));
+        `Earlier ${kind} headers${suffix}${kind === 'response' && block.statusCode ? ` (${block.statusCode})` : ''}`, block, rerender, '', request)));
     // What the network stack received; else the copy that reached the browser.
     // A request sent twice, such as for a sign-in, has a block for each time.
     const received = hop.response.filter(block => block.source === 'network').reverse();
@@ -213,10 +217,10 @@ function renderTrafficHeaders(container, request, rerender, targetView = null) {
     if (response) {
       parts.push(trafficHeaderBlockSection(`response-${hop.hop}`,
         `Response headers${suffix}${response.statusCode ? ` (${response.statusCode})` : ''}`, response, rerender,
-        received.length ? '' : 'Headers as they reached the browser, without Set-Cookie, Set-Cookie2 and Clear-Site-Data, which Chromium removes first.'));
+        received.length ? '' : 'Headers as they reached the browser, without Set-Cookie, Set-Cookie2 and Clear-Site-Data, which Chromium removes first.', request));
     }
     hop.response.filter(block => block.source === 'early_hints').forEach((block, index) =>
-      parts.push(trafficHeaderBlockSection(`hints-${hop.hop}-${index}`, `Early hints${suffix} (103)`, block, rerender)));
+      parts.push(trafficHeaderBlockSection(`hints-${hop.hop}-${index}`, `Early hints${suffix} (103)`, block, rerender, '', request)));
     earlier('response', received.slice(1));
     const [sent, ...before] = hop.request.filter(block => block.source === 'network').reverse();
     const provisional = hop.request.find(block => block.source === 'browser');
@@ -227,7 +231,7 @@ function renderTrafficHeaders(container, request, rerender, targetView = null) {
         trafficMissingReason(finals.life, hop.hop === finals.last, finals.laterReported(hop.hop)), finals.dropped) : null;
       parts.push(trafficHeaderBlockSection(`request-${hop.hop}`, `Request headers${suffix}`, shown, rerender,
         sent ? '' : `Provisional headers are shown: the network stack did not report what it sent, such as Cookie and Host. ${
-          reason ? TRAFFIC_MISSING_REASONS[reason] : ''}`.trim()));
+          reason ? TRAFFIC_MISSING_REASONS[reason] : ''}`.trim(), request));
     }
     earlier('request', before);
   }

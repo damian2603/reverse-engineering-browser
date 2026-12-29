@@ -517,6 +517,105 @@ impl App {
         };
         etag_json(value, headers, etag)
     }
+
+    /// Trace value (stage 1): the timeline of proven, correlated and
+    /// guessed steps for one header or payload value, from retained
+    /// evidence only. The request stack and signal profile join when the
+    /// caller names the request; each says plainly why it is absent
+    /// otherwise, and neither absence fails the trace.
+    pub(super) async fn value_trace_route(&self, q: Query) -> Result<Value> {
+        q.only(
+            &[
+                "name",
+                "value",
+                "session_id",
+                "request_id",
+                "process_id",
+                "root_sequence_number",
+                "url",
+                "method",
+                "credential_values",
+            ],
+            &[],
+        )?;
+        let request = crate::value_trace::TraceRequest {
+            name: q.required("name")?.to_owned(),
+            value: q.required("value")?.to_owned(),
+            session_id: q.one("session_id")?.map(str::to_owned),
+            url: q.one("url")?.map(str::to_owned),
+            method: q.one("method")?.map(str::to_owned),
+            credentials: q.credentials()?,
+        };
+        request.validate()?;
+        let session = match q.one("session_id")? {
+            Some(_) => Some(q.number("session_id", None, 64, true)?),
+            None => None,
+        };
+        let request_id = match q.one("request_id")? {
+            Some(_) => Some(q.number("request_id", None, 64, true)?),
+            None => None,
+        };
+        let process_id = match q.one("process_id")? {
+            Some(_) => Some(q.number("process_id", None, 32, true)?),
+            None => None,
+        };
+        let root_sequence = q.one("root_sequence_number")?.map(str::to_owned);
+        if root_sequence.is_some() {
+            q.number("root_sequence_number", None, 64, true)?;
+        }
+        let (store, artifacts, requests, indexes) = (
+            self.options.store.clone(),
+            self.options.artifacts.clone(),
+            self.requests.clone(),
+            self.indexes.clone(),
+        );
+        let root = self.options.artifacts.clone();
+        self.cancellable(move |cancelled| {
+            let (stack, stack_note) = match (request_id, process_id) {
+                (Some(request_id), Some(process_id)) => {
+                    match crate::request_stack::document(
+                        &store,
+                        &artifacts,
+                        &requests,
+                        session,
+                        process_id,
+                        request_id,
+                    ) {
+                        Ok(document) => (Some(document), ""),
+                        Err(_) => (
+                            None,
+                            "The request stack could not be read for this request. Enable request stacks for the next session (on by default with category mask 4095 in the current launcher) and repeat the action.",
+                        ),
+                    }
+                }
+                _ => (
+                    None,
+                    "No stack was asked for, because the request identity is unknown here. Enable request stacks for the next session (on by default with category mask 4095 in the current launcher) and repeat the action.",
+                ),
+            };
+            let (signals, signals_note) = match (&request.session_id, request_id, process_id, &root_sequence) {
+                (Some(session_id), Some(request_id), Some(process_id), Some(sequence)) => {
+                    let key = crate::event_index::ProfileKey {
+                        session: session_id,
+                        request: &request_id.to_string(),
+                        process: process_id,
+                        sequence,
+                    };
+                    match indexes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .signal_profile(&key, std::time::Instant::now() + SIGNAL_PROFILE_FOLD)
+                    {
+                        Ok(Some(profile)) => (Some(profile), ""),
+                        _ => (None, "No signal profile matches this request, so fingerprint correlation is unavailable for it."),
+                    }
+                }
+                _ => (None, "No signal profile was asked for, because the request root event is unknown here."),
+            };
+            crate::value_trace::build(&root, &request, stack, stack_note, signals, signals_note, cancelled)
+        })
+        .await
+    }
     /// One of the places exports and maps share, or a refusal.
     pub(super) fn export_place_now(&self) -> Result<OwnedSemaphorePermit> {
         let place = self.exports.clone().try_acquire_owned();

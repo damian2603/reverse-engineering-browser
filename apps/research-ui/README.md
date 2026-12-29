@@ -2265,7 +2265,7 @@ policy), then response and request headers per redirect hop, newest first.
 Response headers are what the network stack received; a hop it did not report
 shows the browser's copy, which says that Chromium removed its `Set-Cookie`,
 `Set-Cookie2` and `Clear-Site-Data`. Each section collapses and has **Raw**
-and **Copy all**; each header has **Copy**. A request sent twice, as for a
+and **Copy all**; each header has **Copy** and **Trace value**, which opens a step-by-step timeline (`GET /api/value-trace`) of what retained evidence proves, correlates, or merely suggests about that value: earlier occurrences and spellings, simple SHA-256/SHA-1/MD5 hypotheses, script places naming the header with their right-hand side, the request initiator stack when recorded, and signal correlation labelled as correlation, never as origin. Proving which line set the header or what entered a hash needs native instrumentation; following the value through variables needs taint tracking. Neither is claimed. A request sent twice, as for a
 sign-in, shows the last one, and the one before as earlier headers. A hop the network stack never
 reported reads "Provisional headers are shown" and says why: the request is still in progress, the HTTP cache or
 a service worker answered it, it is a download, it failed first, or the

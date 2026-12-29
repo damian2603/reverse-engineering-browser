@@ -142,6 +142,7 @@
       "flag": "--allow-content",
       "parameter": "credential_values",
       "operations": [
+        "trace_value",
         "get_request_headers",
         "get_request_cookies",
         "get_cookie_provenance",
@@ -206,6 +207,7 @@
       "operations": [
         "get_artifact_text",
         "search_artifact_text",
+        "trace_value",
         "search_wasm_inspection",
         "run_wasm_function",
         "get_wasm_runs",
@@ -9409,6 +9411,167 @@
         }
       }
     },
+      "/api/value-trace": {
+        "get": {
+          "operationId": "trace_value",
+          "summary": "Trace how one header or payload value arose, from retained evidence",
+          "description": "Captured content: builds a step-by-step timeline for one named value from evidence the session already retained. Steps are labelled proven, correlated or guess: the final value; exact earlier occurrences of the value and its spellings (case variants, URL-encoded, base64/base64url, the other encoding when the value is hex or base64, and long segments of a joined value) in retained artifacts, which prove the value existed there and not that it was taken from there; explicit SHA-256, SHA-1 and MD5 hypotheses over the header name, request URL and method and string literals near occurrences and the header name in source, where a hit proves that computation and no hit is reported as no simple computation found; places in retained scripts that name the header, with the right-hand-side variable or literal, correlated and not proven to have run for this request; the request initiator stack when request_id and process_id name it, frames being identities and not values, with plain enabling instructions when no stack is recorded; and the request signal profile as time-correlated activity only, never as origin. Header blocks and cookie lists are searched only with credential_values=1, which reb-api mcp passes only with --allow-content. The MCP projection lists this operation only with --allow-content (--permission full). Proving which line set the header or what entered a hash needs native header and WebCrypto instrumentation; following the value through variables needs V8 taint tracking. Neither is claimed here.",
+          "tags": [
+            "artifacts"
+          ],
+          "parameters": [
+            {
+              "name": "name",
+              "in": "query",
+              "required": true,
+              "description": "Header or field name, one line, at most 256 bytes.",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            {
+              "name": "value",
+              "in": "query",
+              "required": true,
+              "description": "The final value to trace, one line, at most 8192 bytes. Captured content.",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192
+              },
+              "x-reb-content": true
+            },
+            {
+              "name": "session_id",
+              "in": "query",
+              "required": false,
+              "description": "Only artifacts of this session.",
+              "schema": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              }
+            },
+            {
+              "name": "request_id",
+              "in": "query",
+              "required": false,
+              "description": "Renderer request identity, with process_id, for the initiator stack and signal profile.",
+              "schema": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              }
+            },
+            {
+              "name": "process_id",
+              "in": "query",
+              "required": false,
+              "description": "Renderer process identity, with request_id.",
+              "schema": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              }
+            },
+            {
+              "name": "root_sequence_number",
+              "in": "query",
+              "required": false,
+              "description": "Root event sequence, with session_id, request_id and process_id, for the signal profile.",
+              "schema": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              }
+            },
+            {
+              "name": "url",
+              "in": "query",
+              "required": false,
+              "description": "Request URL, a hash-hypothesis candidate input. Captured content.",
+              "schema": {
+                "type": "string",
+                "maxLength": 8192
+              },
+              "x-reb-content": true
+            },
+            {
+              "name": "method",
+              "in": "query",
+              "required": false,
+              "description": "Request method, a hash-hypothesis candidate input.",
+              "schema": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            {
+              "name": "credential_values",
+              "in": "query",
+              "required": false,
+              "description": "Search header blocks and cookie lists too. reb-api mcp never lists this parameter and passes it only with --allow-content.",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "0",
+                  "1"
+                ]
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Timeline verdict and steps.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ValueTraceResult"
+                  }
+                }
+              }
+            },
+            "400": {
+              "description": "Missing or invalid name or value, or an unknown, duplicate or malformed parameter.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "403": {
+              "description": "Host/Origin/Sec-Fetch-Site rejected.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "500": {
+              "description": "Store, read or validation failure.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            },
+            "499": {
+              "description": "The request went away and the trace stopped.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
     "/api/artifacts/search": {
       "get": {
         "operationId": "search_artifact_text",
@@ -44886,6 +45049,134 @@
           }
         }
       },
+        "ValueTraceResult": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "format",
+            "name",
+            "value",
+            "session_id",
+            "verdict",
+            "steps"
+          ],
+          "properties": {
+            "format": {
+              "const": "reb-value-trace-v1"
+            },
+            "name": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string",
+              "x-reb-content": true
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verdict": {
+              "type": "string"
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": [
+                  "kind",
+                  "confidence",
+                  "title",
+                  "detail"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "enum": [
+                      "proven",
+                      "correlated",
+                      "guess"
+                    ]
+                  },
+                  "title": {
+                    "type": "string",
+                    "x-reb-content": true
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "matches": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "properties": {
+                        "match": {
+                          "type": "string",
+                          "x-reb-content": true
+                        },
+                        "before": {
+                          "type": "string",
+                          "x-reb-content": true
+                        },
+                        "after": {
+                          "type": "string",
+                          "x-reb-content": true
+                        },
+                        "right_hand_side": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "x-reb-content": true
+                        }
+                      }
+                    }
+                  },
+                  "hashes": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                      "hits": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "properties": {
+                            "input": {
+                              "type": "string",
+                              "x-reb-content": true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "stack": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true,
+                    "x-reb-content": true
+                  },
+                  "profile": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true,
+                    "x-reb-content": true
+                  }
+                }
+              }
+            }
+          }
+        },
       "ArtifactSearchResult": {
         "type": "object",
         "additionalProperties": false,

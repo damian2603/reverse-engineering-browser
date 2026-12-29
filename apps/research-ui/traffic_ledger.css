@@ -257,11 +257,21 @@
       .traffic-cookie-missing > h3 { margin: 0; font: 600 12px/20px var(--sans); }
       .traffic-headers-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
       .traffic-headers-status { color: var(--muted); font: 11px var(--sans); }
-      .traffic-header-row { display: grid; grid-template-columns: minmax(80px, 30%) minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 3px 0; border-bottom: 1px solid var(--line-soft); font: 11px/16px var(--mono); }
+      .traffic-header-row { display: grid; grid-template-columns: minmax(80px, 30%) minmax(0, 1fr) auto auto; gap: 8px; align-items: start; padding: 3px 0; border-bottom: 1px solid var(--line-soft); font: 11px/16px var(--mono); }
       .traffic-header-name { color: var(--muted); overflow-wrap: anywhere; }
       .traffic-header-value { max-height: 96px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
       .traffic-header-copy { padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; background: none; color: var(--muted); font: 11px/16px var(--sans); }
       .traffic-header-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+      .value-trace-panel { margin: 4px 0 8px; padding: 8px; border: 1px solid var(--line); border-radius: 4px; font: 12px/1.5 var(--sans); overflow-wrap: anywhere; }
+      .value-trace-verdict { margin: 0 0 8px; }
+      .value-trace-steps { margin: 0; padding-left: 20px; }
+      .value-trace-step { margin: 0 0 8px; }
+      .value-trace-step-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+      .value-trace-badge { padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 11px; }
+      .value-trace-proven { color: var(--accent); border-color: var(--accent); }
+      .value-trace-step-title { font-weight: 600; }
+      .value-trace-step-detail, .value-trace-status, .value-trace-error { margin: 2px 0; color: var(--muted); }
+      .value-trace-matches { margin: 2px 0; padding-left: 16px; font: 11px/1.5 var(--mono); }
       .traffic-headers-raw { max-height: 320px; margin: 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
       .traffic-headers-raw:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
       .traffic-cookie-filter { display: flex; align-items: center; gap: 6px; margin: 6px 0; font: 12px var(--sans); }
