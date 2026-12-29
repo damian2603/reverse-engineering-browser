@@ -3,6 +3,11 @@
 // selected request. Retained blocks are read after a size and SHA-256 check
 // and only ever assigned as text.
 const TRAFFIC_HEADER_RETRY_MS = 2000;
+// A header record can be visible before the artifact receiver publishes
+// its block, so a 404 is pending, not missing: retry automatically with
+// backoff for a few minutes instead of waiting for the next manual refresh.
+const TRAFFIC_HEADER_PENDING_ATTEMPTS = 90;
+const trafficHeaderRetryDelay = attempts => Math.min(TRAFFIC_HEADER_RETRY_MS * 2 ** Math.min(Math.max(attempts - 1, 0), 3), 10000);
 const trafficHeaderViews = new Map();
 const trafficHeaderSections = new Map();
 
@@ -45,13 +50,13 @@ function trafficHeaderView(block, rerender) {
   if (refusal) return {status: 'refused', reason: typeof decodePayload === 'function' ? decodePayload(refusal) : ''};
   const key = `${block.sessionId}:${block.artifactId}:${block.sha256}`;
   const view = trafficHeaderViews.get(key);
-  if (view && !(view.retryable && Date.now() - view.failedAt >= TRAFFIC_HEADER_RETRY_MS)) return view;
-  trafficHeaderViews.set(key, {status: 'loading'});
-  void trafficLoadHeaderBlock(block, key, rerender);
+  if (view && !(view.retryable && Date.now() - view.failedAt >= trafficHeaderRetryDelay(view.attempts ?? 0))) return view;
+  trafficHeaderViews.set(key, {status: 'loading', previous: view});
+  void trafficLoadHeaderBlock(block, key, rerender, view?.attempts ?? 0);
   return view ?? {status: 'loading'};
 }
 
-async function trafficLoadHeaderBlock(block, key, rerender) {
+async function trafficLoadHeaderBlock(block, key, rerender, attempts = 0) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   // A transient failure is retried by a later render; an integrity failure stays.
@@ -61,8 +66,10 @@ async function trafficLoadHeaderBlock(block, key, rerender) {
     const response = await fetch(`/api/artifacts/${encodeURIComponent(block.artifactId)}/content?limit=${block.blockLength}`,
       {cache: 'no-store', signal: controller.signal});
     if (!response.ok) {
-      if (response.status === 500 && (await Promise.resolve(response.json?.()).catch(() => null))?.code === 'artifact_integrity') throw mismatch('its bytes do not match the recorded SHA-256');
-      throw new Error(`the artifact store returned ${response.status}`);
+      const code = (await Promise.resolve(response.json?.()).catch(() => null))?.code;
+      if (response.status === 500 && code === 'artifact_integrity') throw mismatch('its bytes do not match the recorded SHA-256');
+      throw Object.assign(new Error(`the artifact store returned ${response.status}`),
+        {httpStatus: response.status, pending: response.status === 404});
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (bytes.length !== block.blockLength) throw mismatch('its retained size does not match the header record');
@@ -76,8 +83,10 @@ async function trafficLoadHeaderBlock(block, key, rerender) {
     if (!lines) throw mismatch('its lines do not match the recorded header count');
     view = {status: 'ready', text, lines};
   } catch (error) {
-    view = {status: 'error', error: controller.signal.aborted ? 'timed out after 10 seconds'
-      : String(error?.message ?? error).replace(/\.$/, ''), retryable: error?.integrity !== true, failedAt: Date.now()};
+    const pending = error?.pending === true && attempts < TRAFFIC_HEADER_PENDING_ATTEMPTS;
+    view = {status: pending ? 'pending' : 'error', error: controller.signal.aborted ? 'timed out after 10 seconds'
+      : String(error?.message ?? error).replace(/\.$/, ''), retryable: error?.integrity !== true,
+      attempts: attempts + 1, failedAt: Date.now()};
   } finally {
     clearTimeout(timeout);
   }
@@ -85,6 +94,9 @@ async function trafficLoadHeaderBlock(block, key, rerender) {
   trafficHeaderViews.set(key, view);
   while (trafficHeaderViews.size > 32) trafficHeaderViews.delete(trafficHeaderViews.keys().next().value);
   rerender?.();
+  // Wake the view when the retry is due; without this the pending block
+  // only re-read on the next unrelated refresh, minutes later.
+  if (view.retryable) setTimeout(() => rerender?.(), trafficHeaderRetryDelay(view.attempts ?? 0));
 }
 
 function trafficHeaderSection(id, title, {count = null, note = '', view = null} = {}) {
@@ -99,7 +111,8 @@ function trafficHeaderSection(id, title, {count = null, note = '', view = null} 
   details.append(summary);
   if (note) details.append(trafficNode('p', 'traffic-headers-note', note));
   if (view?.status !== 'ready') {
-    const message = view?.status === 'loading' ? 'Loading retained headers…'
+    const message = view?.status === 'pending' ? 'Waiting for the retained block to reach the artifact store; retrying automatically…'
+      : view?.status === 'loading' ? 'Loading retained headers…'
       : view?.status === 'refused' ? `The artifact receiver refused this block${view.reason ? `: ${view.reason}` : ''}.`
         : view?.status === 'unavailable' ? 'Retained headers are read from the local backend, not from a file.'
           : view?.status === 'error' ? `Could not read the retained block: ${view.error}.` : '';

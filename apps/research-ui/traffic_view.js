@@ -152,7 +152,7 @@ function trafficBodyContent(body, view) {
   }
   if (view.status === 'missing') {
     return {note: view.unknown ? 'The body artifact is not in the scanned range of the artifact manifest, so whether it was retained is unknown.'
-      : 'The body artifact is not in the artifact manifest: its acknowledgment is pending.'};
+      : 'The body artifact is not in the artifact manifest yet: its acknowledgment is pending; retrying automatically…'};
   }
   if (view.status === 'unavailable') return {note: 'Retained bodies are read from the local backend, which this view does not have.'};
   if (view.status === 'error') {
@@ -216,6 +216,12 @@ function createTrafficArtifactLookup({fetcher = (input, init) => fetch(input, in
         .finally(() => {
           entry.retryAt = Date.now() + TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS;
           onChange();
+          // An absent/unknown record may be published a moment later;
+          // wake the view when the retry is due instead of waiting for
+          // the next unrelated refresh.
+          if (['absent', 'unknown'].includes(entry.status)) {
+            setTimeout(onChange, TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS);
+          }
         });
       return known ?? entry;
     },

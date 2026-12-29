@@ -4,6 +4,8 @@
 // name's provenance across the session. Lists are read after a size and
 // SHA-256 check; every captured value is assigned as text.
 const TRAFFIC_COOKIE_RETRY_MS = 2000;
+const TRAFFIC_COOKIE_PENDING_ATTEMPTS = 90;
+const trafficCookieRetryDelay = attempts => Math.min(TRAFFIC_COOKIE_RETRY_MS * 2 ** Math.min(Math.max(attempts - 1, 0), 3), 10000);
 // A settled answer is read again once the store has changed, at most this often.
 const TRAFFIC_COOKIE_PROVENANCE_REFRESH_MS = 5000;
 const TRAFFIC_COOKIE_PROVENANCE_LISTS = 64;
@@ -100,13 +102,13 @@ function trafficCookieView(list, rerender) {
   if (refusal) return {status: 'refused', reason: typeof decodePayload === 'function' ? decodePayload(refusal) : ''};
   const key = `${list.sessionId}:${list.artifactId}:${list.sha256}`;
   const view = trafficCookieViews.get(key);
-  if (view && !(view.retryable && Date.now() - view.failedAt >= TRAFFIC_COOKIE_RETRY_MS)) return view;
-  trafficCookieViews.set(key, {status: 'loading'});
-  void trafficLoadCookieList(list, key, rerender);
+  if (view && !(view.retryable && Date.now() - view.failedAt >= trafficCookieRetryDelay(view.attempts ?? 0))) return view;
+  trafficCookieViews.set(key, {status: 'loading', previous: view});
+  void trafficLoadCookieList(list, key, rerender, view?.attempts ?? 0);
   return view ?? {status: 'loading'};
 }
 
-async function trafficLoadCookieList(list, key, rerender) {
+async function trafficLoadCookieList(list, key, rerender, attempts = 0) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   const mismatch = message => Object.assign(new Error(message), {integrity: true});
@@ -115,8 +117,10 @@ async function trafficLoadCookieList(list, key, rerender) {
     const response = await fetch(`/api/artifacts/${encodeURIComponent(list.artifactId)}/content?limit=${list.listLength}`,
       {cache: 'no-store', signal: controller.signal});
     if (!response.ok) {
-      if (response.status === 500 && (await Promise.resolve(response.json?.()).catch(() => null))?.code === 'artifact_integrity') throw mismatch('its bytes do not match the recorded SHA-256');
-      throw new Error(`the artifact store returned ${response.status}`);
+      const code = (await Promise.resolve(response.json?.()).catch(() => null))?.code;
+      if (response.status === 500 && code === 'artifact_integrity') throw mismatch('its bytes do not match the recorded SHA-256');
+      throw Object.assign(new Error(`the artifact store returned ${response.status}`),
+        {httpStatus: response.status, pending: response.status === 404});
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (bytes.length !== list.listLength) throw mismatch('its retained size does not match the cookie record');
@@ -127,8 +131,10 @@ async function trafficLoadCookieList(list, key, rerender) {
     for (const cookie of cookies) cookie.valueSha256 = cookie.parsed ? await trafficCookieHex(cookie.valueBytes) : null;
     view = {status: 'ready', cookies};
   } catch (error) {
-    view = {status: 'error', error: controller.signal.aborted ? 'timed out after 10 seconds'
-      : String(error?.message ?? error).replace(/\.$/, ''), retryable: error?.integrity !== true, failedAt: Date.now()};
+    const pending = error?.pending === true && attempts < TRAFFIC_COOKIE_PENDING_ATTEMPTS;
+    view = {status: pending ? 'pending' : 'error', error: controller.signal.aborted ? 'timed out after 10 seconds'
+      : String(error?.message ?? error).replace(/\.$/, ''), retryable: error?.integrity !== true,
+      attempts: attempts + 1, failedAt: Date.now()};
   } finally {
     clearTimeout(timeout);
   }
@@ -136,6 +142,7 @@ async function trafficLoadCookieList(list, key, rerender) {
   trafficCookieViews.set(key, view);
   while (trafficCookieViews.size > 128) trafficCookieViews.delete(trafficCookieViews.keys().next().value);
   rerender?.();
+  if (view.retryable) setTimeout(() => rerender?.(), trafficCookieRetryDelay(view.attempts ?? 0));
 }
 
 // What get_cookie_provenance read for one name; a failed read keeps the loaded view and raw positions.
@@ -318,7 +325,8 @@ function trafficCookieSection(id, title, list, rerender, {received, onProvenance
   const view = trafficCookieView(list, rerender);
   let key = `${id}|${list.sequenceNumber}|${view?.status ?? list.state}${differs ? '|names' : ''}`;
   if (view && view.status !== 'ready') {
-    details.append(trafficNode('p', 'traffic-headers-note', view.status === 'loading' ? 'Loading retained cookies…'
+    details.append(trafficNode('p', 'traffic-headers-note', view.status === 'pending' ? 'Waiting for the retained list to reach the artifact store; retrying automatically…'
+        : view.status === 'loading' ? 'Loading retained cookies…'
       : view.status === 'refused' ? `The artifact receiver refused this list${view.reason ? `: ${view.reason}` : ''}.`
         : view.status === 'unavailable' ? 'Retained cookies are read from the local backend, not from a file.'
           : `Could not read the retained list: ${view.error}.`));
