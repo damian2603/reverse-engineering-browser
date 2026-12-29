@@ -197,6 +197,8 @@ component("renderer_sink") {
   ]
   deps = [
     ":body_tee",
+    ":live_wasm_protocol",
+    ":mojom",
     "//base",
     "//crypto",
     "//v8",
