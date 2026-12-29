@@ -191,8 +191,12 @@ fn search(
 /// `i["X-R-HASH"]=d` or `"X-R-HASH": token`. A reading of the snippet,
 /// not proof that this line ran for this request.
 fn right_hand_side(after: &str) -> Option<String> {
-    let rest = after.trim_start_matches(['"', '\'', '`', ']', ')', ' ', '\t', ':', '=']);
-    let rest = rest.trim_start();
+    // `"]=d`, `": token`, `"]="literal"`: closing quote/bracket, then the
+    // assignment, in that order, so a quoted literal keeps its quotes.
+    let rest = after.trim_start();
+    let rest = rest.strip_prefix(['"', '\'', '`']).unwrap_or(rest);
+    let rest = rest.trim_start_matches([']', ')', ' ', '\t']);
+    let rest = rest.strip_prefix([':', '=']).unwrap_or(rest).trim_start();
     if let Some(quote) = rest.chars().next().filter(|c| ['"', '\'', '`'].contains(c)) {
         let literal: String = rest[quote.len_utf8()..]
             .chars()
@@ -622,7 +626,7 @@ mod tests {
         assert_eq!(hex::encode(md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(
             hex::encode(sha1(b"")),
-            "da39a3ee5e6b4b0d3255bfef9560187cfd80709"
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
         assert_eq!(hex::encode(md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
     }
