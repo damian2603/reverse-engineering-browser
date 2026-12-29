@@ -4,7 +4,6 @@
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "brave/components/reverse_engineering_browser/renderer/native_probe_sink.h"
-#include "brave/components/reverse_engineering_browser/renderer/native_live_wasm_agent.h"
 #include "brave/components/reverse_engineering_browser/common/native_live_wasm_entry.h"
 #include "brave/components/reverse_engineering_browser/common/native_wasm_guest_wire.h"
 
@@ -1649,6 +1648,14 @@ bool NativeShieldsScope::Injected(const NativeCompiledScript& script) noexcept {
 constexpr NativeProbeSink::NativeProbeSink() noexcept = default;
 constinit NativeProbeSink NativeProbeSink::instance_;
 static_assert(std::is_trivially_destructible_v<NativeProbeSink>);
+
+void NativeProbeSink::SetLiveWasmRegistrar(
+    const NativeLiveWasmDispatchRegistrar dispatch_registrar,
+    const NativeLiveWasmEntryRegistrar entry_registrar) noexcept {
+  live_wasm_dispatch_registrar_.store(dispatch_registrar,
+                                      std::memory_order_release);
+  live_wasm_entry_registrar_.store(entry_registrar, std::memory_order_release);
+}
 
 void NativeProbeSink::SetEmitters(const NativeRendererProbeEmitter emitter,
                                   const NativeGeneratedArtifactEmitter artifact_emitter,
@@ -6176,15 +6183,18 @@ void NativeProbeSink::RecordNativeWasmGuest(std::uint64_t execution_context_id,
   // or an ambiguous frame registers nothing -- the module is not even
   // parsed -- and commands stay fail-closed. A module the entry parser
   // refuses registers no entry, never a truncated one.
-  if (NativeLiveWasmAgent::RegisterDispatchInstance(
-          frame_id, view.instance_id, document_token_high,
-          document_token_low) &&
+  const auto dispatch_registrar =
+      live_wasm_dispatch_registrar_.load(std::memory_order_acquire);
+  const auto entry_registrar =
+      live_wasm_entry_registrar_.load(std::memory_order_acquire);
+  if (dispatch_registrar && entry_registrar &&
+      dispatch_registrar(frame_id, view.instance_id, document_token_high,
+                         document_token_low) &&
       !module_bytes.empty()) {
     try {
       if (const auto entry = ParseNativeLiveWasmModuleEntry(module_bytes)) {
-        NativeLiveWasmAgent::RegisterInstanceEntry(
-            frame_id, view.instance_id, document_token_high,
-            document_token_low, *entry);
+        entry_registrar(frame_id, view.instance_id, document_token_high,
+                        document_token_low, *entry);
       }
     } catch (...) {
       // Allocation failure while describing the instance registers no

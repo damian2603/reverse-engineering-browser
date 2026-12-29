@@ -85,6 +85,23 @@ using NativeRendererTargetEmitter = bool (*)(const NativeProbeEvent& child,
                                              std::uint64_t config_generation) noexcept;
 
 struct NativeServiceWorkerAnswer;
+struct NativeLiveWasmEntry;
+
+// The live-wasm agent's registration entry points, published by the agent
+// itself (SetLiveWasmRegistrar). The sink is linked into tools that never
+// create an agent -- the V8 context snapshot generator among them -- so it
+// must not name the agent class: with no registrar published, registration
+// simply does not happen and live-wasm commands stay fail-closed, exactly
+// as when no agent owns the frame.
+using NativeLiveWasmDispatchRegistrar = bool (*)(std::uint64_t frame_id,
+                                                 std::uint64_t instance_id,
+                                                 std::uint64_t document_token_high,
+                                                 std::uint64_t document_token_low);
+using NativeLiveWasmEntryRegistrar = bool (*)(std::uint64_t frame_id,
+                                              std::uint64_t instance_id,
+                                              std::uint64_t document_token_high,
+                                              std::uint64_t document_token_low,
+                                              const NativeLiveWasmEntry& entry);
 
 // Hands a service worker's answer to the request `request_id` of this process,
 // whose start was recorded in `frame_id`, to the browser. Takes the body.
@@ -232,6 +249,12 @@ class COMPONENT_EXPORT(REB_NATIVE_PROBE_SINK) NativeProbeSink final {
                    bool capture_canvas_images = false,
                    NativeProbeFrameIdProvider frame_id_provider = nullptr,
                    NativeNetworkScope network_scope = {}) noexcept;
+  // Publishes the live-wasm agent's registration entry points. Called by
+  // the agent when it is created; idempotent, the same two functions every
+  // time. Never cleared: the functions outlive any one agent and refuse
+  // on their own when no agent owns the frame.
+  void SetLiveWasmRegistrar(NativeLiveWasmDispatchRegistrar dispatch_registrar,
+                            NativeLiveWasmEntryRegistrar entry_registrar) noexcept;
   // Called after acquiring the transport queue pointer. A successful check
   // authorizes an in-flight insertion into that retained mapping; Disable does
   // not wait for producers already past this admission check.
@@ -1326,6 +1349,8 @@ class COMPONENT_EXPORT(REB_NATIVE_PROBE_SINK) NativeProbeSink final {
   // for the same generation.
   std::atomic<std::uint64_t> wasm_execution_interrupt_generation_{0};
   std::atomic<NativeRendererProbeEmitter> emitter_{nullptr};
+  std::atomic<NativeLiveWasmDispatchRegistrar> live_wasm_dispatch_registrar_{nullptr};
+  std::atomic<NativeLiveWasmEntryRegistrar> live_wasm_entry_registrar_{nullptr};
   std::atomic<NativeProbeFrameIdProvider> frame_id_provider_{nullptr};
   std::atomic<NativeGeneratedArtifactEmitter> artifact_emitter_{nullptr};
   std::atomic<std::uint8_t> runtime_buffer_gate_{0};

@@ -15,6 +15,7 @@
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "brave/components/reverse_engineering_browser/renderer/native_probe_sink.h"
 #include "content/public/renderer/render_frame.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 
@@ -115,6 +116,10 @@ bool NativeLiveWasmAgent::RegisterInstanceExecutor(
 
 NativeLiveWasmAgent::NativeLiveWasmAgent(content::RenderFrame* frame)
     : content::RenderFrameObserver(frame) {
+  // The sink reaches registration through these pointers instead of naming
+  // this class, so tools linking the sink without an agent still link.
+  NativeProbeSink::Get().SetLiveWasmRegistrar(&RegisterDispatchInstance,
+                                              &RegisterInstanceEntry);
   const std::lock_guard<std::mutex> lock(AgentsMutex());
   Agents()[frame] = this;
   frame->GetAssociatedInterfaceRegistry()
