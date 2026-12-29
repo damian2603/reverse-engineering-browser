@@ -390,16 +390,41 @@ pub fn find_artifact(root: &Path, id: &str) -> Result<Value> {
 /// The records of `id` from a complete scan, which the index must match.
 #[cfg(test)]
 pub(crate) fn scan_artifacts(root: &Path, id: &str) -> Vec<Value> {
-    let mut found = Vec::new();
-    if let Ok(file) = File::open(root.join("manifest.jsonl")) {
-        manifest_records(&mut BufReader::new(file), None, |value, _| {
-            if value["artifact_id"] == id {
-                found.push(value);
-            }
-        })
-        .unwrap();
-    }
-    found
+    scan_named_artifacts(root, &[id], None)
+        .unwrap()
+        .remove(id)
+        .unwrap_or_default()
+}
+
+/// The records of `ids` from one complete scan of the manifest, keyed by
+/// ID, duplicates kept. This is the authority the disk index is derived
+/// from: a lookup the index answers with nothing is checked against it
+/// before it is answered absent, so an index that fell behind the
+/// manifest on this machine (a sidecar that could not be written beside
+/// it, a fold a deadline stopped) never hides a retained artifact's
+/// headers or body behind a 404 the manifest contradicts.
+pub(crate) fn scan_named_artifacts(
+    root: &Path,
+    ids: &[&str],
+    deadline: Option<std::time::Instant>,
+) -> Result<std::collections::HashMap<String, Vec<Value>>> {
+    let mut found: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    let file = match regular_file(&root.join("manifest.jsonl")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(found);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    manifest_records(&mut BufReader::new(file), deadline, |value, _| {
+        if let Some(id) = value["artifact_id"].as_str()
+            && ids.contains(&id)
+        {
+            found.entry(id.to_owned()).or_default().push(value);
+        }
+    })?;
+    Ok(found)
 }
 /// The manifest records these events name by artifact ID, and any `also` selects.
 pub fn artifacts_named(

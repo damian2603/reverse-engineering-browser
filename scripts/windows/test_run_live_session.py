@@ -271,15 +271,18 @@ class BraveCommandTest(unittest.TestCase):
         self.assertIn(f"--user-data-dir={Path('/profiles/research')}", command)
         self.assertNotIn("--reb-complete-recording", command)
         self.assertNotIn("--reb-capture-request-content", command)
-        self.assertFalse(
-            any(c.startswith("--js-flags=") for c in command))
+        # The packaged default records request stacks when the mask
+        # holds Network and Artifact (options.sh implied_default).
+        self.assertIn("--js-flags=--reb-request-stacks", command)
 
     def test_complete_recording_js_flag(self):
         options = launcher.Options(
             category_mask=4095, recording_mode="complete",
             brave_binary=Path("/brave/brave.exe"))
         command = launcher.brave_command(self.binaries, self.paths, options)
-        self.assertIn("--js-flags=--reb-recording", command)
+        # One --js-flags carries recording and request stacks alike.
+        self.assertIn(
+            "--js-flags=--reb-recording --reb-request-stacks", command)
         self.assertIn("--reb-capture-request-content", command)
 
     def test_brave_command_requires_binary(self):
@@ -292,6 +295,88 @@ class BraveCommandTest(unittest.TestCase):
             launcher.Options(start_url="file:///etc/passwd").validate()
         with self.assertRaises(launcher.LauncherError):
             launcher.Options(brave_profile=Path("relative")).validate()
+
+
+class RequestStacksTest(unittest.TestCase):
+    """Request stacks: the packaged default, its opt-out, and the
+    Brave-support probe (preflight.sh request_stacks_state)."""
+
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def brave(self, options):
+        return launcher.brave_command(self.binaries, self.paths, options)
+
+    def backend(self, options):
+        return launcher.backend_command(
+            self.binaries, self.paths, options,
+            broker_pid=7, launcher_pid=8)
+
+    def test_default_on_with_network_and_artifact(self):
+        options = launcher.Options(
+            category_mask=4095, brave_binary=Path("/brave/brave.exe"))
+        self.assertEqual(launcher.request_stacks_state(options), "on")
+        self.assertIn("--js-flags=--reb-request-stacks",
+                      self.brave(options))
+        self.assertIn("--session-request-stacks", self.backend(options))
+        record = launcher.capture_configuration_record(
+            options, launcher.ShieldsLists(state="off"))
+        self.assertTrue(record["captures"]["request_stacks"])
+        self.assertEqual(record["support"]["request_stacks"], "on")
+
+    def test_default_off_without_the_categories(self):
+        options = launcher.Options(
+            category_mask=512, brave_binary=Path("/brave/brave.exe"))
+        self.assertEqual(launcher.request_stacks_state(options), "off")
+        self.assertFalse(any(c.startswith("--js-flags=")
+                             for c in self.brave(options)))
+        self.assertNotIn("--session-request-stacks",
+                         self.backend(options))
+
+    def test_no_request_stacks_opts_out(self):
+        options = launcher.Options(
+            category_mask=4095, brave_binary=Path("/brave/brave.exe"),
+            request_stacks=False)
+        self.assertEqual(launcher.request_stacks_state(options), "off")
+        self.assertFalse(any(c.startswith("--js-flags=")
+                             for c in self.brave(options)))
+        self.assertNotIn("--session-request-stacks",
+                         self.backend(options))
+
+    def test_explicit_request_refuses_missing_categories(self):
+        options = launcher.Options(
+            category_mask=512, brave_binary=Path("/brave/brave.exe"),
+            request_stacks=True)
+        with self.assertRaises(launcher.LauncherError):
+            options.validate()
+
+    def test_unsupported_brave_drops_default_refuses_explicit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            brave = Path(folder) / "brave.exe"
+            brave.write_bytes(b"MZ")
+            (Path(folder) / "chrome.dll").write_bytes(b"no flag here")
+            default = launcher.Options(
+                category_mask=4095, brave_binary=brave)
+            self.assertEqual(
+                launcher.request_stacks_state(default),
+                "browser_unsupported")
+            self.assertFalse(any(c.startswith("--js-flags=")
+                                 for c in self.brave(default)))
+            self.assertNotIn("--session-request-stacks",
+                             self.backend(default))
+            explicit = launcher.Options(
+                category_mask=4095, brave_binary=brave,
+                request_stacks=True)
+            with self.assertRaises(launcher.LauncherError):
+                explicit.validate()
+            (Path(folder) / "chrome.dll").write_bytes(
+                b"xx reb_request_stacks yy")
+            launcher._REQUEST_STACKS_PROBE.clear()
+            self.assertEqual(
+                launcher.request_stacks_state(explicit), "on")
+            explicit.validate()
 
 
 class NativeDebuggerTest(unittest.TestCase):

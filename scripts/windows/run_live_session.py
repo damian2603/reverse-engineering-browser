@@ -393,6 +393,12 @@ class Options:
     console_document_start: bool = True
     native_debugger: bool = False
     live_wasm: bool = False
+    # Request initiator stacks (options.sh REB_NATIVE_REQUEST_STACKS):
+    # None takes the packaged default, on when the mask holds Network
+    # (256) and Artifact (1024) and dropped when this Brave predates
+    # the V8 flag; True/False is the operator's explicit choice.
+    request_stacks: bool | None = None
+    request_stacks_explicit: bool = False
     webview_host: bool = False
     # Fixed-version WebView2 runtime folder for the shell; None is the
     # evergreen default (docs/development/windows-webview2-runtime-decision.md).
@@ -401,6 +407,12 @@ class Options:
     def __post_init__(self) -> None:
         if self.brave_components is not None and not self.shields_lists:
             object.__setattr__(self, "shields_lists", True)
+        if self.request_stacks is None:
+            object.__setattr__(
+                self, "request_stacks",
+                self.category_mask & 1280 == 1280)
+        else:
+            object.__setattr__(self, "request_stacks_explicit", True)
 
     def validate(self) -> None:
         if self.recording_mode not in ("off", "light", "complete"):
@@ -444,6 +456,24 @@ class Options:
             raise LauncherError(
                 "--live-wasm needs --brave-binary: Brave serves "
                 "the live Wasm socket the backend is told about")
+        if self.request_stacks and self.request_stacks_explicit:
+            if self.brave_binary is None:
+                raise LauncherError(
+                    "--request-stacks needs --brave-binary: Brave "
+                    "records the stacks, and without it the backend "
+                    "would claim a capture no browser makes")
+            if self.category_mask & 1280 != 1280:
+                raise LauncherError(
+                    "--request-stacks requires Network and Artifact "
+                    "capture categories (category mask bits 256 and "
+                    "1024); add them to --category-mask or pass "
+                    "--no-request-stacks")
+            if request_stacks_state(self) == "browser_unsupported":
+                raise LauncherError(
+                    f"Brave at {self.brave_binary} does not define "
+                    "--reb-request-stacks, so request stacks cannot "
+                    "be recorded; use a Brave build with the flag "
+                    "or pass --no-request-stacks")
         if self.brave_components is not None:
             if not self.brave_components.is_absolute():
                 raise LauncherError(
@@ -563,6 +593,62 @@ def vm_analyzer_command(
     ]
 
 
+_REQUEST_STACKS_PROBE: dict[tuple[str, int, int], bool | None] = {}
+
+
+def _image_defines_request_stacks(image: Path) -> bool | None:
+    """Whether a Brave image carries the V8 flag name, or None when
+    the image cannot be read. V8 keeps each defined flag name, with
+    underscores, as a string in its flag table (preflight.sh
+    scan_brave_v8_image); a Brave that predates the flag stops
+    parsing --js-flags at it and ignores every later entry."""
+    try:
+        stat = image.stat()
+    except OSError:
+        return None
+    key = (str(image), stat.st_size, stat.st_mtime_ns)
+    if key in _REQUEST_STACKS_PROBE:
+        return _REQUEST_STACKS_PROBE[key]
+    needle = b"reb_request_stacks"
+    found: bool | None = False
+    try:
+        with open(image, "rb") as stream:
+            tail = b""
+            while chunk := stream.read(1024 * 1024):
+                if needle in tail + chunk:
+                    found = True
+                    break
+                tail = chunk[-len(needle):]
+    except OSError:
+        found = None
+    _REQUEST_STACKS_PROBE[key] = found
+    return found
+
+
+def request_stacks_state(options: Options) -> str:
+    """on | off | browser_unsupported, as request_stacks_state on
+    macOS. The packaged default is dropped, not fatal, when this
+    Brave predates the flag; an explicit request is refused in
+    validate() instead. Without Brave nothing records stacks, so
+    the default is off there rather than a claim."""
+    if not options.request_stacks or options.brave_binary is None:
+        return "off"
+    if options.category_mask & 1280 != 1280:
+        return "off"
+    folder = options.brave_binary.parent
+    images = [folder / name for name in
+              ("chrome.dll", "v8.dll", options.brave_binary.name)]
+    seen = [_image_defines_request_stacks(image) for image in images
+            if image.is_file()]
+    if any(found for found in seen):
+        return "on"
+    if seen and all(found is False for found in seen):
+        return "browser_unsupported"
+    # No readable image to judge by: the flag travels, as on macOS
+    # when the V8 image cannot be located.
+    return "on"
+
+
 def backend_command(
     binaries: Binaries,
     paths: SessionPaths,
@@ -627,6 +713,11 @@ def backend_command(
         command += ["--native-debugger-socket", paths.native_debugger_socket]
     if options.live_wasm:
         command += ["--live-wasm-socket", paths.live_wasm_socket]
+    if request_stacks_state(options) == "on":
+        # The label the UI reads (helpers.sh): without it the
+        # Stacks view says no stacks were recorded however many
+        # stack artifacts Brave retained.
+        command.append("--session-request-stacks")
     return command
 
 
@@ -786,10 +877,19 @@ def brave_command(
             "--reb-complete-recording",
             f"--reb-recorder-socket={paths.recorder_socket}",
             "--v8-cache-options=none",
-            "--js-flags=--reb-recording"
-            if options.recording_mode == "complete"
-            else "--js-flags=--reb-recording-inputs",
         ]
+    # One --js-flags for every V8 switch (preflight.sh
+    # add_native_js_flag): V8 parses the value as one list, and a
+    # second switch would replace the first instead of adding to it.
+    js_flags = []
+    if options.recording_mode == "complete":
+        js_flags.append("--reb-recording")
+    elif options.recording_mode == "light":
+        js_flags.append("--reb-recording-inputs")
+    if request_stacks_state(options) == "on":
+        js_flags.append("--reb-request-stacks")
+    if js_flags:
+        command.append("--js-flags=" + " ".join(js_flags))
     if options.native_console and native_console_binding is not None:
         # Only the binding the backend published (browser.sh): its
         # socket string verbatim, so the pipe name Brave derives is
@@ -1616,7 +1716,7 @@ def capture_configuration_record(
             "wasm_dispatch": False,
             "wasm_call_indirect": False,
             "wasm_every_record": False,
-            "request_stacks": False,
+            "request_stacks": request_stacks_state(options) == "on",
             "promise_stacks": False,
             "js_invocation_sites": False,
             "browser_internal": False,
@@ -1627,7 +1727,7 @@ def capture_configuration_record(
             "canvas_images": "unknown",
             "wasm_dispatch": "off",
             "wasm_call_indirect": "off",
-            "request_stacks": "unknown",
+            "request_stacks": request_stacks_state(options),
             "promise_stacks": "unknown",
             "js_invocation": "unknown",
         },
@@ -1770,6 +1870,19 @@ def session_summary_lines(
             "Sensitive artifacts: allowed for this session; outputs may "
             "contain sensitive page content"
         )
+    stacks = request_stacks_state(options)
+    if stacks == "on":
+        lines.append(
+            "Request stacks: on for this session; the Stacks view "
+            "shows the call stack that initiated each request")
+    elif stacks == "browser_unsupported":
+        lines.append(
+            "Request stacks: unavailable; this Brave does not "
+            "define --reb-request-stacks")
+    else:
+        lines.append(
+            "Request stacks: off; pass --request-stacks with the "
+            "Network and Artifact categories to record them")
     if options.recording_mode == "complete":
         lines.append(
             "Recording files: every page thread's execution is stored in "
@@ -3284,6 +3397,14 @@ def main(argv: list[str] | None = None) -> int:
              "--reb-live-wasm=<socket> and the backend is told the "
              "identical string via --live-wasm-socket; "
              "needs --brave-binary")
+    parser.add_argument(
+        "--request-stacks",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="record the call stack that initiated each request "
+             "(default: on when the category mask holds Network "
+             "and Artifact, as in the packaged app, and dropped "
+             "when this Brave predates --reb-request-stacks); "
+             "--no-request-stacks turns it off")
     parser.add_argument("--capture-stop-socket",
                         help="signal capture-stop for this socket string and exit")
     args = parser.parse_args(argv)
@@ -3321,6 +3442,7 @@ def main(argv: list[str] | None = None) -> int:
                 live_wasm=args.live_wasm,
                 webview_host=args.webview_host,
                 webview_runtime_dir=args.webview_runtime_dir,
+                request_stacks=args.request_stacks,
             ),
         )
     except LauncherError as error:

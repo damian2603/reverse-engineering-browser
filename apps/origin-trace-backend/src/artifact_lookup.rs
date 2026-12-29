@@ -125,13 +125,50 @@ pub fn close() {
 
 /// The validated manifest record of `id`, from the whole manifest.
 pub fn find(root: &Path, id: &str, deadline: Instant) -> Result<Value> {
-    with(root, |index| index.find(id, deadline))
+    match with(root, |index| index.find(id, deadline)) {
+        Err(error) if error.status == 404 => {
+            // The manifest, not its index, is the authority: a record
+            // the scan holds is served however the index stands, and
+            // only a scan that also holds none answers absent.
+            let mut scanned = evidence::scan_named_artifacts(
+                root,
+                &[id],
+                Some(Instant::now() + LOOKUP_DEADLINE),
+            )?;
+            match scanned.remove(id).unwrap_or_default().as_slice() {
+                [record] => Ok(record.clone()),
+                [] => Err(error),
+                _ => Err(duplicate(id)),
+            }
+        }
+        answer => answer,
+    }
 }
 
 /// The validated manifest records of `ids` the manifest has, keyed by ID,
 /// after one catch-up for all of them.
 pub fn find_many(root: &Path, ids: &[&str], deadline: Instant) -> Result<HashMap<String, Value>> {
-    with(root, |index| index.find_many(ids, deadline))
+    let mut found = with(root, |index| index.find_many(ids, deadline))?;
+    let missing: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !found.contains_key(*id))
+        .collect();
+    if !missing.is_empty() {
+        // As `find`: what the index does not hold, the manifest scan
+        // decides, so a lagging index never reads as absent.
+        let scanned = evidence::scan_named_artifacts(
+            root,
+            &missing,
+            Some(Instant::now() + LOOKUP_DEADLINE),
+        )?;
+        for (id, records) in scanned {
+            if let [record] = records.as_slice() {
+                found.insert(id, record.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Brings the index of `root` up to its manifest within `deadline`, for the

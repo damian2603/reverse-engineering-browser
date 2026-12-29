@@ -283,3 +283,32 @@ fn a_lookup_past_its_deadline_keeps_its_progress() {
     );
     assert_eq!(lookup(root.path(), "2").unwrap()["artifact_id"], "2");
 }
+
+/// The manifest is the authority, not its index: a record whose index
+/// row is gone (a sidecar that could not be kept up beside the
+/// manifest on this machine) is still found, by ID and by the named
+/// manifest read the UI's payload lookup makes, instead of reading
+/// as absent behind a 404.
+#[test]
+fn a_record_the_index_lost_is_found_from_the_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("manifest.jsonl");
+    fs::write(&path, [record(1), record(2)].concat()).unwrap();
+    assert!(lookup(root.path(), "2").is_ok());
+    close();
+    let sidecar = index_db::sidecar_path(&path, SUFFIX);
+    let connection = rusqlite::Connection::open(&sidecar).unwrap();
+    connection
+        .execute("DELETE FROM artifacts WHERE id = ?1", [index_db::key(2)])
+        .unwrap();
+    drop(connection);
+    assert_eq!(lookup(root.path(), "2").unwrap()["artifact_id"], "2");
+    let found = find_many(
+        root.path(),
+        &["1", "2", "3"],
+        Instant::now() + LOOKUP_DEADLINE,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.contains_key("2"));
+}
