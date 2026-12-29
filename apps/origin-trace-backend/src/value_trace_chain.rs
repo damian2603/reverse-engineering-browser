@@ -197,6 +197,251 @@ fn assignment_before(text: &str, var: &str, before: usize) -> Option<(usize, Str
     best
 }
 
+/// One enclosing function scope: where its body starts and the names it
+/// binds as parameters. A parameter is a terminal input supplied by the
+/// caller; following it into assignments in unrelated functions that
+/// happen to reuse the same minified name is a scope collision (the
+/// request parameter `o` of a header transformer must not resolve to
+/// an unrelated `o = await this.userRepository.getUser(a)` elsewhere).
+struct Scope {
+    body_start: usize,
+    params: Vec<String>,
+}
+
+/// Parameter names from a parameter list, defaults stripped.
+fn param_names(list: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for part in split_args(list) {
+        let head = part.split('=').next().unwrap_or("").trim();
+        let head = head.trim_start_matches("...");
+        // Plain name, or destructuring: collect bound identifiers.
+        let mut cur = String::new();
+        for c in head.chars().chain(std::iter::once(' ')) {
+            if is_ident(c) {
+                cur.push(c);
+            } else {
+                if is_identifier(&cur) && !names.contains(&cur) {
+                    names.push(cur.clone());
+                }
+                cur.clear();
+            }
+        }
+    }
+    names
+}
+
+/// Matching `(` for the `)` at byte `close`, scanning backwards.
+fn matching_open(text: &str, close: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = close + 1;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        if close - i > 2000 {
+            return None;
+        }
+    }
+    None
+}
+
+/// If the `{` at `brace` opens a function body, its parameters:
+/// `async o => {`, `(a, b) => {`, `function name(a) {`,
+/// `async name(a) {`, method `name(a) {`. Control-flow blocks and
+/// object literals are not function scopes.
+fn function_params_before(text: &str, brace: usize) -> Option<Vec<String>> {
+    let before = text[..brace].trim_end();
+    if let Some(head) = before.strip_suffix("=>") {
+        let head = head.trim_end();
+        // `async o =>` / `o =>`: single identifier parameter.
+        let token_start = head
+            .rfind(|c: char| !is_ident(c))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token = &head[token_start..];
+        if is_identifier(token) && token != "async" {
+            return Some(vec![token.to_owned()]);
+        }
+        if head.ends_with(')') {
+            let close = head.len() - 1;
+            let open = matching_open(head, close)?;
+            return Some(param_names(&head[open + 1..close]));
+        }
+        return None;
+    }
+    if before.ends_with(')') {
+        let close = before.len() - 1;
+        let open = matching_open(before, close)?;
+        let head = before[..open].trim_end();
+        let token_start = head
+            .rfind(|c: char| !is_ident(c))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let name = &head[token_start..];
+        if !is_identifier(name) || ["if", "for", "while", "switch", "catch", "with"].contains(&name)
+        {
+            return None;
+        }
+        return Some(param_names(&before[open + 1..close]));
+    }
+    None
+}
+
+/// Brace depth from `brace` to `pos`, skipping strings and comments.
+/// `None` when the block closes before `pos` (it does not enclose it).
+fn encloses(text: &str, brace: usize, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = brace;
+    while i < pos {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < pos && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < pos && bytes[i + 1] == b'/' => {
+                while i < pos && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < pos && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < pos && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth > 0
+}
+
+/// Function scopes enclosing `pos`, innermost first, searching back at
+/// most WINDOW bytes. Only scopes whose body actually contains `pos`
+/// count, so sibling functions reusing the same variable names are
+/// never part of the chain.
+fn scopes_enclosing(text: &str, pos: usize) -> Vec<Scope> {
+    let start = floor_boundary(text, pos.saturating_sub(WINDOW));
+    let mut scopes = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < pos {
+        if bytes[i] == b'{' {
+            if let Some(params) = function_params_before(text, i) {
+                if encloses(text, i, pos) {
+                    scopes.push(Scope {
+                        body_start: i,
+                        params,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    scopes.reverse();
+    scopes
+}
+
+/// Assignment of `var` before `before` that belongs to one of the
+/// scopes enclosing the use site (or to no function at all when the
+/// use site has no enclosing function). Assignments inside unrelated
+/// or sibling functions are rejected even when the name matches.
+fn assignment_in_scopes(
+    text: &str,
+    var: &str,
+    before: usize,
+    scopes: &[Scope],
+) -> Option<(usize, String)> {
+    // Walk candidates from closest to furthest by re-scanning with a
+    // shrinking bound; assignment_before returns the closest match.
+    let mut bound = before;
+    loop {
+        let (pos, expr) = assignment_before(text, var, bound)?;
+        let inner = scopes_enclosing(text, pos);
+        let belongs = match inner.first() {
+            None => scopes.is_empty(),
+            Some(scope) => scopes.iter().any(|s| s.body_start == scope.body_start),
+        };
+        if belongs {
+            return Some((pos, expr));
+        }
+        if pos == 0 {
+            return None;
+        }
+        bound = pos;
+    }
+}
+
+/// Unique single-letter function definition near the header site:
+/// `t = o => ...`, `const t = function...` within WINDOW bytes either
+/// side. Exactly one such assignment is followable; several are
+/// honestly ambiguous and none means not in retained source nearby.
+fn single_letter_definition(text: &str, name: &str, near: usize) -> (usize, Option<String>) {
+    let start = floor_boundary(text, near.saturating_sub(WINDOW));
+    let end = floor_boundary(text, (near + WINDOW).min(text.len()));
+    let window = &text[start..end];
+    let mut count = 0;
+    let mut first: Option<String> = None;
+    let mut from = 0;
+    while let Some(rel) = window[from..].find(name) {
+        let at = from + rel;
+        let after = at + name.len();
+        let prev = window[..at].chars().next_back().unwrap_or(' ');
+        let rest = window[after..].trim_start();
+        if !is_ident(prev)
+            && prev != '.'
+            && rest.starts_with('=')
+            && !rest.starts_with("==")
+            && !rest.starts_with("=>")
+        {
+            let rhs = rest[1..].trim_start();
+            let rhs = rhs.strip_prefix("async ").unwrap_or(rhs).trim_start();
+            let is_function = rhs.starts_with("function")
+                || rhs.starts_with('(')
+                || (is_identifier(rhs.split(|c: char| !is_ident(c)).next().unwrap_or(""))
+                    && rhs.contains("=>")
+                    && rhs.find("=>").is_some_and(|arrow| arrow < 80));
+            if is_function {
+                count += 1;
+                if first.is_none() {
+                    let snippet_end = floor_boundary(text, (start + at + 700).min(text.len()));
+                    first = Some(text[start + at..snippet_end].trim().to_owned());
+                }
+            }
+        }
+        from = at + name.len();
+        if count > 8 {
+            break;
+        }
+    }
+    (count, first)
+}
+
 /// Primitives worth naming when they appear in a definition snippet.
 const PRIMITIVES: &[(&str, &str)] = &[
     ("crypto.subtle.sign", "WebCrypto sign (HMAC)"),
@@ -309,6 +554,11 @@ struct Walker<'a> {
     text: &'a str,
     steps: Vec<ChainStep>,
     visited: Vec<String>,
+    /// Function scopes enclosing the header assignment, innermost
+    /// first. Parameters of these scopes are terminal inputs, and
+    /// assignments are only followed inside these scopes.
+    scopes: Vec<Scope>,
+    header_pos: usize,
 }
 
 impl Walker<'_> {
@@ -341,7 +591,31 @@ impl Walker<'_> {
                 return;
             }
             self.visited.push(expr.to_owned());
-            match assignment_before(self.text, expr, use_pos) {
+            // A parameter of an enclosing function is supplied by the
+            // caller (for a header transformer, the request/config
+            // object). It is terminal: never resolve it to a
+            // same-named assignment in an unrelated function. A local
+            // assignment in a scope inside the parameter's scope still
+            // shadows it, so only stop when no such assignment exists
+            // between the parameter's body start and the use.
+            if let Some(scope) = self
+                .scopes
+                .iter()
+                .find(|s| s.params.iter().any(|p| p == expr))
+            {
+                let shadowed = assignment_in_scopes(self.text, expr, use_pos, &self.scopes)
+                    .is_some_and(|(pos, _)| pos > scope.body_start);
+                if !shadowed {
+                    self.push(
+                        format!("{expr} (function parameter)"),
+                        format!("{expr} is a parameter of the enclosing function, supplied by its caller (for a header transformer, the request/config object). Terminal input: not followed into same-named assignments in other scopes."),
+                        "correlated",
+                        None,
+                    );
+                    return;
+                }
+            }
+            match assignment_in_scopes(self.text, expr, use_pos, &self.scopes) {
                 Some((pos, assigned)) => {
                     self.push(
                         format!("{expr} = {assigned}"),
@@ -401,12 +675,22 @@ impl Walker<'_> {
                 }
                 return;
             }
-            let (count, snippet) = definitions(self.text, leaf);
-            if count == usize::MAX {
+            // Single-letter minified callees are followed only when
+            // exactly one function assignment to that name exists near
+            // the header site; otherwise they stay honestly ambiguous.
+            let (count, snippet) = if leaf.len() < 2 {
+                single_letter_definition(self.text, leaf, self.header_pos)
+            } else {
+                definitions(self.text, leaf)
+            };
+            if leaf.len() < 2 && count != 1 {
                 self.push(
                     format!("{leaf}(...): definition not followed"),
-                    "Single-letter minified name: defined in too many places to pick one honestly."
-                        .into(),
+                    if count == 0 {
+                        "Single-letter minified name: no function assignment to it near the header site in retained source.".into()
+                    } else {
+                        format!("Single-letter minified name: {count} function assignments to it near the header site, too many to pick one honestly.")
+                    },
                     "guess",
                     None,
                 );
@@ -520,6 +804,8 @@ pub fn analyze(text: &str, header: &str, offset: usize) -> Option<Chain> {
         text,
         steps: Vec::new(),
         visited: Vec::new(),
+        scopes: scopes_enclosing(text, pos),
+        header_pos: pos,
     };
     walker.push(
         format!("{header} = {expr}"),
@@ -642,11 +928,55 @@ mod tests {
 
     #[test]
     fn ambiguous_single_letter_definition_is_honest() {
-        let offset = SNIPPET.find("X-R-HASH").unwrap();
-        let chain = analyze(SNIPPET, "X-R-HASH", offset).expect("chain");
+        // A second function assignment to `t` near the header site
+        // makes the single-letter callee honestly ambiguous.
+        let text = format!("var t=q=>q;{SNIPPET}");
+        let offset = text.find("X-R-HASH").unwrap();
+        let chain = analyze(&text, "X-R-HASH", offset).expect("chain");
         assert!(chain
             .steps
             .iter()
             .any(|s| s.detail.contains("Single-letter")));
+    }
+
+    #[test]
+    fn unique_single_letter_definition_is_followed() {
+        let offset = SNIPPET.find("X-R-HASH").unwrap();
+        let chain = analyze(SNIPPET, "X-R-HASH", offset).expect("chain");
+        assert!(
+            chain.steps.iter().any(|s| s.title == "t definition"),
+            "{:?}",
+            chain.steps.iter().map(|s| &s.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn request_parameter_is_not_resolved_in_unrelated_scope() {
+        // Damian's session: `o` is the transformer parameter, but an
+        // unrelated function nearby assigns `o` from getUser. The
+        // chain must stop at the parameter, never reach getUser.
+        let text = format!(
+            "async function load(a){{const o=await this.userRepository.getUser(a);return o}}{SNIPPET}"
+        );
+        let offset = text.find("X-R-HASH").unwrap();
+        let chain = analyze(&text, "X-R-HASH", offset).expect("chain");
+        let titles: Vec<&str> = chain.steps.iter().map(|s| s.title.as_str()).collect();
+        assert!(
+            titles.iter().any(|t| *t == "o (function parameter)"),
+            "{titles:?}"
+        );
+        assert!(
+            !chain
+                .steps
+                .iter()
+                .any(|s| s.title.contains("getUser") || s.detail.contains("getUser")),
+            "{titles:?}"
+        );
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.contains("d = await r.createHash(c,n)")),
+            "{titles:?}"
+        );
     }
 }
