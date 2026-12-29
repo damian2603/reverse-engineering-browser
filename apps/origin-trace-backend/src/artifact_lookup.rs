@@ -111,7 +111,7 @@ fn index(root: &Path) -> Shared {
 /// What `read` answers from the index of the manifest under `root`, once more
 /// when the first try meets a damaged index. Every caller reads this way, so
 /// an action that needs a record gets it without being run twice itself.
-fn with<T>(root: &Path, mut read: impl FnMut(&mut ArtifactIndex) -> Result<T>) -> Result<T> {
+fn with<T, E>(root: &Path, mut read: impl FnMut(&mut ArtifactIndex) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
     let index = index(root);
     let mut index = lock(&index);
     index_db::again(|| read(&mut index))
@@ -126,7 +126,14 @@ pub fn close() {
 /// The validated manifest record of `id`, from the whole manifest.
 pub fn find(root: &Path, id: &str, deadline: Instant) -> Result<Value> {
     match with(root, |index| index.find(id, deadline)) {
-        Err(error) if error.status == 404 => {
+        // A complete index (caught up, no line left out, every counted
+        // record indexed) already proves absence: scanning the whole
+        // manifest again on every pending retry only serialised the
+        // header/payload reads behind a growing file. The scan remains
+        // the authority whenever the index cannot prove completeness,
+        // e.g. a row it lost or a line it left out.
+        Err((error, true)) => Err(error),
+        Err((error, false)) if error.status == 404 => {
             // The manifest, not its index, is the authority: a record
             // the scan holds is served however the index stands, and
             // only a scan that also holds none answers absent.
@@ -141,20 +148,21 @@ pub fn find(root: &Path, id: &str, deadline: Instant) -> Result<Value> {
                 _ => Err(duplicate(id)),
             }
         }
-        answer => answer,
+        Err((error, _)) => Err(error),
+        Ok(value) => Ok(value),
     }
 }
 
 /// The validated manifest records of `ids` the manifest has, keyed by ID,
 /// after one catch-up for all of them.
 pub fn find_many(root: &Path, ids: &[&str], deadline: Instant) -> Result<HashMap<String, Value>> {
-    let mut found = with(root, |index| index.find_many(ids, deadline))?;
+    let (mut found, complete) = with(root, |index| index.find_many(ids, deadline))?;
     let missing: Vec<&str> = ids
         .iter()
         .copied()
         .filter(|id| !found.contains_key(*id))
         .collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() && !complete {
         // As `find`: what the index does not hold, the manifest scan
         // decides, so a lagging index never reads as absent.
         let scanned =
@@ -330,24 +338,56 @@ impl ArtifactIndex {
         index_db::record(connection, file, start, end, |line| parse(line).ok())
     }
 
-    fn find(&mut self, id: &str, deadline: Instant) -> Result<Value> {
-        let Some(mut ready) = self.ready(deadline)? else {
-            return Err(not_found(&Unreadable::default()));
+    /// The record, or the error and whether the index proved the whole
+    /// manifest complete, so absence needs no confirming scan.
+    fn find(&mut self, id: &str, deadline: Instant) -> std::result::Result<Value, (Error, bool)> {
+        let ready = self.ready(deadline).map_err(|error| (error, false))?;
+        let Some(mut ready) = ready else {
+            // No manifest at all: a scan would find the same nothing.
+            return Err((not_found(&Unreadable::default()), true));
         };
-        if self.is_duplicate(&ready, id)? {
-            return Err(duplicate(id));
+        if self.is_duplicate(&ready, id).map_err(|error| (error, false))? {
+            return Err((duplicate(id), true));
         }
-        match self.found(&mut ready, id)? {
+        match self.found(&mut ready, id).map_err(|error| (error, false))? {
             Some(value) => Ok(value),
             None => {
                 let connection = self.index.sidecar().connection();
-                let mut lines = Unreadable::read(connection, &ready.position, LINE)?;
+                let mut lines = Unreadable::read(connection, &ready.position, LINE)
+                    .map_err(|error| (error, false))?;
+                // A torn tail is a record still being written, not a
+                // complete line the index left out: it cannot hold the
+                // record either, so it does not force a scan.
+                let complete = lines.lines == 0 && self.index_complete(&ready);
                 if ready.torn {
                     lines.push(ready.position.indexed_to, ready.position.file_end, CUT_OFF);
                 }
-                Err(not_found(&lines))
+                Err((not_found(&lines), complete))
             }
         }
+    }
+
+    /// Every record the fold counted is still indexed. A row the index
+    /// lost makes the counts disagree, and the manifest scan then stays
+    /// the authority for the missing record.
+    fn index_complete(&mut self, ready: &Ready) -> bool {
+        if !ready.position.caught_up(RECORD_BYTES as u64) {
+            return false;
+        }
+        let connection = self.index.sidecar().connection();
+        let counted: Option<i64> = connection
+            .query_row("SELECT COALESCE(SUM(count), 0) FROM kinds", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten();
+        let indexed: Option<i64> = connection
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        counted.is_some() && counted == indexed
     }
 
     /// Whether more than one record has this ID.
@@ -364,11 +404,16 @@ impl ArtifactIndex {
                 .sql()?)
     }
 
-    /// The records of `ids` the manifest has exactly once.
-    fn find_many(&mut self, ids: &[&str], deadline: Instant) -> Result<HashMap<String, Value>> {
+    /// The records of `ids` the manifest has exactly once, and whether
+    /// the index proved the whole manifest complete (see `find`).
+    fn find_many(
+        &mut self,
+        ids: &[&str],
+        deadline: Instant,
+    ) -> Result<(HashMap<String, Value>, bool)> {
         let mut found = HashMap::new();
         let Some(mut ready) = self.ready(deadline)? else {
-            return Ok(found);
+            return Ok((found, true));
         };
         for &id in ids {
             if !self.is_duplicate(&ready, id)?
@@ -377,7 +422,16 @@ impl ArtifactIndex {
                 found.insert(id.to_owned(), value);
             }
         }
-        Ok(found)
+        let complete = found.len() == ids.len()
+            || (Unreadable::read(
+                self.index.sidecar().connection(),
+                &ready.position,
+                LINE,
+            )?
+            .lines
+                == 0
+                && self.index_complete(&ready));
+        Ok((found, complete))
     }
 
     fn found(&mut self, ready: &mut Ready, id: &str) -> Result<Option<Value>> {

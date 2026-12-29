@@ -36,7 +36,7 @@ const context = createContext({
   }
 });
 runInContext(`${source};globalThis.api={trafficHeaderLines, trafficHeaderHops, renderTrafficHeaders,
-  trafficHeadersLostTotal, trafficHeadersLostLines, trafficHeadersLostNotice, trafficLateHeaderRecords};`, context);
+  trafficHeadersLostTotal, trafficHeadersLostLines, trafficHeadersLostNotice, trafficLateHeaderRecords, trafficPendingRetryDelay};`, context);
 const {api} = context;
 const panel = document.getElementById('panel');
 const sha = text => createHash('sha256').update(text).digest('hex');
@@ -284,10 +284,16 @@ assert.match(panel.textContent, /No header record was retained/, 'A complete rea
   const lateRender = () => api.renderTrafficHeaders(panel, lateRequest, lateRender);
   lateRender();
   await settle();
-  assert.match(panel.textContent, /Waiting for the retained block to reach the artifact store; retrying automatically/);
+  assert.match(panel.textContent, /Waiting for the retained block to reach the artifact store; retrying automatically… \(0 s\)/);
   assert.doesNotMatch(panel.textContent, /Could not read the retained block/);
+  // Fast first retries, then slower: 250/500/1000/2000 ms early, 5 s, 10 s.
+  assert.deepEqual([1, 2, 3, 4, 9].map(attempts => api.trafficPendingRetryDelay(attempts, 0)),
+    [250, 500, 1000, 2000, 2000]);
+  assert.equal(api.trafficPendingRetryDelay(20, 60000), 5000);
+  assert.equal(api.trafficPendingRetryDelay(40, 180000), 10000);
   blobs.set(late.artifactId, 'x-late: yes\r\n');
-  await new Promise(resolve => setTimeout(resolve, 2300));
+  // The first retry fires after ~250 ms, not the old flat 2 s.
+  await new Promise(resolve => setTimeout(resolve, 700));
   await settle();
   assert.match(panel.textContent, /x-late/);
   assert.match(panel.textContent, /yes/);

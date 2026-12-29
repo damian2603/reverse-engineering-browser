@@ -312,3 +312,22 @@ fn a_record_the_index_lost_is_found_from_the_manifest() {
     assert_eq!(found.len(), 2);
     assert!(found.contains_key("2"));
 }
+
+/// A pending artifact (record not yet acknowledged) against a complete
+/// index answers 404 from the index alone, and the same lookup finds the
+/// record once the receiver appends it. The full-manifest scan is kept
+/// for an index that cannot prove completeness (see
+/// `a_record_the_index_lost_is_found_from_the_manifest`).
+#[test]
+fn a_pending_record_answers_absent_then_appears_when_appended() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("manifest.jsonl");
+    fs::write(&path, record(1)).unwrap();
+    assert_eq!(lookup(root.path(), "2").unwrap_err().status, 404);
+    let found = find_many(root.path(), &["1", "2"], Instant::now() + LOOKUP_DEADLINE).unwrap();
+    assert_eq!(found.len(), 1);
+    append(&path, &record(2));
+    assert_eq!(lookup(root.path(), "2").unwrap()["artifact_id"], "2");
+    let found = find_many(root.path(), &["1", "2"], Instant::now() + LOOKUP_DEADLINE).unwrap();
+    assert_eq!(found.len(), 2);
+}

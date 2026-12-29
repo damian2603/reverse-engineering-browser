@@ -4,8 +4,10 @@
 // name's provenance across the session. Lists are read after a size and
 // SHA-256 check; every captured value is assigned as text.
 const TRAFFIC_COOKIE_RETRY_MS = 2000;
-const TRAFFIC_COOKIE_PENDING_ATTEMPTS = 90;
-const trafficCookieRetryDelay = attempts => Math.min(TRAFFIC_COOKIE_RETRY_MS * 2 ** Math.min(Math.max(attempts - 1, 0), 3), 10000);
+const TRAFFIC_COOKIE_PENDING_ATTEMPTS = 240;
+const trafficCookieRetryDelay = (attempts, pendingSince) => typeof trafficPendingRetryDelay === 'function'
+  ? trafficPendingRetryDelay(attempts, pendingSince ? Date.now() - pendingSince : 0)
+  : Math.min(250 * 2 ** Math.min(Math.max(attempts - 1, 0), 3), 2000);
 // A settled answer is read again once the store has changed, at most this often.
 const TRAFFIC_COOKIE_PROVENANCE_REFRESH_MS = 5000;
 const TRAFFIC_COOKIE_PROVENANCE_LISTS = 64;
@@ -102,13 +104,13 @@ function trafficCookieView(list, rerender) {
   if (refusal) return {status: 'refused', reason: typeof decodePayload === 'function' ? decodePayload(refusal) : ''};
   const key = `${list.sessionId}:${list.artifactId}:${list.sha256}`;
   const view = trafficCookieViews.get(key);
-  if (view && !(view.retryable && Date.now() - view.failedAt >= trafficCookieRetryDelay(view.attempts ?? 0))) return view;
+  if (view && !(view.retryable && Date.now() - view.failedAt >= trafficCookieRetryDelay(view.attempts ?? 0, view.pendingSince))) return view;
   trafficCookieViews.set(key, {status: 'loading', previous: view});
-  void trafficLoadCookieList(list, key, rerender, view?.attempts ?? 0);
+  void trafficLoadCookieList(list, key, rerender, view?.attempts ?? 0, view?.pendingSince ?? null);
   return view ?? {status: 'loading'};
 }
 
-async function trafficLoadCookieList(list, key, rerender, attempts = 0) {
+async function trafficLoadCookieList(list, key, rerender, attempts = 0, pendingSince = null) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   const mismatch = message => Object.assign(new Error(message), {integrity: true});
@@ -134,7 +136,8 @@ async function trafficLoadCookieList(list, key, rerender, attempts = 0) {
     const pending = error?.pending === true && attempts < TRAFFIC_COOKIE_PENDING_ATTEMPTS;
     view = {status: pending ? 'pending' : 'error', error: controller.signal.aborted ? 'timed out after 10 seconds'
       : String(error?.message ?? error).replace(/\.$/, ''), retryable: error?.integrity !== true,
-      attempts: attempts + 1, failedAt: Date.now()};
+      attempts: attempts + 1, failedAt: Date.now(),
+      pendingSince: pending ? (pendingSince ?? Date.now()) : null};
   } finally {
     clearTimeout(timeout);
   }
@@ -142,7 +145,8 @@ async function trafficLoadCookieList(list, key, rerender, attempts = 0) {
   trafficCookieViews.set(key, view);
   while (trafficCookieViews.size > 128) trafficCookieViews.delete(trafficCookieViews.keys().next().value);
   rerender?.();
-  if (view.retryable) setTimeout(() => rerender?.(), trafficCookieRetryDelay(view.attempts ?? 0));
+  if (view.retryable) setTimeout(() => rerender?.(),
+    Math.min(trafficCookieRetryDelay(view.attempts ?? 0, view.pendingSince), view.status === 'pending' ? 1000 : Infinity));
 }
 
 // What get_cookie_provenance read for one name; a failed read keeps the loaded view and raw positions.
@@ -323,9 +327,11 @@ function trafficCookieSection(id, title, list, rerender, {received, onProvenance
     differs ? 'This session\'s browser is of another Chromium version than the names of the reasons here, so a reason can be wrong.' : ''].filter(Boolean);
   if (notes.length) details.append(trafficNode('p', 'traffic-headers-note', notes.join(' ')));
   const view = trafficCookieView(list, rerender);
-  let key = `${id}|${list.sequenceNumber}|${view?.status ?? list.state}${differs ? '|names' : ''}`;
+  const waited = view?.status === 'pending' && view.pendingSince
+    ? Math.floor((Date.now() - view.pendingSince) / 1000) : '';
+  let key = `${id}|${list.sequenceNumber}|${view?.status ?? list.state}|${waited}${differs ? '|names' : ''}`;
   if (view && view.status !== 'ready') {
-    details.append(trafficNode('p', 'traffic-headers-note', view.status === 'pending' ? 'Waiting for the retained list to reach the artifact store; retrying automatically…'
+    details.append(trafficNode('p', 'traffic-headers-note', view.status === 'pending' ? `Waiting for the retained list to reach the artifact store; retrying automatically…${typeof trafficPendingElapsed === 'function' ? trafficPendingElapsed(view) : ''}`
         : view.status === 'loading' ? 'Loading retained cookies…'
       : view.status === 'refused' ? `The artifact receiver refused this list${view.reason ? `: ${view.reason}` : ''}.`
         : view.status === 'unavailable' ? 'Retained cookies are read from the local backend, not from a file.'

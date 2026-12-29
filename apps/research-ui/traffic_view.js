@@ -152,7 +152,7 @@ function trafficBodyContent(body, view) {
   }
   if (view.status === 'missing') {
     return {note: view.unknown ? 'The body artifact is not in the scanned range of the artifact manifest, so whether it was retained is unknown.'
-      : 'The body artifact is not in the artifact manifest yet: its acknowledgment is pending; retrying automatically…'};
+      : `The body artifact is not in the artifact manifest yet: its acknowledgment is pending; retrying automatically…${trafficPendingElapsed(view)}`};
   }
   if (view.status === 'unavailable') return {note: 'Retained bodies are read from the local backend, which this view does not have.'};
   if (view.status === 'error') {
@@ -174,6 +174,16 @@ function trafficArtifactRefused(event, record) {
   return event.type === 'artifact_capture_failed' && event.artifact_id === record.artifactId && event.session_id === record.sessionId &&
     !(typeof decodePayload === 'function' && decodePayload(event) === 'capture_ended_before_acknowledgment');
 }
+// A retained block is usually acknowledged within a second or two of the
+// record that names it, so pending reads retry fast at first (250 ms,
+// doubling to a 2 s cap for the first ~30 s) and only then slow to 5/10 s.
+// The old flat 2/4/8/10 s (headers/cookies) and 5 s (payload lookup) made
+// blocks that had already arrived wait seconds more before showing.
+const trafficPendingRetryDelay = (attempts, elapsedMs = 0) => elapsedMs < 30000
+  ? Math.min(250 * 2 ** Math.min(Math.max(attempts - 1, 0), 3), 2000)
+  : elapsedMs < 120000 ? 5000 : 10000;
+const trafficPendingElapsed = view => view?.pendingSince
+  ? ` (${Math.max(0, Math.floor((Date.now() - view.pendingSince) / 1000))} s)` : '';
 const TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS = 5000;
 const TRAFFIC_ARTIFACT_LOOKUP_ENTRIES = 256;
 const TRAFFIC_ARTIFACT_LOOKUP_PAGES = 8;
@@ -208,20 +218,27 @@ function createTrafficArtifactLookup({fetcher = (input, init) => fetch(input, in
       const known = entries.get(key);
       const retry = known && ['absent', 'unknown'].includes(known.status) && Date.now() >= known.retryAt;
       if (known && !retry) return known.status === 'loading' && known.previous ? known.previous : known;
-      const entry = {status: 'loading', previous: known};
+      const entry = {status: 'loading', previous: known,
+        attempts: known?.attempts ?? 0, pendingSince: known?.pendingSince ?? null};
       entries.delete(key);
       entries.set(key, entry);
       while (entries.size > TRAFFIC_ARTIFACT_LOOKUP_ENTRIES) entries.delete(entries.keys().next().value);
       read(record, after).then(result => Object.assign(entry, result), error => Object.assign(entry, {status: 'unknown', error: String(error?.message ?? error)}))
         .finally(() => {
-          entry.retryAt = Date.now() + TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS;
+          const pending = ['absent', 'unknown'].includes(entry.status);
+          entry.attempts = (entry.attempts ?? 0) + 1;
+          if (pending && !entry.pendingSince) entry.pendingSince = Date.now();
+          if (!pending) entry.pendingSince = null;
+          const delay = pending
+            ? trafficPendingRetryDelay(entry.attempts, Date.now() - (entry.pendingSince ?? Date.now()))
+            : TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS;
+          entry.retryAt = Date.now() + delay;
           onChange();
           // An absent/unknown record may be published a moment later;
-          // wake the view when the retry is due instead of waiting for
-          // the next unrelated refresh.
-          if (['absent', 'unknown'].includes(entry.status)) {
-            setTimeout(onChange, TRAFFIC_ARTIFACT_LOOKUP_RETRY_MS);
-          }
+          // wake the view when the retry is due (and every second while
+          // pending, so the waiting counter ticks) instead of waiting
+          // for the next unrelated refresh.
+          if (pending) setTimeout(onChange, Math.min(delay, 1000));
         });
       return known ?? entry;
     },

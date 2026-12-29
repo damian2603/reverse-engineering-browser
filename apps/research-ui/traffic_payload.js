@@ -577,6 +577,7 @@ function renderTrafficPayload(container, request, view, targetView = null) {
   const key = JSON.stringify([identity, body, request?.path, request?.target, request?.urlTruncated, request?.hostOnly,
     targetView?.status ?? null, targetView?.loaded ?? null, targetView?.unknown ?? null, targetView?.error ?? targetView?.reason ?? '',
     view?.status ?? null, view?.error ?? view?.reason ?? '', view?.verified ?? null, view?.received ?? null, view?.verifying ?? null,
+    view?.status === 'missing' && view.pendingSince ? Math.floor((Date.now() - view.pendingSince) / 1000) : null,
     Boolean(shown.model)]);
   if (container.dataset.renderKey === key) return;
   container.dataset.renderKey = key;

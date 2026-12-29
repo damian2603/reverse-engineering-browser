@@ -47,7 +47,7 @@
           if (found.status === 'loading') return {status: 'loading'};
           const named = found.status === 'found' && found.artifact.artifact_id === record.artifactId && found.artifact.kind === kind &&
             found.artifact.session_id === record.sessionId && found.artifact.creator_event_id === record.sequenceNumber;
-          if (!named) return {status: 'missing', unknown: found.status === 'unknown'};
+          if (!named) return {status: 'missing', unknown: found.status === 'unknown', pendingSince: found.pendingSince ?? null};
           artifact = found.artifact;
         }
         const key = `${artifact.session_id}:${artifact.artifact_id}:${artifact.sha256}`;
