@@ -570,6 +570,13 @@ impl App {
             self.indexes.clone(),
         );
         let root = self.options.artifacts.clone();
+        let (runtime_events, runtime_state) = match self.native_console.runtime_store() {
+            Some(store) => (store.events(), store.state()),
+            None => (
+                Vec::new(),
+                serde_json::json!({"enabled": false, "hook_active": false}),
+            ),
+        };
         self.cancellable(move |cancelled| {
             let (stack, stack_note) = match (request_id, process_id) {
                 (Some(request_id), Some(process_id)) => {
@@ -612,7 +619,7 @@ impl App {
                 }
                 _ => (None, "No signal profile was asked for, because the request root event is unknown here."),
             };
-            crate::value_trace::build(&root, &request, stack, stack_note, signals, signals_note, cancelled)
+            crate::value_trace::build_with_runtime(&root, &request, stack, stack_note, signals, signals_note, cancelled, &runtime_events, &runtime_state)
         })
         .await
     }

@@ -149,6 +149,10 @@ function valueTraceRender(panel, document_) {
     panel.append(valueTraceNode('p', 'value-trace-error', 'Malformed trace answer from the backend.'));
     return;
   }
+  if (document_.runtime_capture?.message) {
+    panel.append(valueTraceNode('p', 'value-trace-flow-note',
+      `Runtime hook: ${document_.runtime_capture.hook_active ? 'aktywny' : 'nieaktywny'} — ${document_.runtime_capture.message}`));
+  }
   if (document_.simple_flow && Array.isArray(document_.simple_flow.nodes)) {
     panel.append(valueTraceSimpleFlow(document_.simple_flow));
   }
@@ -193,6 +197,14 @@ function valueTraceRender(panel, document_) {
         item.append(chainList);
       }
     }
+    if (step.kind === 'runtime_capture' && Array.isArray(step.events)) {
+      const hits = valueTraceNode('ul', 'value-trace-matches');
+      for (const event of step.events) {
+        hits.append(valueTraceNode('li', '',
+          `${event.op ?? 'runtime'} ${event.algorithm ?? ''} ${event.name ?? ''} ${event.output_hex ?? event.value ?? ''}`.trim()));
+      }
+      item.append(hits);
+    }
     if (step.kind === 'runtime_evidence' && Array.isArray(step.headers)) {
       const hits = valueTraceNode('ul', 'value-trace-matches');
       for (const header of step.headers) {
@@ -222,17 +234,46 @@ function valueTraceRender(panel, document_) {
 // One header row's Trace value control plus its panel. The panel is a
 // sibling row so the header grid stays readable at narrow widths.
 function valueTraceControl(line, context) {
-  const button = valueTraceNode('button', 'traffic-header-copy value-trace-button', 'Trace value');
-  button.type = 'button';
-  button.setAttribute('aria-label', `Trace how the ${line.name} value arose`);
-  button.setAttribute('aria-expanded', 'false');
+  const button = valueTraceNode('span', 'value-trace-buttons');
+  const traceButton = valueTraceNode('button', 'traffic-header-copy value-trace-button', 'Trace value');
+  const hookButton = valueTraceNode('button', 'traffic-header-copy value-trace-hook-button',
+    'Hookuj to i powtórz request');
+  hookButton.type = 'button';
+  hookButton.title = 'Uzbrój automatyczny hook runtime dla tego headera i originu; potem powtórz akcję/request w Brave';
+  const hookStatus = valueTraceNode('span', 'value-trace-flow-note', '');
+  hookButton.addEventListener('click', async () => {
+    hookButton.disabled = true;
+    hookStatus.textContent = 'Uzbrajam hook…';
+    try {
+      const url = context?.url ? new URL(String(context.url)) : null;
+      if (!url) throw new Error('brak URL requestu, nie znam originu');
+      const response = await fetch('/api/runtime-capture/arm', {
+        method: 'POST', cache: 'no-store',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({origin: url.origin, name: line.name, value: line.value,
+          url: String(context.url), method: context?.method ?? null}),
+        signal: AbortSignal.timeout(30000)});
+      const answer = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(answer?.error ?? `backend returned ${response.status}`);
+      hookStatus.textContent = answer?.message ??
+        `Hook uzbrojony dla ${line.name} na ${url.origin}; powtórz akcję/request, potem otwórz Trace value przy nowym requeście.`;
+    } catch (error) {
+      hookStatus.textContent = `Hook nieuzbrojony: ${String(error?.message ?? error)}`;
+    } finally {
+      hookButton.disabled = false;
+    }
+  });
+  button.append(traceButton, hookButton, hookStatus);
+  traceButton.type = 'button';
+  traceButton.setAttribute('aria-label', `Trace how the ${line.name} value arose`);
+  traceButton.setAttribute('aria-expanded', 'false');
   const panel = valueTraceNode('div', 'value-trace-panel');
   panel.hidden = true;
   let loaded = false;
-  button.addEventListener('click', async () => {
+  traceButton.addEventListener('click', async () => {
     const open = panel.hidden;
     panel.hidden = !open;
-    button.setAttribute('aria-expanded', String(open));
+    traceButton.setAttribute('aria-expanded', String(open));
     if (!open || loaded) return;
     loaded = true;
     panel.replaceChildren(valueTraceNode('p', 'value-trace-status', 'Tracing this value in retained evidence…'));

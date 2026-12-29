@@ -17,10 +17,10 @@ use crate::{
     request_headers::Credentials,
 };
 use base64::{
-    engine::general_purpose::STANDARD as BASE64,
-    engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine,
+    Engine, engine::general_purpose::STANDARD as BASE64,
+    engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -709,8 +709,10 @@ fn simple_flow(request: &TraceRequest, chain: Option<&chain::Chain>, runtime: &[
                             .nth(1)
                             .and_then(|t| t.split(')').next())
                             .unwrap_or("?");
-                        (format!("losowe {size} bajtów, świeże dla każdego requestu"),
-                         "wartość runtime nieznana; jej kodowana postać może być w powiązanym headerze")
+                        (
+                            format!("losowe {size} bajtów, świeże dla każdego requestu"),
+                            "wartość runtime nieznana; jej kodowana postać może być w powiązanym headerze",
+                        )
                     }
                     Some(e) if flow_call(e).is_some() => {
                         let (c2, a2) = flow_call(e).unwrap();
@@ -759,9 +761,17 @@ fn simple_flow(request: &TraceRequest, chain: Option<&chain::Chain>, runtime: &[
                         for inner in &inner_args {
                             if params.iter().any(|p| p == inner) {
                                 let pid = format!("var:{inner}");
-                                add_node(&mut nodes, flow_node(&pid, inner.clone(),
-                                    "obiekt requestu przekazany do funkcji (metoda, URL, body…)",
-                                    None, "wartość runtime nieznana", "correlated"));
+                                add_node(
+                                    &mut nodes,
+                                    flow_node(
+                                        &pid,
+                                        inner.clone(),
+                                        "obiekt requestu przekazany do funkcji (metoda, URL, body…)",
+                                        None,
+                                        "wartość runtime nieznana",
+                                        "correlated",
+                                    ),
+                                );
                                 edges.push(json!({"from": pid, "to": arg_id,
                                     "label": "budowane z pól requestu", "confidence": "correlated"}));
                             }
@@ -896,6 +906,31 @@ pub fn build(
     signals: Option<Value>,
     signals_note: &str,
     cancelled: &AtomicBool,
+) -> Result<Value> {
+    build_with_runtime(
+        root,
+        request,
+        stack,
+        stack_note,
+        signals,
+        signals_note,
+        cancelled,
+        &[],
+        &Value::Null,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_runtime(
+    root: &Path,
+    request: &TraceRequest,
+    stack: Option<Value>,
+    stack_note: &str,
+    signals: Option<Value>,
+    signals_note: &str,
+    cancelled: &AtomicBool,
+    runtime_events: &[Value],
+    runtime_state: &Value,
 ) -> Result<Value> {
     request.validate()?;
     let session = request.session_id.as_deref();
@@ -1207,8 +1242,24 @@ pub fn build(
         "profile": signals,
     }));
 
+    let runtime_flow = crate::runtime_capture::runtime_flow(
+        &request.name,
+        &request.value,
+        runtime_events,
+        runtime_state,
+    );
+    if let Some(flow) = &runtime_flow {
+        steps.insert(1, json!({
+            "kind": "runtime_capture",
+            "confidence": "proven",
+            "title": "Runtime hook: prawdziwe wartości z wykonania".to_owned(),
+            "detail": "Automatyczny hook toola złapał operacje WebCrypto i ustawianie headerów dla tego (powtórzonego) requestu. To dowód runtime, nie analiza kodu; pierwotny wybrany request bez hooka pozostaje opisany statycznie poniżej.".to_owned(),
+            "events": flow["events"].clone(),
+            "hook_state": runtime_state,
+        }));
+    }
     let verdict = format!(
-        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Stage 1.7 shows a simple value-flow diagram and recipe on top, with detailed code cards collapsed below; proving which line ran for this request and what values entered the hash at runtime needs native header/crypto instrumentation (stage 2), and following the value through variables needs V8 taint tracking (stage 3).",
+        "{}{} {} earlier occurrence{} outside header blocks; {} source hit{} naming the header; {}; {}. Simple flow on top shows runtime values when the automatic hook captured this value, otherwise the static chain; detailed code cards are collapsed below. Following a value through arbitrary variables still needs V8 taint tracking (stage 3).",
         if chain_summaries.is_empty() {
             String::new()
         } else {
@@ -1237,7 +1288,8 @@ pub fn build(
         "value": request.value,
         "session_id": request.session_id,
         "verdict": verdict,
-        "simple_flow": simple_flow(request, first_chain.as_ref(), &runtime_headers),
+        "simple_flow": runtime_flow.clone().unwrap_or_else(|| simple_flow(request, first_chain.as_ref(), &runtime_headers)),
+        "runtime_capture": runtime_state,
         "steps": steps,
     }))
 }
@@ -1266,13 +1318,17 @@ mod tests {
         let texts: Vec<String> = variants(&hex_value).into_iter().map(|v| v.text).collect();
         assert!(texts.contains(&hex_value));
         assert!(texts.contains(&hex_value.to_ascii_uppercase()));
-        assert!(texts
-            .iter()
-            .any(|t| BASE64.decode(t).is_ok_and(|raw| raw.len() == 32)));
+        assert!(
+            texts
+                .iter()
+                .any(|t| BASE64.decode(t).is_ok_and(|raw| raw.len() == 32))
+        );
         let joined = variants("prefix.12345678abcdef.suffix");
-        assert!(joined
-            .iter()
-            .any(|v| v.kind == "segment" && v.text == "12345678abcdef" && v.confidence == "guess"));
+        assert!(
+            joined.iter().any(|v| v.kind == "segment"
+                && v.text == "12345678abcdef"
+                && v.confidence == "guess")
+        );
     }
 
     #[test]
@@ -1346,9 +1402,11 @@ mod tests {
                 .any(|l| l.contains("kodowane jako base64")),
             "{edge_labels:?}"
         );
-        assert!(edge_labels
-            .iter()
-            .any(|l| l.contains("budowane z pól requestu")));
+        assert!(
+            edge_labels
+                .iter()
+                .any(|l| l.contains("budowane z pól requestu"))
+        );
         let recipe = flow["recipe"].as_str().unwrap();
         assert!(
             recipe.contains("HMAC-SHA-256") && recipe.contains("sekretu"),

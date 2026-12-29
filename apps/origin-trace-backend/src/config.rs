@@ -61,6 +61,17 @@ pub struct Options {
     pub session_canvas_images: bool,
     #[arg(long, requires = "socket")]
     pub session_document_start: bool,
+    /// Automatic runtime capture: the backend arms its own WebCrypto and
+    /// header-setting hook for observed origins (document-start plus
+    /// evaluate into open documents). Explicit opt-in from the launcher
+    /// (--runtime-capture); without it nothing is injected automatically,
+    /// though a targeted arm from Traffic can still enable it live.
+    #[arg(long, requires = "socket")]
+    pub session_runtime_capture: bool,
+    /// Runtime values (key material, plaintext, header values) may be
+    /// recorded. Mirrors the launcher's --allow-sensitive-artifacts.
+    #[arg(long, requires = "socket")]
+    pub session_runtime_sensitive: bool,
     #[arg(long, requires = "socket")]
     pub session_request_stacks: bool,
     /// The launcher started this session as a complete recording, which keeps
@@ -302,6 +313,16 @@ impl Options {
             let path = directory.join(bundle);
             if path.is_file() {
                 return path;
+            }
+            // Windows package layout: the Console helper is reb-console.exe
+            // beside the backend, not the macOS bundle name. Without this
+            // fallback a live Windows session published binding.absent and
+            // the Console/document-start never connected.
+            if bundle == "OriginTraceNativeConsole" {
+                let windows = directory.join("reb-console.exe");
+                if windows.is_file() {
+                    return windows;
+                }
             }
         }
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -622,6 +622,181 @@ class LiveWasmTest(unittest.TestCase):
         self.assertIn("Live Wasm: off; pass --live-wasm", off)
 
 
+class RuntimeCaptureTest(unittest.TestCase):
+    """--runtime-capture (stage2-lite) + the Console helper name.
+
+    The backend's own default helper is OriginTraceNativeConsole
+    beside the backend; the Windows package ships reb-console.exe,
+    so backend_command always names it. Automatic capture is
+    labelled only with --runtime-capture, while sensitive runtime
+    values follow --allow-sensitive-artifacts alone, so a targeted
+    "Hookuj to" arm in a native-Console sensitive session without
+    automatic capture still carries its label.
+    """
+
+    def setUp(self):
+        self.paths = launcher.SessionPaths(Path("/sessions/42"), 42)
+        self.binaries = launcher.Binaries.from_build_dir(
+            Path("/build"), Path("/build/origin-trace-backend.exe"))
+
+    def backend(self, options):
+        return launcher.backend_command(
+            self.binaries, self.paths, options,
+            broker_pid=7, launcher_pid=8)
+
+    def test_backend_always_names_the_windows_console_helper(self):
+        for options in (
+                launcher.Options(),
+                launcher.Options(
+                    brave_binary=Path("/brave/brave.exe"),
+                    native_console=True),
+                launcher.Options(
+                    brave_binary=Path("/brave/brave.exe"),
+                    runtime_capture=True)):
+            backend = self.backend(options)
+            self.assertEqual(
+                backend[backend.index("--native-console") + 1],
+                str(self.binaries.console))
+            self.assertTrue(
+                backend[backend.index("--native-console") + 1]
+                .endswith("reb-console.exe"))
+
+    def test_capture_flag_only_when_runtime_capture_on(self):
+        off = self.backend(launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            native_console=True, allow_sensitive_artifacts=True))
+        self.assertNotIn("--session-runtime-capture", off)
+        on = self.backend(launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            runtime_capture=True))
+        self.assertIn("--session-runtime-capture", on)
+        self.assertIn("--session-document-start", on)
+
+    def test_sensitive_flag_follows_sensitive_artifacts_alone(self):
+        # Targeted arm: native Console + sensitive, no automatic
+        # capture -- the sensitive label must still travel.
+        targeted = self.backend(launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            native_console=True, allow_sensitive_artifacts=True))
+        self.assertIn("--session-runtime-sensitive", targeted)
+        self.assertNotIn("--session-runtime-capture", targeted)
+        both = self.backend(launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            runtime_capture=True, allow_sensitive_artifacts=True))
+        self.assertIn("--session-runtime-capture", both)
+        self.assertIn("--session-runtime-sensitive", both)
+        neither = self.backend(launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            runtime_capture=True))
+        self.assertNotIn("--session-runtime-sensitive", neither)
+        plain = self.backend(launcher.Options())
+        self.assertNotIn("--session-runtime-sensitive", plain)
+        self.assertNotIn("--session-runtime-capture", plain)
+
+    def test_runtime_capture_forces_console_and_document_start(self):
+        options = launcher.Options(
+            brave_binary=Path("/brave/brave.exe"),
+            runtime_capture=True, native_console=False,
+            console_document_start=False)
+        self.assertTrue(options.runtime_capture)
+        self.assertTrue(options.native_console)
+        self.assertTrue(options.console_document_start)
+        options.validate()
+        # Off by default, and forcing nothing then.
+        plain = launcher.Options(console_document_start=False)
+        self.assertFalse(plain.runtime_capture)
+        self.assertFalse(plain.native_console)
+        self.assertFalse(plain.console_document_start)
+
+    def test_refused_without_brave_binary(self):
+        with self.assertRaises(launcher.LauncherError) as caught:
+            launcher.Options(runtime_capture=True).validate()
+        self.assertIn("--runtime-capture needs --brave-binary",
+                      str(caught.exception))
+
+    def test_summary_on_off_targeted_and_sensitive(self):
+        on = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe"),
+                             runtime_capture=True),
+            "off"))
+        self.assertIn(
+            "Runtime capture: on; the tool automatically hooks "
+            "WebCrypto and header setting in observed origins "
+            "(no manual hook)", on)
+        self.assertIn(
+            "Hook active from injection/reload; first request "
+            "before injection may be missed", on)
+        self.assertIn("Sensitive runtime values: off", on)
+        sensitive = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe"),
+                             runtime_capture=True,
+                             allow_sensitive_artifacts=True),
+            "off"))
+        self.assertIn("Sensitive runtime values: allowed", sensitive)
+        targeted = "\n".join(launcher.session_summary_lines(
+            self.paths,
+            launcher.Options(brave_binary=Path("/brave/brave.exe"),
+                             native_console=True,
+                             allow_sensitive_artifacts=True),
+            "off"))
+        self.assertIn("automatic capture off", targeted)
+        self.assertIn("targeted 'Hookuj to' is available", targeted)
+        self.assertIn("Sensitive runtime values: allowed", targeted)
+        off = "\n".join(launcher.session_summary_lines(
+            self.paths, launcher.Options(), "off"))
+        self.assertIn(
+            "Runtime capture: off; pass --runtime-capture", off)
+        self.assertNotIn("Sensitive runtime values:", off)
+
+    def test_cli_runtime_capture_forces_console_and_document_start(self):
+        captured = {}
+
+        def fake_launch(session_root, binaries, options):
+            captured["options"] = options
+            return types.SimpleNamespace(
+                paths=self.paths, options=options, shields="off",
+                native_console_binding=None,
+                wait_for_session_end=lambda: None,
+                stop_all=lambda: None, recording_summary="",
+                child=lambda name: None)
+
+        base = ["--session-root", "/sessions",
+                "--build-dir", "/build",
+                "--backend", "/build/origin-trace-backend.exe",
+                "--brave-binary", "/brave/brave.exe"]
+        with mock.patch.dict(os.environ):
+            os.environ.pop("REB_BRAVE_COMPONENTS", None)
+            os.environ.pop("REB_CONSOLE_DOCUMENT_START", None)
+            with mock.patch.object(launcher, "launch", fake_launch):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    # No --native-console, explicit document-start
+                    # opt-out: --runtime-capture forces both on.
+                    result = launcher.main(
+                        base + ["--runtime-capture",
+                                "--no-console-document-start"])
+                self.assertEqual(result, 0)
+                options = captured["options"]
+                self.assertTrue(options.runtime_capture)
+                self.assertTrue(options.native_console)
+                self.assertTrue(options.console_document_start)
+                self.assertIn("Runtime capture: on", out.getvalue())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    result = launcher.main(
+                        base + ["--no-runtime-capture",
+                                "--native-console",
+                                "--allow-sensitive-artifacts"])
+                self.assertEqual(result, 0)
+                options = captured["options"]
+                self.assertFalse(options.runtime_capture)
+                self.assertTrue(options.native_console)
+                self.assertIn("targeted 'Hookuj to' is available",
+                              out.getvalue())
+
+
 class NativeConsoleBindingTest(unittest.TestCase):
     """--native-console: the binding is read back, never guessed.
 

@@ -85,7 +85,26 @@ Brave receives the --reb-native-console* switches only from a
 binding that validates whole. Absent, late or malformed is not
 fatal and grants nothing: capture starts without the switches and
 the summary says so, never with socket/token/session values the
-launcher guessed itself.
+launcher guessed itself. The backend is always told the Windows
+Console helper by name (--native-console reb-console.exe): its own
+default looks for OriginTraceNativeConsole beside the backend,
+which is not the helper this package ships, so the binding would
+never be armed.
+
+With --runtime-capture the backend is labelled
+--session-runtime-capture and automatically hooks WebCrypto and
+header setting in observed origins; no manual hook is needed. It
+implies the live Console binding and document-start permission
+(native_console and console_document_start are forced on), and it
+needs Brave, like --native-console. The hook is active from
+injection/reload, so a first request made before injection may be
+missed. Without --runtime-capture, a --native-console session can
+still arm a targeted hook ("Hookuj to") from the UI. Sensitive
+runtime values follow --allow-sensitive-artifacts alone: the
+backend is labelled --session-runtime-sensitive whenever sensitive
+artifacts are allowed, with or without automatic runtime capture,
+so a targeted arm in a sensitive native-Console session is not
+refused for a label the launcher withheld.
 
 A recorder that dies while Brave runs is started again with the
 identical arguments, as on macOS (session-end.sh
@@ -391,6 +410,12 @@ class Options:
     # Permission only (options.sh REB_CONSOLE_DOCUMENT_START, default
     # on): Brave gets the switch only with a validated binding.
     console_document_start: bool = True
+    # Automatic runtime capture (stage2-lite): the backend hooks
+    # WebCrypto and header setting in observed origins itself, with
+    # no manual hook. It rides the live Console binding at
+    # document-start, so __post_init__ forces both on; naming it is
+    # the operator's consent to that implication.
+    runtime_capture: bool = False
     native_debugger: bool = False
     live_wasm: bool = False
     # Request initiator stacks (options.sh REB_NATIVE_REQUEST_STACKS):
@@ -407,6 +432,14 @@ class Options:
     def __post_init__(self) -> None:
         if self.brave_components is not None and not self.shields_lists:
             object.__setattr__(self, "shields_lists", True)
+        if self.runtime_capture:
+            # The automatic hook is armed through the live Console
+            # binding at document-start; without either it could
+            # never inject, and the summary would claim a capture
+            # nothing performs. Force both, as brave_components
+            # forces shields_lists above.
+            object.__setattr__(self, "native_console", True)
+            object.__setattr__(self, "console_document_start", True)
         if self.request_stacks is None:
             object.__setattr__(
                 self, "request_stacks",
@@ -439,6 +472,13 @@ class Options:
             if not self.webview_runtime_dir.is_absolute():
                 raise LauncherError(
                     "WebView2 runtime dir must be an absolute path")
+        if self.runtime_capture and self.brave_binary is None:
+            # Checked before --native-console, which runtime capture
+            # implies: name the flag the operator actually passed.
+            raise LauncherError(
+                "--runtime-capture needs --brave-binary: the "
+                "automatic WebCrypto/header hook is injected into "
+                "Brave through the live Console binding")
         if self.native_console and self.brave_binary is None:
             # The binding is read back for the capture browser;
             # without Brave nothing would connect it, and the summary
@@ -682,6 +722,11 @@ def backend_command(
         command += ["--artifact-receiver-pid", str(artifact_receiver_pid)]
     command += [
         "--native-console-live-directory", str(paths.native_console_dir),
+        # Always name the Windows helper: left to itself the backend
+        # looks for OriginTraceNativeConsole beside its own binary,
+        # but the Windows package ships reb-console.exe, so the live
+        # binding was never armed and Brave got no Console switches.
+        "--native-console", str(binaries.console),
     ]
     # The backend serves the Origin Trace UI from research-ui assets.
     # In the release package they sit beside bin/ (../research-ui from
@@ -716,6 +761,17 @@ def backend_command(
         # Label only, as helpers.sh: permits a confirmed rule later,
         # arms nothing now.
         command.append("--session-document-start")
+    if options.runtime_capture:
+        # Automatic hook in observed origins; runtime_capture has
+        # already forced the binding + document-start it rides on.
+        command.append("--session-runtime-capture")
+    if options.allow_sensitive_artifacts:
+        # Sensitive runtime values follow the sensitive-artifacts
+        # consent alone, not automatic capture: a targeted
+        # "Hookuj to" arm in a --native-console
+        # --allow-sensitive-artifacts session (no --runtime-capture)
+        # must carry the label too, or the backend refuses it.
+        command.append("--session-runtime-sensitive")
     if options.native_debugger:
         # The identical string Brave gets as --reb-native-debugger=<path>
         # (helpers.sh); unset, every pausing action is refused unsent.
@@ -2015,6 +2071,37 @@ def session_summary_lines(
             "Console document-start scripts: not permitted; pass "
             "--console-document-start (or REB_CONSOLE_DOCUMENT_START=1) "
             "to permit them for one session")
+    if options.runtime_capture:
+        lines.append(
+            "Runtime capture: on; the tool automatically hooks "
+            "WebCrypto and header setting in observed origins "
+            "(no manual hook). Hook active from injection/reload; "
+            "first request before injection may be missed. "
+            "Targeted 'Hookuj to' is also available")
+    elif options.native_console:
+        lines.append(
+            "Runtime capture: automatic capture off; targeted "
+            "'Hookuj to' is available in observed origins "
+            "(native Console on, no manual hook). Hook active "
+            "from injection/reload; first request before "
+            "injection may be missed. Pass --runtime-capture "
+            "to hook automatically instead")
+    else:
+        lines.append(
+            "Runtime capture: off; pass --runtime-capture to "
+            "automatically hook WebCrypto and header setting in "
+            "observed origins, or --native-console for targeted "
+            "'Hookuj to'")
+    if options.runtime_capture or options.native_console:
+        if options.allow_sensitive_artifacts:
+            lines.append(
+                "Sensitive runtime values: allowed for this "
+                "session (--allow-sensitive-artifacts); captured "
+                "values may contain secrets")
+        else:
+            lines.append(
+                "Sensitive runtime values: off; pass "
+                "--allow-sensitive-artifacts to allow them")
     if options.native_debugger:
         lines.append(
             "Pausing debugger: experiment on for this session; nothing "
@@ -3493,6 +3580,17 @@ def main(argv: list[str] | None = None) -> int:
              "permission only with a validated live Console binding, "
              "and it arms nothing by itself")
     parser.add_argument(
+        "--runtime-capture",
+        action=argparse.BooleanOptionalAction, default=False,
+        help="automatically hook WebCrypto and header setting in "
+             "observed origins (no manual hook); implies "
+             "--native-console and --console-document-start and "
+             "needs --brave-binary. The hook is active from "
+             "injection/reload, so a first request before "
+             "injection may be missed; --no-runtime-capture "
+             "turns it off (targeted 'Hookuj to' stays "
+             "available with --native-console)")
+    parser.add_argument(
         "--webview-host", action="store_true",
         help="open the Origin Trace UI in the WebView2 shell "
              "(reb-windows-host.exe from --build-dir); closing its "
@@ -3555,6 +3653,11 @@ def main(argv: list[str] | None = None) -> int:
                 brave_components=brave_components,
                 native_console=args.native_console,
                 console_document_start=console_document_start,
+                # Options forces native_console and
+                # console_document_start on with this (see
+                # __post_init__), even beside --no-console-
+                # document-start: the hook rides both.
+                runtime_capture=args.runtime_capture,
                 native_debugger=args.native_debugger,
                 live_wasm=args.live_wasm,
                 webview_host=args.webview_host,

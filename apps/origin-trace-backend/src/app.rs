@@ -746,6 +746,11 @@ impl App {
             "/api/analysis/vm/opcodes" => return self.opcode_workspace_route(q, headers).await,
             "/api/artifacts/search" => self.artifact_search_route(q).await?,
             "/api/value-trace" => self.value_trace_route(q).await?,
+            "/api/runtime-capture" => match self.native_console.runtime_store() {
+                Some(store) => store.state(),
+                None => json!({"enabled": false, "hook_active": false,
+                    "message": "Runtime hook niedostępny: sesja bez live Console bindingu. Uruchom sesję z --native-console --runtime-capture."}),
+            },
             _ if path.starts_with("/api/artifacts/") && path.ends_with("/text") => {
                 self.artifact_text_route(path, q).await?
             }
@@ -942,6 +947,14 @@ impl App {
                 .map_err(|_| Error::new(500, "Native debugger command failed"))?
             }
             "/api/native-console/actions" => self.native_console_action(value).await,
+            "/api/runtime-capture/arm" => {
+                // Targeted hook from Traffic: {origin, name, url, method}.
+                let origin = value["origin"].as_str().unwrap_or_default();
+                if !(origin.starts_with("http://") || origin.starts_with("https://")) {
+                    return Err(Error::bad("Hook target origin must be http(s)"));
+                }
+                self.native_console.arm_runtime_target(value.clone())
+            }
             "/api/js-invocation-sites/actions" => {
                 validation::schema("JsInvocationSiteAction", value, 400)?;
                 self.invocation_site_action(value).await

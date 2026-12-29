@@ -60,6 +60,7 @@ mod request_headers;
 mod request_index;
 mod request_stack;
 mod request_tabs;
+mod runtime_capture;
 mod result_cache;
 mod session_completeness;
 mod session_context;

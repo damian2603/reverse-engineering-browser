@@ -16,6 +16,7 @@ mod process;
 mod reads;
 mod refusals;
 mod running;
+mod runtime;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -138,6 +139,22 @@ impl NativeConsole {
     }
     pub async fn arm_live_bridge(&self) {
         self.inner.arm_live_bridge().await;
+        self.inner.start_runtime_loop();
+    }
+    pub fn runtime_store(&self) -> Option<crate::runtime_capture::Store> {
+        self.inner.runtime_store()
+    }
+    /// Targeted hook from Traffic: arm runtime capture for one selected
+    /// header/value/origin; the user repeats the request and Trace value
+    /// shows the runtime flow for the repeated request.
+    pub fn arm_runtime_target(&self, target: Value) -> Result<Value> {
+        let Some(store) = self.inner.runtime_store() else {
+            return Err(Error::new(503, "Runtime hook niedostępny: sesja bez live Console bindingu. Uruchom sesję z --native-console (i --allow-sensitive-artifacts dla wartości), potem Hookuj to.")
+                .with_code(Code::DependencyUnavailable));
+        };
+        store.arm_target(target);
+        self.inner.start_runtime_loop();
+        Ok(store.state())
     }
 }
 
@@ -167,6 +184,9 @@ struct Inner {
     // different next step from a capture started without the permission.
     live_document_start_permitted: bool,
     running: RunningSlot,
+    runtime: Option<crate::runtime_capture::Store>,
+    runtime_automatic: bool,
+    runtime_loop: std::sync::Mutex<runtime::RuntimeLoopState>,
     // Held by the one read of `state_within` that goes on, and what it read.
     reading: Arc<Mutex<()>>,
     last_state: std::sync::Mutex<Value>,
@@ -188,9 +208,26 @@ impl Inner {
             document_start_unconfirmed: AtomicBool::new(false),
             live_document_start_permitted: options.session_document_start,
             running: RunningSlot::default(),
+            runtime: (options.native_console_live_directory.is_some()
+                || options.session_runtime_capture)
+                .then(|| {
+                    crate::runtime_capture::Store::new(
+                        options
+                            .store
+                            .parent()
+                            .map(|parent| parent.join("runtime-capture.jsonl")),
+                        options.session_runtime_sensitive,
+                        options.session_runtime_capture,
+                    )
+                }),
+            runtime_automatic: options.session_runtime_capture,
+            runtime_loop: std::sync::Mutex::new(runtime::RuntimeLoopState::default()),
             reading: Arc::default(),
             last_state: std::sync::Mutex::new(json!({"state": "idle"})),
         }
+    }
+    pub(super) fn runtime_store(&self) -> Option<crate::runtime_capture::Store> {
+        self.runtime.clone()
     }
     fn unavailable_message(&self, session: &Session) -> &'static str {
         if session.live && self.live_document_start_permitted {
