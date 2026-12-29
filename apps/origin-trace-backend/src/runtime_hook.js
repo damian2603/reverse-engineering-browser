@@ -38,9 +38,11 @@
   ensureQueue();
 
   var emitting = false;
+  var suppress = 0;
   function emit(ev) {
     if (emitting) return;
     emitting = true;
+    suppress += 1;
     try {
       var s;
       try { s = JSON.stringify(ev); } catch (e) { return; }
@@ -54,6 +56,7 @@
         if (q.length > QUEUE_CAP) q.splice(0, q.length - QUEUE_CAP);
       }
     } catch (e) { /* never break the page */ } finally {
+      suppress -= 1;
       emitting = false;
     }
   }
@@ -94,6 +97,7 @@
 
   function bytesFrom(data) {
     // Returns a copied Uint8Array, or null if data is not string/BufferSource.
+    suppress += 1;
     try {
       if (typeof data === 'string') {
         return encoder ? encoder.encode(data) : null;
@@ -107,7 +111,7 @@
           Object.prototype.toString.call(data) === '[object ArrayBuffer]') {
         return new Uint8Array(data.slice(0));
       }
-    } catch (e) { return null; }
+    } catch (e) { return null; } finally { suppress -= 1; }
     return null;
   }
 
@@ -141,6 +145,11 @@
   // Assign <prefix>_length/_hex/_text/_truncated (and aliases) for a blob.
   // opts.secret: redact hex/text unless SENSITIVE.
   function assignData(ev, prefixes, data, opts) {
+    suppress += 1;
+    try { return assignDataInner(ev, prefixes, data, opts); }
+    finally { suppress -= 1; }
+  }
+  function assignDataInner(ev, prefixes, data, opts) {
     opts = opts || {};
     var bytes = bytesFrom(data);
     var text = null;
@@ -477,6 +486,123 @@
     });
   }
 
+
+  // ---- request/response body description -----------------------------------
+  // Payload provenance needs the body kind and fields, not "[object
+  // FormData]": string/JSON text, bytes, FormData and URLSearchParams
+  // fields (values only when SENSITIVE), Blob metadata.
+  function bodyField(name, value, extra) {
+    var entry = { name: String(name) };
+    if (extra) for (var k in extra) entry[k] = extra[k];
+    var text = (value === null || value === undefined) ? '' : String(value);
+    entry.value_length = text.length;
+    if (SENSITIVE) {
+      var capped = capString(text);
+      entry.value = capped.value;
+      entry.value_truncated = capped.truncated;
+    } else {
+      entry.value_redacted = true;
+      entry.value_truncated = false;
+    }
+    return entry;
+  }
+
+  function describeBody(ev, body) {
+    suppress += 1;
+    try { describeBodyInner(ev, body); } finally { suppress -= 1; }
+  }
+  function describeBodyInner(ev, body) {
+    try {
+      if (typeof body === 'string') {
+        var trimmed = body.trim();
+        ev.body_kind = (trimmed.startsWith('{') || trimmed.startsWith('[')) ? 'json' : 'text';
+        assignData(ev, ['input', 'body'], body, { secret: true });
+        return;
+      }
+      var bytes = bytesFrom(body);
+      if (bytes !== null) {
+        ev.body_kind = 'bytes';
+        assignData(ev, ['input', 'body'], bytes, { secret: true });
+        return;
+      }
+      var ctor = body && body.constructor && body.constructor.name;
+      if (ctor === 'URLSearchParams' && typeof body.forEach === 'function') {
+        ev.body_kind = 'urlsearchparams';
+        ev.fields = [];
+        body.forEach(function (value, name) {
+          if (ev.fields.length < 200) ev.fields.push(bodyField(name, value));
+        });
+        assignData(ev, ['input', 'body'], String(body), { secret: true });
+        return;
+      }
+      if (ctor === 'FormData' && typeof body.forEach === 'function') {
+        ev.body_kind = 'formdata';
+        ev.fields = [];
+        body.forEach(function (value, name) {
+          if (ev.fields.length >= 200) return;
+          if (value && typeof value === 'object' && typeof value.size === 'number') {
+            ev.fields.push(bodyField(name, '', {
+              filename: String(value.name || ''), type: String(value.type || ''),
+              size: value.size,
+            }));
+          } else {
+            ev.fields.push(bodyField(name, value));
+          }
+        });
+        ev.input_length = 0;
+        ev.body_length = 0;
+        return;
+      }
+      if (ctor === 'Blob' || ctor === 'File') {
+        ev.body_kind = 'blob';
+        ev.body_type = String(body.type || '');
+        ev.body_size = body.size;
+        ev.input_length = body.size;
+        ev.body_length = body.size;
+        return;
+      }
+      ev.body_kind = ctor ? String(ctor) : typeof body;
+      assignData(ev, ['input', 'body'], String(body), { secret: true });
+    } catch (e) { /* body description must not break the request */ }
+  }
+
+  // TextEncoder.encode and JSON.stringify: the two steps that usually
+  // turn a payload object into the bytes/text that is sent or encrypted.
+  var TextEncoderCtor = null;
+  try { TextEncoderCtor = G.TextEncoder || null; } catch (e) { TextEncoderCtor = null; }
+  if (TextEncoderCtor && TextEncoderCtor.prototype) {
+    installOn(TextEncoderCtor.prototype, 'encode', function (orig) {
+      return function (input) {
+        var result = orig.apply(this, arguments);
+        if (!emitting && suppress === 0) {
+          try {
+            var ev = baseEvent('text_encode');
+            assignData(ev, ['input'], input === undefined ? '' : String(input), { secret: true });
+            assignData(ev, ['output'], result, { secret: true });
+            emit(ev);
+          } catch (e) {}
+        }
+        return result;
+      };
+    });
+  }
+  if (typeof JSON !== 'undefined' && JSON) {
+    installOn(JSON, 'stringify', function (orig) {
+      return function () {
+        var result = orig.apply(this, arguments);
+        if (!emitting && suppress === 0 && typeof result === 'string' && result.length <= CAP) {
+          try {
+            var ev = baseEvent('json_stringify');
+            ev.body_kind = 'json';
+            assignData(ev, ['output', 'body'], result, { secret: true });
+            emit(ev);
+          } catch (e) {}
+        }
+        return result;
+      };
+    });
+  }
+
   // ---- XMLHttpRequest --------------------------------------------------------------
   var xhrInfo = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
   var XHR = null;
@@ -527,6 +653,23 @@
         var bodyCopy = null;
         var hasBody = body !== null && body !== undefined;
         if (hasBody) { try { bodyCopy = bytesFrom(body); } catch (e) {} }
+        var xhrSelf = this;
+        try {
+          xhrSelf.addEventListener('loadend', function () {
+            if (emitting) return;
+            try {
+              var info = xhrInfo ? xhrInfo.get(xhrSelf) : null;
+              var ev = baseEvent('xhr_response');
+              ev.method = info ? info.method : '';
+              ev.request_url = info ? capString(info.request_url).value : '';
+              ev.status = xhrSelf.status;
+              var text = null;
+              try { text = xhrSelf.responseText; } catch (e) { text = null; }
+              if (typeof text === 'string') describeBody(ev, text);
+              emit(ev);
+            } catch (e) {}
+          }, { once: true });
+        } catch (e) {}
         var result = orig.apply(this, arguments);
         if (!emitting) {
           try {
@@ -547,8 +690,7 @@
               return entry;
             });
             if (hasBody) {
-              assignData(ev, ['input', 'body'],
-                bodyCopy !== null ? bodyCopy : body, { secret: true });
+              describeBody(ev, body);
             } else {
               ev.input_length = 0;
               ev.body_length = 0;
@@ -662,14 +804,31 @@
         ev.request_url = capString(requestUrl).value;
         ev.headers = extractHeaders(headers);
         ev.stack = trimmedStack();
-        if (hasBody) {
-          var bodyBytes = bytesFrom(body);
-          assignData(ev, ['input', 'body'],
-            bodyBytes !== null ? bodyBytes : String(body), { secret: true });
-        }
+        if (hasBody) describeBody(ev, body);
         emit(ev);
       } catch (e) { /* observation must not break fetch */ }
-      return orig.apply(this, arguments);
+      var fetchResult = orig.apply(this, arguments);
+      try {
+        if (fetchResult && typeof fetchResult.then === 'function') {
+          fetchResult.then(function (response) {
+            try {
+              if (!response || typeof response.clone !== 'function') return;
+              var clone = response.clone();
+              if (typeof clone.text !== 'function') return;
+              clone.text().then(function (text) {
+                if (emitting) return;
+                var rev = baseEvent('fetch_response');
+                rev.method = method;
+                rev.request_url = capString(requestUrl).value;
+                rev.status = response.status;
+                describeBody(rev, text);
+                emit(rev);
+              }, function () {});
+            } catch (e) {}
+          }, function () {});
+        }
+      } catch (e) {}
+      return fetchResult;
     };
   });
 

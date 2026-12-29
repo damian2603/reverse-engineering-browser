@@ -346,10 +346,18 @@ function trafficPayloadReadButton(action, label, key) {
   return button;
 }
 
-function trafficPayloadBodySection(body, view, shown, panel) {
+function trafficPayloadBodySection(body, view, shown, panel, request = null) {
   const {element, head} = trafficPayloadSection('payload', 'Request Payload', body?.contentType ?? '');
   element.dataset.state = body === undefined ? 'none' : body === null ? 'missing' : body.malformed ? 'malformed' : body.state;
   const note = text => {if (text) element.append(trafficNode('p', 'traffic-payload-note', text));};
+  // Targeted payload hook + provenance, same flow as headers: arm,
+  // repeat the request, Trace payload shows the runtime flow.
+  if (request && typeof payloadTraceControl === 'function') {
+    const bodyText = shown.model?.text ?? '';
+    const control = payloadTraceControl(request, body, bodyText, shown);
+    head.append(control.button);
+    element.append(control.panel);
+  }
   const inert = {name: 'payload', element, render() {}, search: () => [], reveal: () => null, progress() {}, copy: () => null, copyAll: () => null, dispose() {}};
   const model = shown.model;
   if (body === undefined) {
@@ -631,7 +639,7 @@ function renderTrafficPayload(container, request, view, targetView = null) {
       return selected ?? fallback?.copyAll(asJson) ?? null;
     }
   };
-  panel.sections = [query ? trafficPayloadQuerySection(query, shown, panel) : null, trafficPayloadBodySection(body, view, shown, panel)].filter(Boolean);
+  panel.sections = [query ? trafficPayloadQuerySection(query, shown, panel) : null, trafficPayloadBodySection(body, view, shown, panel, request)].filter(Boolean);
   const notices = [body?.state === 'captured_truncated' ? trafficBodyCapture(body) : '', query?.cut ?? ''].filter(Boolean);
   const nodes = [];
   if (notices.length) {

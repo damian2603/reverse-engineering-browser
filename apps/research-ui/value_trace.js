@@ -231,6 +231,93 @@ function valueTraceRender(panel, document_) {
   panel.append(details);
 }
 
+
+// Arm the targeted runtime hook for one selected value (header or
+// payload) and poll the real hook state into the status element.
+async function runtimeHookArm(target, status, button) {
+  if (button) button.disabled = true;
+  status.textContent = 'Uzbrajam hook…';
+  try {
+    const response = await fetch('/api/runtime-capture/arm', {
+      method: 'POST', cache: 'no-store',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(target),
+      signal: AbortSignal.timeout(30000)});
+    const answer = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(answer?.error ?? `backend returned ${response.status}`);
+    status.textContent = answer?.message ??
+      `Hook uzbrojony dla ${target.name} na ${target.origin}; powtórz akcję/request, potem otwórz Trace value przy nowym requeście.`;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const stateResponse = await fetch('/api/runtime-capture',
+        {cache: 'no-store', signal: AbortSignal.timeout(10000)}).catch(() => null);
+      const state = await stateResponse?.json().catch(() => null);
+      if (!state?.message) break;
+      status.textContent =
+        `Runtime hook: ${state.hook_active ? 'aktywny' : 'nieaktywny'} — ${state.message}`;
+      if (state.hook_active) break;
+    }
+  } catch (error) {
+    status.textContent = `Hook nieuzbrojony: ${String(error?.message ?? error)}`;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// Payload provenance controls for the Payload tab: hook this body and
+// repeat the request, then trace how the repeated body arose at runtime.
+function payloadTraceControl(request, body, bodyText, shown) {
+  const wrap = valueTraceNode('span', 'value-trace-buttons');
+  const hookButton = valueTraceNode('button', 'traffic-header-copy value-trace-hook-button',
+    'Hookuj to i powtórz request');
+  hookButton.type = 'button';
+  hookButton.title = 'Uzbrój automatyczny hook runtime dla tego payloadu; potem powtórz akcję/request w Brave';
+  const traceButton = valueTraceNode('button', 'traffic-header-copy value-trace-button', 'Trace payload');
+  traceButton.type = 'button';
+  traceButton.title = 'Pokaż, jak ten payload powstał (runtime po powtórzeniu requestu)';
+  const status = valueTraceNode('span', 'value-trace-flow-note', shown?.payloadHookStatus ?? '');
+  const panel = valueTraceNode('div', 'value-trace-panel');
+  panel.hidden = !shown?.payloadTraceOpen;
+  if (shown?.payloadTrace) valueTraceRender(panel, shown.payloadTrace);
+  const context = valueTraceContext(request, body);
+  hookButton.addEventListener('click', async () => {
+    try {
+      const url = context?.url ? new URL(String(context.url)) : null;
+      if (!url) throw new Error('brak URL requestu, nie znam originu');
+      await runtimeHookArm({origin: url.origin, name: 'payload',
+        value: String(bodyText ?? '').slice(0, 8192),
+        url: String(context.url), method: context?.method ?? null}, status, hookButton);
+    } catch (error) {
+      status.textContent = `Hook nieuzbrojony: ${String(error?.message ?? error)}`;
+    }
+    if (shown) shown.payloadHookStatus = status.textContent;
+  });
+  traceButton.addEventListener('click', async () => {
+    const open = panel.hidden;
+    panel.hidden = !open;
+    if (shown) shown.payloadTraceOpen = open;
+    if (!open) return;
+    panel.replaceChildren(valueTraceNode('p', 'value-trace-status', 'Tracing this payload in retained evidence…'));
+    try {
+      const line = {name: 'payload', value: String(bodyText ?? '').slice(0, 8192)};
+      const response = await fetch(`/api/value-trace?${valueTraceParams(line, context)}`,
+        {cache: 'no-store', signal: AbortSignal.timeout(60000)});
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        throw new Error(typeof failure?.error === 'string' ? failure.error : `backend returned ${response.status}`);
+      }
+      const document_ = await response.json();
+      if (shown) shown.payloadTrace = document_;
+      valueTraceRender(panel, document_);
+    } catch (error) {
+      panel.replaceChildren(valueTraceNode('p', 'value-trace-error',
+        `Trace payload failed: ${String(error?.message ?? error)}. Click Trace payload again to retry.`));
+    }
+  });
+  wrap.append(hookButton, traceButton, status);
+  return {button: wrap, panel};
+}
+
 // One header row's Trace value control plus its panel. The panel is a
 // sibling row so the header grid stays readable at narrow widths.
 function valueTraceControl(line, context) {
@@ -242,37 +329,13 @@ function valueTraceControl(line, context) {
   hookButton.title = 'Uzbrój automatyczny hook runtime dla tego headera i originu; potem powtórz akcję/request w Brave';
   const hookStatus = valueTraceNode('span', 'value-trace-flow-note', '');
   hookButton.addEventListener('click', async () => {
-    hookButton.disabled = true;
-    hookStatus.textContent = 'Uzbrajam hook…';
     try {
       const url = context?.url ? new URL(String(context.url)) : null;
       if (!url) throw new Error('brak URL requestu, nie znam originu');
-      const response = await fetch('/api/runtime-capture/arm', {
-        method: 'POST', cache: 'no-store',
-        headers: {'content-type': 'application/json'},
-        body: JSON.stringify({origin: url.origin, name: line.name, value: line.value,
-          url: String(context.url), method: context?.method ?? null}),
-        signal: AbortSignal.timeout(30000)});
-      const answer = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(answer?.error ?? `backend returned ${response.status}`);
-      hookStatus.textContent = answer?.message ??
-        `Hook uzbrojony dla ${line.name} na ${url.origin}; powtórz akcję/request, potem otwórz Trace value przy nowym requeście.`;
-      // The arm answer precedes injection; poll the real hook state so
-      // the operator sees active/inactive with its reason, not a claim.
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        const stateResponse = await fetch('/api/runtime-capture',
-          {cache: 'no-store', signal: AbortSignal.timeout(10000)}).catch(() => null);
-        const state = await stateResponse?.json().catch(() => null);
-        if (!state?.message) break;
-        hookStatus.textContent =
-          `Runtime hook: ${state.hook_active ? 'aktywny' : 'nieaktywny'} — ${state.message}`;
-        if (state.hook_active) break;
-      }
+      await runtimeHookArm({origin: url.origin, name: line.name, value: line.value,
+        url: String(context.url), method: context?.method ?? null}, hookStatus, hookButton);
     } catch (error) {
       hookStatus.textContent = `Hook nieuzbrojony: ${String(error?.message ?? error)}`;
-    } finally {
-      hookButton.disabled = false;
     }
   });
   button.append(traceButton, hookButton, hookStatus);
@@ -307,5 +370,5 @@ function valueTraceControl(line, context) {
 }
 
 if (typeof module === 'object' && module?.exports) {
-  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, valueTraceChainNode, valueTraceSimpleFlow, VALUE_TRACE_LABELS};
+  module.exports = {valueTraceParams, valueTraceContext, valueTraceMatchLine, valueTraceChainNode, valueTraceSimpleFlow, runtimeHookArm, payloadTraceControl, VALUE_TRACE_LABELS};
 }

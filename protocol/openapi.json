@@ -14425,8 +14425,8 @@
       "/api/runtime-capture/arm": {
         "post": {
           "operationId": "arm_runtime_capture_target",
-          "summary": "Arm the targeted runtime hook for one selected header/value",
-          "description": "Targeted hook from Traffic (Hookuj to i powtorz request): records the selected origin, header name/value and request, arms the tool's generic WebCrypto and header-setting hook for that origin (document-start for later documents, evaluate into documents already open), and answers the runtime capture state whose message tells the user to repeat the action/request so Trace value can show the runtime flow for the repeated request. Works in a session with --native-console alone; automatic capture from session start is the separate --runtime-capture launcher option. Sensitive runtime values are recorded only when the session allowed sensitive artifacts. 400: origin is not http(s) or the body is invalid. 503: the session has no live Console binding store; the error names the launcher flags to restart with. Never retried.",
+          "summary": "Arm the targeted runtime hook for one selected header/value/payload",
+          "description": "Targeted hook from Traffic (Hookuj to i powtorz request): records the selected origin, header name/value or payload body (name payload/response-payload, value is the body snippet) and request, arms the tool's generic WebCrypto, header-setting and body hook for that origin (document-start for later documents, evaluate into documents already open), and answers the runtime capture state whose message tells the user to repeat the action/request so Trace value can show the runtime flow for the repeated request. Works in a session with --native-console alone; automatic capture from session start is the separate --runtime-capture launcher option. Sensitive runtime values are recorded only when the session allowed sensitive artifacts. 400: origin is not http(s) or the body is invalid. 503: the session has no live Console binding store; the error names the launcher flags to restart with. Never retried.",
           "tags": [
             "native-console"
           ],
@@ -14436,7 +14436,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "Targeted runtime hook selection from Traffic: the header/value the user chose and the request it came from. origin must be http(s); the tool arms its generic WebCrypto/header hook for that origin and the user repeats the request.",
+                  "description": "Targeted runtime hook selection from Traffic: the header/value or payload body the user chose and the request it came from. name payload/response-payload targets the request/response body; origin must be http(s); the tool arms its generic WebCrypto/header/body hook for that origin and the user repeats the request.",
                   "required": [
                     "origin",
                     "name"
@@ -14452,7 +14452,7 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 256,
-                      "description": "Header or field name selected in Traffic."
+                      "description": "Header/field name selected in Traffic, or payload / response-payload for the request/response body."
                     },
                     "value": {
                       "type": [
@@ -14460,7 +14460,7 @@
                         "null"
                       ],
                       "maxLength": 8192,
-                      "description": "Selected value, captured content; used only to prioritise correlation.",
+                      "description": "Selected value or payload body snippet, captured content; used only to prioritise correlation.",
                       "x-reb-content": true
                     },
                     "url": {

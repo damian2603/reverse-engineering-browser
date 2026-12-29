@@ -135,7 +135,12 @@ impl Store {
         let mut inner = self.inner.lock().unwrap();
         inner.state["message"] = json!(format!(
             "Hook uzbrojony dla {} na {}; powtórz akcję/request, a Trace value pokaże runtime przepływ dla powtórzonego requestu.",
-            target["name"].as_str().unwrap_or("wartości"),
+            match target["name"].as_str() {
+                Some("payload") => "payloadu (request body)",
+                Some("response-payload") => "payloadu odpowiedzi (response body)",
+                Some(name) => name,
+                None => "wartości",
+            },
             target["origin"].as_str().unwrap_or("origin")
         ));
         inner.target = Some(target);
@@ -150,6 +155,7 @@ fn redact(event: &mut Value) {
     const SECRET_FIELDS: &[&str] = &[
         "input_text",
         "output_text",
+        "body_text",
         "key_text",
         "value",
         "plaintext",
@@ -161,6 +167,17 @@ fn redact(event: &mut Value) {
                 && value.as_str().is_some_and(|text| !text.is_empty())
             {
                 *value = json!("[redacted: sensitive artifacts off]");
+            }
+        }
+        for list in ["headers", "fields"] {
+            if let Some(entries) = object.get_mut(list).and_then(Value::as_array_mut) {
+                for entry in entries {
+                    if let Some(value) = entry.get_mut("value")
+                        && value.as_str().is_some_and(|text| !text.is_empty())
+                    {
+                        *value = json!("[redacted]");
+                    }
+                }
             }
         }
         if let Some(headers) = object.get_mut("headers").and_then(Value::as_array_mut) {
@@ -192,10 +209,219 @@ fn matches_value(event: &Value, value: &str) -> bool {
     .any(|field| text(event, field).is_some_and(|held| held.eq_ignore_ascii_case(value)))
 }
 
+/// Builds the simple runtime flow for a request/response payload body:
+/// the send event that carried the body, the operation that produced it
+/// (encrypt output, JSON.stringify, TextEncoder) and its plaintext/key
+/// inputs. `value` is the retained body text (or its snippet); matching
+/// is by body equality/prefix, then by the armed target url/method.
+pub fn payload_flow(name: &str, value: &str, events: &[Value], state: &Value) -> Option<Value> {
+    let response = name.contains("response");
+    let send_ops: &[&str] = if response {
+        &["fetch_response", "xhr_response"]
+    } else {
+        &["fetch", "xhr_send"]
+    };
+    let body_of = |event: &Value| {
+        text(event, "body_text")
+            .or_else(|| text(event, "input_text"))
+            .or_else(|| text(event, "body_hex"))
+    };
+    let target = &state["target"];
+    let target_url = text(target, "url");
+    let target_method = text(target, "method");
+    let send = events
+        .iter()
+        .rev()
+        .find(|event| {
+            send_ops.contains(&event["op"].as_str().unwrap_or_default())
+                && body_of(event).is_some_and(|body| {
+                    body == value
+                        || (!value.is_empty()
+                            && (body.starts_with(value) || value.starts_with(&body)))
+                })
+        })
+        .or_else(|| {
+            events.iter().rev().find(|event| {
+                send_ops.contains(&event["op"].as_str().unwrap_or_default())
+                    && target_url.as_ref().is_some_and(|url| {
+                        text(event, "request_url").is_some_and(|held| {
+                            held == *url || url.starts_with(&held) || held.starts_with(url)
+                        })
+                    })
+                    && target_method.as_ref().is_none_or(|method| {
+                        text(event, "method").is_some_and(|held| held.eq_ignore_ascii_case(method))
+                    })
+                    && (body_of(event).is_some() || event["fields"].is_array())
+            })
+        })?
+        .clone();
+    let body = body_of(&send).unwrap_or_else(|| {
+        send["fields"]
+            .as_array()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|field| {
+                        format!(
+                            "{}={}",
+                            field["name"].as_str().unwrap_or("?"),
+                            field["value"].as_str().unwrap_or("[redacted]")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&")
+            })
+            .unwrap_or_default()
+    });
+    let kind = text(&send, "body_kind").unwrap_or_else(|| "text".to_owned());
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut edges: Vec<Value> = Vec::new();
+    let mut matched: Vec<Value> = vec![send.clone()];
+    let node =
+        |nodes: &mut Vec<Value>, id: &str, label: &str, plain: &str, held: Option<String>| {
+            if !nodes.iter().any(|entry| entry["id"] == id) {
+                nodes.push(json!({"id": id, "label": label, "plain": plain,
+                "value": held, "value_note": "runtime", "confidence": "proven"}));
+            }
+        };
+    let body_id = if response {
+        "payload:response"
+    } else {
+        "payload:body"
+    };
+    node(
+        &mut nodes,
+        body_id,
+        if response {
+            "response payload"
+        } else {
+            "payload (request body)"
+        },
+        "body złapane hookiem runtime przy wysyłce/odbiorze",
+        Some(body.clone()),
+    );
+    let mut recipe = format!(
+        "{} = body ({kind}) z {} {}",
+        name,
+        text(&send, "method").unwrap_or_default(),
+        text(&send, "request_url").unwrap_or_default()
+    );
+    // FormData / URLSearchParams fields.
+    if let Some(fields) = send["fields"]
+        .as_array()
+        .filter(|fields| !fields.is_empty())
+    {
+        let summary = fields
+            .iter()
+            .map(|field| {
+                format!(
+                    "{}={}",
+                    field["name"].as_str().unwrap_or("?"),
+                    field["value"].as_str().unwrap_or("[redacted]")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        node(
+            &mut nodes,
+            "payload:fields",
+            "pola formularza",
+            "pola FormData/URLSearchParams złapane w runtime",
+            Some(summary),
+        );
+        edges.push(json!({"from": "payload:fields", "to": body_id,
+            "label": format!("składane jako {kind}"), "confidence": "proven"}));
+        recipe = format!(
+            "{name} = {kind} z pól formularza, wysłane {} {}",
+            text(&send, "method").unwrap_or_default(),
+            text(&send, "request_url").unwrap_or_default()
+        );
+    }
+    // Producer of the body: encrypt output, JSON.stringify, TextEncoder.
+    let producer = events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event["op"].as_str(),
+                Some("encrypt" | "json_stringify" | "text_encode" | "digest" | "sign")
+            ) && ["output_hex", "output_text", "body_text"]
+                .iter()
+                .any(|field| {
+                    text(event, field).is_some_and(|held| {
+                        held == body || body.starts_with(&held) || held.starts_with(&body)
+                    })
+                })
+        })
+        .cloned();
+    if let Some(producer) = &producer {
+        matched.push(producer.clone());
+        let op = producer["op"].as_str().unwrap_or("runtime");
+        let algorithm = text(producer, "algorithm")
+            .or_else(|| producer["algorithm"]["name"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| op.to_owned());
+        let plain = text(producer, "input_text").or_else(|| text(producer, "input_hex"));
+        if let Some(plain) = &plain {
+            node(
+                &mut nodes,
+                "payload:plaintext",
+                "plaintext / wejście",
+                "wartość przed operacją, złapana w runtime",
+                Some(plain.clone()),
+            );
+            edges.push(json!({"from": "payload:plaintext", "to": body_id,
+                "label": format!("{algorithm} ({op})"), "confidence": "proven"}));
+            recipe = format!("{name} = {algorithm}({op}) z plaintextu, wysłane jako body ({kind})");
+        }
+        if let Some(iv) = text(producer, "iv_hex") {
+            node(
+                &mut nodes,
+                "payload:iv",
+                "IV (losowe bajty)",
+                "IV szyfrowania payloadu",
+                Some(iv),
+            );
+            edges.push(json!({"from": "payload:iv", "to": body_id,
+                "label": "IV do szyfrowania", "confidence": "proven"}));
+        }
+        let key_id = producer["key_id"].clone();
+        if let Some(import) = events
+            .iter()
+            .rev()
+            .find(|held| held["op"] == "importKey" && held["key_id"] == key_id && !key_id.is_null())
+        {
+            matched.push(import.clone());
+            let material = text(import, "input_text").or_else(|| text(import, "input_hex"));
+            node(
+                &mut nodes,
+                "payload:secret",
+                "sekret / materiał klucza",
+                "materiał klucza z importKey (runtime)",
+                material,
+            );
+            edges.push(json!({"from": "payload:secret", "to": body_id,
+                "label": "klucz do szyfrowania payloadu", "confidence": "proven"}));
+        }
+    }
+    matched.reverse();
+    Some(json!({
+        "nodes": nodes,
+        "edges": edges,
+        "recipe": recipe,
+        "note": "Prosty przepływ payloadu z PRAWDZIWYCH wartości runtime złapanych automatycznym hookiem toola po powtórzeniu requestu (bez ręcznego hooka i breakpointów).",
+        "runtime": true,
+        "hook_state": state,
+        "events": matched,
+    }))
+}
+
 /// Builds the simple runtime flow for one traced value from captured
 /// events. Returns None when no captured event produced or set the value,
 /// so the caller falls back to the static chain honestly.
 pub fn runtime_flow(name: &str, value: &str, events: &[Value], state: &Value) -> Option<Value> {
+    if name == "payload" || name == "response-payload" || name == "body" {
+        return payload_flow(name, value, events, state);
+    }
     // Producer: latest event whose output is the value; header-set events
     // naming it are evidence, not production.
     let producer = events
@@ -220,11 +446,11 @@ pub fn runtime_flow(name: &str, value: &str, events: &[Value], state: &Value) ->
     let mut nodes: Vec<Value> = Vec::new();
     let mut edges: Vec<Value> = Vec::new();
     let node = |nodes: &mut Vec<Value>,
-                    id: &str,
-                    label: &str,
-                    plain: &str,
-                    held: Option<String>,
-                    note: &str| {
+                id: &str,
+                label: &str,
+                plain: &str,
+                held: Option<String>,
+                note: &str| {
         if !nodes.iter().any(|entry| entry["id"] == id) {
             nodes.push(json!({"id": id, "label": label, "plain": plain,
                 "value": held, "value_note": note, "confidence": "proven"}));
@@ -428,6 +654,33 @@ mod tests {
             assert!(message.contains(origin), "{message}");
             assert!(message.contains("powtórz akcję/request"), "{message}");
         }
+    }
+
+    #[test]
+    fn payload_flow_correlates_send_encrypt_and_fields() {
+        let events = vec![
+            json!({"kind":"runtime","op":"importKey","algorithm":"AES-CBC","key_id":7,"input_text":"payload-secret"}),
+            json!({"kind":"runtime","op":"json_stringify","body_kind":"json","body_text":"{\"a\":1}","output_text":"{\"a\":1}"}),
+            json!({"kind":"runtime","op":"encrypt","algorithm":"AES-CBC","key_id":7,"iv_hex":"aabb","input_text":"{\"a\":1}","output_hex":"cafe01"}),
+            json!({"kind":"runtime","op":"xhr_send","method":"POST","request_url":"https://api.example/login","body_kind":"text","body_text":"cafe01","input_text":"cafe01"}),
+            json!({"kind":"runtime","op":"fetch","method":"POST","request_url":"https://api.example/form","body_kind":"formdata","fields":[{"name":"user","value":"x"},{"name":"pass","value":"y"}]}),
+        ];
+        let state =
+            json!({"target":{"name":"payload","url":"https://api.example/login","method":"POST"}});
+        let flow = payload_flow("payload", "cafe01", &events, &state).expect("payload flow");
+        let text = flow.to_string();
+        assert!(text.contains("payload-secret"), "{text}");
+        assert!(text.contains("aabb"), "{text}");
+        assert!(text.contains("plaintext"), "{text}");
+        // FormData target matched by url/method when body snippet differs.
+        let state =
+            json!({"target":{"name":"payload","url":"https://api.example/form","method":"POST"}});
+        let flow = payload_flow("payload", "snippet", &events, &state);
+        assert!(
+            flow.expect("formdata flow")
+                .to_string()
+                .contains("pola formularza")
+        );
     }
 
     #[test]
