@@ -554,6 +554,10 @@ def artifact_receiver_command(
         "--socket", paths.artifact_socket,
         "--token-file", str(paths.token_file),
         "--session-id", str(paths.session_id),
+        # Batch medium flushes: ack follows the OS-visible write so header
+        # blocks stop queueing behind per-artifact FlushFileBuffers on
+        # request-heavy pages; flush every 128 artifacts and at stop.
+        "--sync-batch", "128",
     ]
     if options.allow_sensitive_artifacts:
         command.append("--allow-sensitive")

@@ -469,7 +469,8 @@ ArtifactReceiveStatus ArtifactReceiver::ReceiveWhole(std::istream& stream,
   // starts here.
   stream_position_ = ArtifactStreamPosition::kFrameBoundary;
   temporary.flush();
-  if (!temporary || !SyncEvidenceDescriptor(temporary.Descriptor())) {
+  if (!temporary || (limits_.sync_batch_artifacts <= 1 &&
+                     !SyncEvidenceDescriptor(temporary.Descriptor()))) {
     temporary.close();
     remove_temporary();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably flush artifact content");
@@ -509,6 +510,7 @@ int ArtifactReceiver::StoreDirectoryDescriptor() const noexcept {
 }
 
 bool ArtifactReceiver::SyncStore(const bool full) noexcept {
+  const bool pending_flushed = FlushPendingSync();
   const auto sync = [full](const int descriptor) {
 #if defined(F_FULLFSYNC)
     if (full && fcntl(descriptor, F_FULLFSYNC) == 0) {
@@ -524,7 +526,7 @@ bool ArtifactReceiver::SyncStore(const bool full) noexcept {
   if (manifest >= 0) {
     static_cast<void>(CloseEvidenceDescriptor(manifest));
   }
-  synced = sync(evidence_guard_.Directory()) && synced;
+  synced = sync(evidence_guard_.Directory()) && synced && pending_flushed;
   return sync(blob_directory_.Descriptor()) && synced;
 }
 

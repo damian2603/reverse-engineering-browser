@@ -224,7 +224,9 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to retire temporary artifact link");
   }
-  if (!SyncEvidenceDescriptor(blob_directory_.Descriptor()) || !SyncEvidenceDescriptor(directory)) {
+  if (limits_.sync_batch_artifacts <= 1 &&
+      (!SyncEvidenceDescriptor(blob_directory_.Descriptor()) ||
+       !SyncEvidenceDescriptor(directory))) {
     retire_blob();
     return Reject(ArtifactReceiveStatus::kIoError, "Unable to durably commit artifact directories");
   }
@@ -269,9 +271,12 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
   }
   manifest << manifest_line;
   manifest.flush();
-  bool durable = static_cast<bool>(manifest) && SyncEvidenceDescriptor(manifest.Descriptor());
+  const bool batched = limits_.sync_batch_artifacts > 1;
+  bool durable = static_cast<bool>(manifest) &&
+                 (batched || SyncEvidenceDescriptor(manifest.Descriptor()));
   manifest.close();
-  durable = durable && static_cast<bool>(manifest) && SyncEvidenceDescriptor(directory);
+  durable = durable && static_cast<bool>(manifest) &&
+            (batched || SyncEvidenceDescriptor(directory));
   if (!durable) {
     // Nothing is acknowledged yet, so remove whatever part of the record
     // reached the file. Only then may the blob it names be retired.
@@ -288,6 +293,16 @@ ArtifactReceiveStatus ArtifactReceiver::Publish(const ArtifactHeader& header,
 
   manifest_bytes_ += manifest_line.size();
   artifact_ids_.insert(header.artifact_id);
+  if (limits_.sync_batch_artifacts > 1) {
+    if (blob_created) {
+      dirty_blobs_.push_back(blob_name);
+    }
+    if (++pending_sync_ >= limits_.sync_batch_artifacts && !FlushPendingSync()) {
+      store_state_ = StoreState::kFailed;
+      return Reject(ArtifactReceiveStatus::kIoError,
+                    "Unable to flush batched artifact writes; refusing further artifacts");
+    }
+  }
   SaturatingAdd(stats_.accepted, 1);
   SaturatingAdd(stats_.bytes_accepted, header.content_size);
   return ArtifactReceiveStatus::kAccepted;
@@ -314,6 +329,33 @@ const char* ArtifactReceiver::DiskReserveRefusal(const std::uint64_t bytes,
 
 bool ArtifactReceiver::RestoreManifest() noexcept {
   return TruncateManifest(evidence_guard_.Directory(), manifest_bytes_);
+}
+
+bool ArtifactReceiver::FlushPendingSync() noexcept {
+  bool synced = true;
+  for (const std::string& name : dirty_blobs_) {
+    const int descriptor =
+        EvidenceGuard::OpenFile(blob_directory_.Descriptor(), name, O_RDWR);
+    if (descriptor < 0 || !SyncEvidenceDescriptor(descriptor)) {
+      synced = false;
+    }
+    if (descriptor >= 0) {
+      static_cast<void>(CloseEvidenceDescriptor(descriptor));
+    }
+  }
+  dirty_blobs_.clear();
+  const int manifest =
+      EvidenceGuard::OpenFile(evidence_guard_.Directory(), "manifest.jsonl", O_RDWR);
+  if (manifest >= 0) {
+    synced = SyncEvidenceDescriptor(manifest) && synced;
+    static_cast<void>(CloseEvidenceDescriptor(manifest));
+  } else if (errno != ENOENT) {
+    synced = false;
+  }
+  synced = SyncEvidenceDescriptor(blob_directory_.Descriptor()) && synced;
+  synced = SyncEvidenceDescriptor(evidence_guard_.Directory()) && synced;
+  pending_sync_ = 0;
+  return synced;
 }
 
 }  // namespace reb

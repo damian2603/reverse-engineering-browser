@@ -107,6 +107,7 @@ struct Options final {
   std::uint64_t session_id = 0;
   std::uint64_t disk_reserve_bytes = reb::kDefaultArtifactDiskReserveBytes;
   bool allow_sensitive = false;
+  std::uint64_t sync_batch = 1;
 };
 
 class DescriptorStreamBuffer final : public std::streambuf {
@@ -187,6 +188,10 @@ bool ParseOptions(const int argc, char* argv[], Options& options) {
       }
     } else if (argument == "--disk-reserve-bytes" && index + 1 < argc) {
       if (!ParseSize(argv[++index], options.disk_reserve_bytes)) {
+        return false;
+      }
+    } else if (argument == "--sync-batch" && index + 1 < argc) {
+      if (!ParseSize(argv[++index], options.sync_batch)) {
         return false;
       }
     } else if (argument == "--allow-sensitive") {
@@ -558,6 +563,7 @@ int main(const int plain_argc, char* plain_argv[]) {
     limits.disk_reserve_bytes = options.disk_reserve_bytes;
     limits.expected_session_id = options.session_id;
     limits.allow_sensitive = options.allow_sensitive;
+    limits.sync_batch_artifacts = options.sync_batch;
     reb::ArtifactReceiver receiver(options.store_path, limits);
     std::cerr << "Artifact store ready\n";
     std::cerr << "Artifact store: disk reserve " << options.disk_reserve_bytes

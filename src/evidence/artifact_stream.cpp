@@ -196,7 +196,8 @@ ArtifactReceiveStatus ArtifactReceiver::Checkpoint(Stream& open, const ArtifactS
     remaining -= static_cast<std::uint64_t>(requested);
   }
   copy.flush();
-  copied = copied && static_cast<bool>(copy) && SyncEvidenceDescriptor(copy.Descriptor());
+  copied = copied && static_cast<bool>(copy) &&
+           (limits_.sync_batch_artifacts > 1 || SyncEvidenceDescriptor(copy.Descriptor()));
   copy.close();
   source.close();
   if (!copied || !copy) {
@@ -235,7 +236,8 @@ ArtifactReceiveStatus ArtifactReceiver::End(const std::uint64_t artifact_id,
   }
   const int directory = evidence_guard_.Directory();
   const int descriptor = EvidenceGuard::OpenFile(directory, open.temporary_name, O_RDONLY);
-  const bool durable = descriptor >= 0 && SyncEvidenceDescriptor(descriptor);
+  const bool durable = descriptor >= 0 &&
+                       (limits_.sync_batch_artifacts > 1 || SyncEvidenceDescriptor(descriptor));
   if (descriptor >= 0) {
     static_cast<void>(CloseEvidenceDescriptor(descriptor));
   }

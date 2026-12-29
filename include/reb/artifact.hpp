@@ -270,6 +270,12 @@ struct ArtifactReceiverLimits final {
   std::uint64_t disk_reserve_bytes = kDefaultArtifactDiskReserveBytes;
   std::uint64_t expected_session_id = 0;
   bool allow_sensitive = false;
+  // 1 (default) flushes every artifact to the medium before its ack.
+  // Larger values batch the flush: the ack follows the OS-visible write
+  // (backend can read it at once) and the medium flush happens every
+  // this many artifacts and at SyncStore. A power loss inside the batch
+  // window can lose acked artifacts; a process crash cannot.
+  std::uint64_t sync_batch_artifacts = 1;
 };
 
 class ArtifactReceiver final {
@@ -345,6 +351,8 @@ class ArtifactReceiver final {
                                                   ArtifactReceiveStatus status,
                                                   std::string message);
   [[nodiscard]] bool RestoreManifest() noexcept;
+  // Flushes batched blob/manifest writes to the medium.
+  [[nodiscard]] bool FlushPendingSync() noexcept;
 
   // Lives through all receiver-owned scans, writes, flushes and closes.
   EvidenceGuard evidence_guard_;
@@ -366,6 +374,8 @@ class ArtifactReceiver final {
   StoreState store_state_ = StoreState::kConsistent;
   std::uint16_t protocol_version_ = kArtifactProtocolVersion;
   std::map<std::uint64_t, std::unique_ptr<Stream>> streams_;
+  std::uint64_t pending_sync_ = 0;
+  std::vector<std::string> dirty_blobs_;
 };
 
 [[nodiscard]] bool IsValidArtifactHeader(const ArtifactHeader& header) noexcept;

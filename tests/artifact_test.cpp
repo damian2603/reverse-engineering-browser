@@ -705,9 +705,31 @@ void CheckCompletions() {
   std::filesystem::remove_all(store);
 }
 
+void CheckSyncBatch() {
+  const std::filesystem::path store = std::filesystem::temp_directory_path() /
+                                      ("reb-artifact-batch-" + std::to_string(ProcessId()));
+  std::filesystem::remove_all(store);
+  auto limits = Limits();
+  limits.sync_batch_artifacts = 4;
+  {
+    reb::ArtifactReceiver receiver(store, limits);
+    for (std::uint64_t id = 1; id <= 10; ++id) {
+      Expect(Receive(receiver, Frame(id, "x-r-hash: abc\r\n")) ==
+                 reb::ArtifactReceiveStatus::kAccepted,
+             "batched frame accepted");
+      // OS-visible at once: the backend reads headers before the flush.
+      Expect(Lines(store / "manifest.jsonl") == id, "batched manifest line visible");
+    }
+    Expect(receiver.SyncStore(true), "batched store syncs at stop");
+    Expect(receiver.Stats().accepted == 10, "batched accepted count");
+  }
+  std::filesystem::remove_all(store);
+}
+
 int main() {
   try {
     CheckFraming();
+    CheckSyncBatch();
     CheckManifestRollback();
     CheckCanvasReopens();
     CheckStreams();
